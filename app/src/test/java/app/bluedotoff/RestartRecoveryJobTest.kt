@@ -22,6 +22,11 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowJobService
+import android.app.Notification
+import android.app.job.JobService
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** R-1 after the Codex reviews (2026-10-19; the boot, stop and watch tests follow Codex's probes). */
@@ -73,8 +78,7 @@ class RestartRecoveryJobTest {
             assertEquals(state.name,1,RestartRecoveryJob.left(listOf(done,record("demo.failed",state))))
         assertEquals(0,RestartRecoveryJob.left(listOf(done,record("demo.restored",TargetState.NOT_APPLIED,enabled=false),record("demo.gone",TargetState.MISSING_TARGET))))
     }
-    /** Start and stop arrive as separate JobParameters objects: the stop must still reach the running run. */
-    @Test fun aParcelledStopReachesTheRunningRun(){
+    private fun jobParams(): JobParameters {
         val constructor=JobParameters::class.java.declaredConstructors.filter{!it.parameterTypes.contains(Parcel::class.java)}.maxBy{it.parameterCount}.apply{isAccessible=true}
         val args=constructor.parameterTypes.map{type->when(type){
             java.lang.Integer.TYPE->RestartRecoveryJob.ID
@@ -84,7 +88,11 @@ class RestartRecoveryJobTest {
             Bundle::class.java->Bundle()
             else->null
         }}.toTypedArray()
-        val started=constructor.newInstance(*args) as JobParameters
+        return constructor.newInstance(*args) as JobParameters
+    }
+    /** Start and stop arrive as separate JobParameters objects: the stop must still reach the running run. */
+    @Test fun aParcelledStopReachesTheRunningRun(){
+        val started=jobParams()
         val parcel=Parcel.obtain()
         val stopped=try{started.writeToParcel(parcel,0);parcel.setDataPosition(0);JobParameters.CREATOR.createFromParcel(parcel)}finally{parcel.recycle()}
         assertNotEquals(started,stopped)
@@ -93,6 +101,48 @@ class RestartRecoveryJobTest {
         RestartRecoveryJob::class.java.getDeclaredField("current").apply{isAccessible=true}.set(service,token)
         service.onStopJob(stopped)
         assertTrue(token.get())
+    }
+
+    @Implements(JobService::class)
+    class NoticeJob : ShadowJobService() {
+        var note: Notification? = null
+        var policy: Int? = null
+        @Implementation(minSdk = 34)
+        override fun setNotification(params: JobParameters, id: Int, notification: Notification, endPolicy: Int) {
+            note = notification
+            policy = endPolicy
+        }
+    }
+
+    @Test @Config(shadows = [NoticeJob::class])
+    fun optedInRecoveryNoticeIsQuietAndRemovedByTheScheduler() {
+        shadowOf(c).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val service = service()
+        val job = org.robolectric.shadow.api.Shadow.extract<NoticeJob>(service)
+        RestartProgressNotification.show(service, jobParams())
+        val note = requireNotNull(job.note)
+        assertEquals(JobService.JOB_END_NOTIFICATION_POLICY_REMOVE, job.policy)
+        assertEquals(NotificationManager.IMPORTANCE_LOW, manager.getNotificationChannel(note.channelId).importance)
+        assertTrue(note.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+        assertTrue(note.flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertTrue(note.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        assertEquals(UiText.text(c, "재적용 중"), note.extras.getCharSequence(Notification.EXTRA_TITLE))
+        assertEquals(UiText.text(c, "휴대폰 재시작 후 등록한 앱을 확인하고, 필요한 앱에 다시 적용해요."),
+            note.extras.getCharSequence(Notification.EXTRA_TEXT))
+    }
+
+    @Test @Config(shadows = [NoticeJob::class])
+    fun ineligibleRecoveryAndDeniedNotificationDoNotPostProgress() {
+        shadowOf(c).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val service = service()
+        val job = org.robolectric.shadow.api.Shadow.extract<NoticeJob>(service)
+        val params = jobParams()
+        assertFalse(service.onStartJob(params))
+        assertNull(job.note)
+        shadowOf(c).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        RestartProgressNotification.show(service, params)
+        assertNull(job.note)
+        assertNull(manager.getNotificationChannel("restart_progress"))
     }
     @Test fun anAlreadyStoppedRunDoesNotStartTheWatch(){
         eligible();ForegroundState.stopped()

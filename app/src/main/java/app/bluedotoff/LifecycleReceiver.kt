@@ -125,6 +125,7 @@ object ReapplyNotification {
         val delete=PendingIntent.getBroadcast(context,ID,deleted,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val body=if(checkInApp) "숨김 설정을 확인해야 하는 앱이 남았어요. 앱을 열어 이유를 확인해 주세요."
             else if(target!=null) "앱 업데이트 후 숨김 설정을 다시 확인해야 해요. bluedotOFF를 열어 확인해 주세요."
+            else if(RestartRecoveryJob.eligible(context)&&app.bluedotoff.adb.ShizukuStart.chosen(context)) "Shizuku가 켜지면 숨김을 자동으로 다시 적용해요. 그래도 남아 있으면 bluedotOFF를 열어주세요."
             else if(RestartRecoveryJob.eligible(context)) "Wi-Fi에 연결되면 숨김을 자동으로 다시 적용해요. 그래도 남아 있으면 bluedotOFF를 열어주세요."
             else "휴대폰이 재시작됐어요. bluedotOFF에서 등록한 앱의 숨김 상태를 확인해 주세요."
         val notification = Notification.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_dot).setContentTitle(UiText.text(context,"파란 위치 표시 · 확인할 앱 ${entries.size}개")).setContentText(UiText.text(context,body)).setStyle(Notification.BigTextStyle().bigText(UiText.text(context,body))).setContentIntent(content).setDeleteIntent(delete).addExtras(android.os.Bundle().apply{putStringArray("issues",issues.toTypedArray())}).setAutoCancel(true).setOnlyAlertOnce(true).addAction(Notification.Action.Builder(null,UiText.text(context,"설정 확인"),content).build()).build()

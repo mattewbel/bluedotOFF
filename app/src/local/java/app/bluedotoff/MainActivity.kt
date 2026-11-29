@@ -96,7 +96,7 @@ class MainActivity : ComponentActivity() {
         invalidateScan();if(!model.busy)model=model.copy(discovered=model.discovered.map{it.copy(check=CandidateCheck.NEEDS_CHECK)})}}
     private fun invalidateScan(){StartupScanHandoff.cache.invalidate();startupScanAdopted=false;packageEpoch++;scanStamp=null;model=model.copy(pickerRows=null,rejectedGroups=emptySet())}
     private fun cacheValid()=scanStamp?.valid(Build.FINGERPRINT,packageEpoch,android.os.SystemClock.elapsedRealtime())==true
-    private fun automaticReady()=WatchClient.available(this)||controls.consent&&controls.granted&&Settings.Global.getInt(contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1&&WifiConnection.connected(this)&&getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this).exists
+    private fun automaticReady()=WatchClient.available(this)||!ShizukuStart.chosen(this)&&controls.consent&&controls.granted&&Settings.Global.getInt(contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1&&WifiConnection.connected(this)&&getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this).exists
     /** Keeps Home's "마지막 확인" time and recent-location card across restarts, so neither appears late and moves the
      *  page (owner 2026-10-22). Display only. The card is saved once this run has read the location history, and a read
      *  with no recent app clears it; its time is the real access time, the age is worked out when shown. */
@@ -141,13 +141,13 @@ class MainActivity : ComponentActivity() {
     // A busy Home visit owes only a watch-start check; do not replay the inventory scan or a permission operation.
     private fun deferHomeWatch(visit:WatchVisit?,initialWait:WatchClient.StartWait?=null){
         if(visit==null||visit!==watchVisit||visit.replayed||visit.pending?.isActive==true||
-            !watchConfigured()||PcStart.chosen(this)||WatchClient.available(this))return
+            !watchConfigured()||PcStart.chosen(this)&&!ShizukuStart.chosen(this)||WatchClient.available(this))return
         visit.pending=lifecycleScope.launch {
             val job=currentCoroutineContext().job
             val eligible={
                 job.isActive&&watchVisit===visit&&BackgroundWatch.enabled(applicationContext)&&
-                    !PcStart.chosen(applicationContext)&&
-                    WifiConnection.connected(applicationContext)&&SetupSession.current()==null
+                    // Shizuku mode needs no Wi-Fi; a PC start cannot be retried from here.
+                    (ShizukuStart.chosen(applicationContext)||!PcStart.chosen(applicationContext)&&WifiConnection.connected(applicationContext))&&SetupSession.current()==null
             }
             var wait=initialWait
             var waitedForUsb=false
@@ -212,20 +212,21 @@ class MainActivity : ComponentActivity() {
                 if(state.busy){model=model.copy(busy=true,operationHide=state.hide,operationShow=state.show,autoReapplying=state.auto,progress=state.progress,loadingApps=false,notice="")}
                 else state.outcome?.let { outcome ->
                     val succeeded=outcome.results.filter{it.success}.map{it.packageName}.toSet()
+                    val handled=outcome.results.filter{it.handled}.map{it.packageName}.toSet()
                     val first=handledBatchId!=state.id;handledBatchId=state.id
                     val scopeChanged=model.applicationScope!=scopes.current
                     model=model.copy(busy=false,autoReapplying=false,progress=null,completion=outcome,applicationScope=scopes.current,scopePending=scopes.pending!=null||scopes.requested!=null,
-                        page=if(first&&!outcome.auto&&outcome.results.isNotEmpty()&&outcome.results.all{it.success}&&model.page==(if(outcome.hide)Page.PICK else if(outcome.show)Page.SHOW else Page.RESTORE))Page.HOME else model.page,
+                        page=if(first&&!outcome.auto&&outcome.results.isNotEmpty()&&outcome.results.all{it.handled}&&model.page==(if(outcome.hide)Page.PICK else if(outcome.show)Page.SHOW else Page.RESTORE))Page.HOME else model.page,
                         entries=outcome.entries.ifEmpty{model.entries},
                         candidates=model.candidates.filterNot{s->outcome.snapshots.any{it.identity.packageName==s.identity.packageName}}+outcome.snapshots,
                         freshPackages=outcome.snapshots.map{it.identity.packageName}.toSet(),
                         connected=controls.wireless||WatchClient.available(this@MainActivity),automaticReady=automaticReady(),
-                        picked=model.picked-succeeded,homePicked=model.homePicked-succeeded,showPicked=model.showPicked-succeeded,
+                        picked=model.picked-handled,homePicked=model.homePicked-handled,showPicked=model.showPicked-handled,
                         batchResults=outcome.results,wirelessWarning=outcome.cleanupWarning,
-                        notice=if(first){(if(outcome.auto&&outcome.error.isBlank()&&outcome.results.isNotEmpty()&&outcome.results.all{it.success})outcome.summary() else if(outcome.error.isBlank()&&outcome.results.all{it.success})"" else outcome.error.ifBlank{outcome.summary()}).ifBlank{skipNotice}.also{skipNotice=""}}else model.notice,
+                        notice=if(first){(if(outcome.auto&&outcome.error.isBlank()&&outcome.results.isNotEmpty()&&outcome.results.all{it.success})outcome.summary() else if(outcome.error.isBlank()&&outcome.results.all{it.handled})"" else outcome.error.ifBlank{outcome.summary()}).ifBlank{skipNotice}.also{skipNotice=""}}else model.notice,
                         successToken=if(first&&outcome.hide&&succeeded.isNotEmpty())model.successToken+1 else model.successToken)
                     if(first&&outcome.hide&&!outcome.beforeUninstall&&outcome.error.isBlank()&&outcome.cleanupWarning.isBlank()&&
-                        outcome.results.isNotEmpty()&&outcome.results.all{it.success})finishSecurityVisit()
+                        outcome.results.isNotEmpty()&&outcome.results.all{it.handled})finishSecurityVisit()
                     if(first)loadReapplyHistory()
                     // A re-hide that failed here is handed to the watch, which tries it again 10 minutes later (Claude review 2026-10-31).
                     if(first&&outcome.hide)outcome.entries.filter(WatchPolicy::retrying).map{it.identity.packageName}.toSet().takeIf{it.isNotEmpty()}?.let{WatchClient.signal(applicationContext,it)}
@@ -234,7 +235,7 @@ class MainActivity : ComponentActivity() {
                     // Keep the 30-minute/package-event inventory expiry and fresh write preflights.
                     if(scopeChanged){invalidateScan();scopeSelected()}else{
                         val latest=outcome.snapshots.associateBy{it.identity.packageName}
-                        val uncertain=outcome.results.filterNot{it.success}.map{it.packageName}.toSet()
+                        val uncertain=outcome.results.filterNot{it.handled}.map{it.packageName}.toSet()
                         model=model.copy(pickerRows=null,discovered=model.discovered.map{app->
                             val snapshot=latest[app.packageName]
                             when{app.packageName in uncertain->app.copy(check=CandidateCheck.NEEDS_CHECK)
@@ -297,7 +298,7 @@ class MainActivity : ComponentActivity() {
                     LocationRetirementNotice.take(this@MainActivity,model.entries)?.let{model=model.copy(notice=it)}
                 }
             }
-            BlueDotApp(model, ::navigate, ::select, ::requestHide, ::requestRestore, ::batchHide, ::restoreAll, ::openBackend, ::openBackend, ::openBackend, ::refreshFromUser, ::allowNotifications, ::dismissNotificationOffer, ::begin, ::loadApps, ::clearNotice, ::togglePick, ::addSelected, ::changeQuery, ::changeFilter, { model=model.copy(homePicked=emptySet());navigate(Page.RESTORE) }, ::toggleHomePick, ::restoreSelected, ::contentShown, pickerRevision, ::historyViewChanged,pickerViewChanged={model=model.copy(pickerView=it,pickerRows=null);filterPicker()},wirelessExit={if(!model.busy)WirelessDebuggingExit.open(this)},toggleAll=::toggleAll,managementChanged=::managementChanged,removeManagementPermission=::removeManagementPermission,sharedInspect={pickGroups(listOf(it))},sharedAccept=::acceptShared,sharedDismiss={sharedGeneration++;model=model.copy(sharedOffer=null)},scopeChange=::chooseScope,reapplyNeeded={perform(it,true)},notificationChanged=::reapplyNotificationChanged,recheck=::recheck,bigGroupsAccept=::acceptBigGroups,bigGroupsDismiss={model=model.copy(bigGroups=emptyList())},rejectedDismiss={model=model.copy(rejectedGroupList=emptyList())},restorePickAll=::toggleAllRestore,showPick=::toggleShowPick,showPickAll=::toggleAllShow,showSelected=::showSelected,refreshHistory=::refreshHistory,autoReapplyChanged=::autoReapplyChanged,openShow={model=model.copy(showPicked=emptySet());navigate(Page.SHOW)},beforeUninstall=::beforeUninstall,uninstallDismiss={model=model.copy(uninstallCheck=null)},openAppInfo=::openAppInfo,copyDiagnostics=::copyDiagnostics,backgroundWatchChanged=::backgroundWatchChanged,openDeveloperOptions={SettingsEntrypoints.developerOptions(this)},openBattery={enable->if(!model.busy)BatteryOptimization.open(this,enable)},dismissFirmwareNotice=::dismissFirmwareNotice,updateOfferAnswer=::updateCheckChanged,updateCheckChanged=::updateCheckChanged,checkUpdateNow=::checkUpdateNow,openUpdate={UpdateCheck.open(this,UpdateCheck.Release(it));model=model.copy(updateCard=null)},skipUpdate={UpdateCheck.skip(this,it);model=model.copy(updateCard=null)},pcStart={ScopeDialogs.pcStart(this)},wifiSetup=::wifiSetup,watchAfterUsb=::watchAfterUsb,openSecurity=::openSecuritySettings) }
+            BlueDotApp(model, ::navigate, ::select, ::requestHide, ::requestRestore, ::batchHide, ::restoreAll, ::openBackend, ::openBackend, ::openBackend, ::refreshFromUser, ::allowNotifications, ::dismissNotificationOffer, ::begin, ::loadApps, ::clearNotice, ::togglePick, ::addSelected, ::changeQuery, ::changeFilter, { model=model.copy(homePicked=emptySet());navigate(Page.RESTORE) }, ::toggleHomePick, ::restoreSelected, ::contentShown, pickerRevision, ::historyViewChanged,pickerViewChanged={model=model.copy(pickerView=it,pickerRows=null);filterPicker()},wirelessExit={if(!model.busy)WirelessDebuggingExit.open(this)},toggleAll=::toggleAll,managementChanged=::managementChanged,removeManagementPermission=::removeManagementPermission,sharedInspect={pickGroups(listOf(it))},sharedAccept=::acceptShared,sharedDismiss={sharedGeneration++;model=model.copy(sharedOffer=null)},scopeChange=::chooseScope,reapplyNeeded={perform(it,true)},notificationChanged=::reapplyNotificationChanged,recheck=::recheck,bigGroupsAccept=::acceptBigGroups,bigGroupsDismiss={model=model.copy(bigGroups=emptyList())},rejectedDismiss={model=model.copy(rejectedGroupList=emptyList())},restorePickAll=::toggleAllRestore,showPick=::toggleShowPick,showPickAll=::toggleAllShow,showSelected=::showSelected,refreshHistory=::refreshHistory,autoReapplyChanged=::autoReapplyChanged,openShow={model=model.copy(showPicked=emptySet());navigate(Page.SHOW)},beforeUninstall=::beforeUninstall,uninstallDismiss={model=model.copy(uninstallCheck=null)},openAppInfo=::openAppInfo,copyDiagnostics=::copyDiagnostics,backgroundWatchChanged=::backgroundWatchChanged,openDeveloperOptions={SettingsEntrypoints.developerOptions(this)},openBattery={enable->if(!model.busy)BatteryOptimization.open(this,enable)},dismissFirmwareNotice=::dismissFirmwareNotice,updateOfferAnswer=::updateCheckChanged,updateCheckChanged=::updateCheckChanged,checkUpdateNow=::checkUpdateNow,openUpdate={UpdateCheck.open(this,UpdateCheck.Release(it));model=model.copy(updateCard=null)},skipUpdate={UpdateCheck.skip(this,it);model=model.copy(updateCard=null)},pcStart={if(ShizukuStart.chosen(this))ShizukuStart.open(this) else ScopeDialogs.pcStart(this)},useShizuku=::useShizuku,wifiSetup=::wifiSetup,watchAfterUsb=::watchAfterUsb,openSecurity=::openSecuritySettings) }
     }
     // Leaving bluedotOFF turns a held wireless debugging off after a short grace (quick switches back keep it on).
     // The system job repeats it if the process is killed first (swiped away from recents, B-7).
@@ -386,15 +387,15 @@ class MainActivity : ComponentActivity() {
                     if(visit!=null&&!visit.replayed){visit.pending?.cancel();visit.pending=null}
                     startHomeWatch()?.let{deferHomeWatch(visit,it)}
                 }
-                model=model.copy(applicationScope=scopes.current,scopePending=scopes.pending!=null||scopes.requested!=null,scopeResolved=scopes.resolved,entries=entries,firmwareNotice=firmwareNotice(),reapplyNotify=prefs.getBoolean("reapplyNotify",true),autoReapply=prefs.getBoolean("autoReapply",true),backgroundWatch=BackgroundWatch.enabled(this@MainActivity),usbDebugging=WatchClient.usbEnabled(this@MainActivity),watchRunning=WatchClient.available(this@MainActivity),watchAcknowledged=BackgroundWatch.acknowledged(this@MainActivity),notifications=reapplyNotificationsEnabled(),automaticReady=automaticReady(),connected=controls.wireless||WatchClient.available(this@MainActivity),autoManagement=controls.consent,autoPermission=controls.granted,paired=getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this@MainActivity).exists,updateCheck=UpdateCheck.enabled(this@MainActivity),updateOffer=!UpdateCheck.asked(this@MainActivity),latestVersion=UpdateCheck.latest(this@MainActivity),pcOnly=PcStart.chosen(this@MainActivity))
+                model=model.copy(applicationScope=scopes.current,scopePending=scopes.pending!=null||scopes.requested!=null,scopeResolved=scopes.resolved,entries=entries,firmwareNotice=firmwareNotice(),reapplyNotify=prefs.getBoolean("reapplyNotify",true),autoReapply=prefs.getBoolean("autoReapply",true),backgroundWatch=BackgroundWatch.enabled(this@MainActivity),usbDebugging=WatchClient.usbEnabled(this@MainActivity),watchRunning=WatchClient.available(this@MainActivity),watchAcknowledged=BackgroundWatch.acknowledged(this@MainActivity),notifications=reapplyNotificationsEnabled(),automaticReady=automaticReady(),connected=controls.wireless||WatchClient.available(this@MainActivity),autoManagement=controls.consent,autoPermission=controls.granted,paired=getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this@MainActivity).exists,updateCheck=UpdateCheck.enabled(this@MainActivity),updateOffer=!UpdateCheck.asked(this@MainActivity),latestVersion=UpdateCheck.latest(this@MainActivity),pcOnly=PcStart.chosen(this@MainActivity),shizuku=ShizukuStart.chosen(this@MainActivity),shizukuInstalled=ShizukuStart.installed(this@MainActivity),shizukuIssue=shizukuIssue())
                 if(mode==Check.LOCAL)return@launch
                 if(!prefs.getBoolean("welcomed",false)){model=model.copy(gate=Gate.WELCOME);return@launch}
                 if(!DeviceSupport.basic()){model=model.copy(gate=Gate.UNSUPPORTED,compatibility="Samsung One UI 9 이상에서 지원 여부를 확인할 수 있어요.");return@launch}
                 val dev=Settings.Global.getInt(contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1
                 val wireless=controls.wireless
                 val paired=getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this@MainActivity).exists
-                if(!WatchClient.available(this@MainActivity)&&(!dev||!WifiConnection.connected(this@MainActivity)||!paired||(!wireless&&!model.automaticReady))){
-                    model=model.copy(gate=if(entries.any{it.enabled}||model.automaticReady)Gate.READY else Gate.NOT_RUNNING,connected=false,freshPackages=emptySet(),pairingExpired=false,compatibility=when{!dev->"개발자 옵션을 켜주세요.";PcStart.chosen(this@MainActivity)->"PC에서 bluedotOFF를 다시 시작해주세요.";!WifiConnection.connected(this@MainActivity)->"Wi-Fi에 연결해주세요.";!paired->"이 기기를 한 번 페어링해주세요.";model.automaticReady->"필요할 때 자동으로 연결해요.";else->"무선 디버깅을 켜주세요."})
+                if(!WatchClient.available(this@MainActivity)&&(ShizukuStart.chosen(this@MainActivity)||!dev||!WifiConnection.connected(this@MainActivity)||!paired||(!wireless&&!model.automaticReady))){
+                    model=model.copy(gate=if(entries.any{it.enabled}||model.automaticReady)Gate.READY else Gate.NOT_RUNNING,connected=false,freshPackages=emptySet(),pairingExpired=false,compatibility=when{!dev->"개발자 옵션을 켜주세요.";ShizukuStart.chosen(this@MainActivity)->"Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요.";PcStart.chosen(this@MainActivity)->"PC에서 bluedotOFF를 다시 시작해주세요.";!WifiConnection.connected(this@MainActivity)->"Wi-Fi에 연결해주세요.";!paired->"이 기기를 한 번 페어링해주세요.";model.automaticReady->"필요할 때 자동으로 연결해요.";else->"무선 디버깅을 켜주세요."})
                     return@launch
                 }
                 if(!scopes.resolved){openBackend();return@launch}
@@ -532,7 +533,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun togglePick(pkg:String) {if(model.busy)return;val group=model.selectionGroup(pkg);if(pkg in model.picked){model=model.copy(picked=model.picked-group.toSet());return};if(model.displayApps.none{it.packageName==pkg&&model.canSelect(it)})return;model=model.copy(picked=model.picked+group)}
-    private fun toggleAll(){if(!model.busy&&!model.loadingApps){val covered=model.pickerApps.filter{model.canSelect(it)}.flatMap{model.selectionGroup(it.packageName)}.toSet();val groups=model.pickerApps.filter{model.canPickGroup(it)}.map{it.packageName}
+    private fun toggleAll(){if(!model.busy&&!model.loadingApps){val covered=model.pickerApps.filter{model.canSelectAll(it)}.flatMap{model.selectionGroup(it.packageName)}.toSet();val groups=model.pickerApps.filter{model.canPickGroup(it)}.map{it.packageName}
         // Before, any unpicked shared group made this add-only, so "전체 선택" could not be undone.
         val(picked,inspect)=PickerSelection.toggleWithGroups(covered,groups,model.picked);model=model.copy(picked=picked);if(inspect.isNotEmpty())pickGroups(inspect)}}
     private fun toggleHomePick(pkg:String) { if(model.busy)return;model=model.copy(homePicked=if(pkg in model.homePicked)model.homePicked-(model.entries.firstOrNull{it.identity.packageName==pkg}?.groupIdentities?.map{it.packageName}?.takeIf{it.isNotEmpty()}?:listOf(pkg)).toSet() else model.homePicked+(model.entries.firstOrNull{it.identity.packageName==pkg}?.groupIdentities?.map{it.packageName}?.takeIf{it.isNotEmpty()}?:listOf(pkg))) }
@@ -579,7 +580,7 @@ class MainActivity : ComponentActivity() {
         BackgroundWatch.set(this,on);model=model.copy(backgroundWatch=on,watchAcknowledged=model.watchAcknowledged||on)
         if(!on){watchVisit?.pending?.cancel();WatchClient.stop(applicationContext);model=model.copy(automaticReady=automaticReady(),connected=controls.wireless||WatchClient.available(this@MainActivity));return}
         WatchClient.startFromSwitch(applicationContext){started->runOnUiThread{if(!isDestroyed&&BackgroundWatch.enabled(this)){
-            if(!started)model=model.copy(notice=if(!WatchClient.usbEnabled(this))"감시를 시작하려면 USB 디버깅을 켜주세요." else if(PcStart.chosen(this))"감시를 시작하려면 PC에서 bluedotOFF 시작 명령을 실행해주세요." else "감시를 시작하려면 Wi-Fi에 연결하고 연결 준비를 완료해주세요.")
+            if(!started)model=model.copy(notice=if(!WatchClient.usbEnabled(this))"감시를 시작하려면 USB 디버깅을 켜주세요." else if(ShizukuStart.chosen(this))shizukuIssue().ifEmpty{"Shizuku로 감시를 시작하지 못했어요. 잠시 뒤 다시 시도해주세요."} else if(PcStart.chosen(this))"감시를 시작하려면 PC에서 bluedotOFF 시작 명령을 실행해주세요." else "감시를 시작하려면 Wi-Fi에 연결하고 연결 준비를 완료해주세요.")
             refresh(true)
         }}}
     }
@@ -607,8 +608,10 @@ class MainActivity : ComponentActivity() {
         val work=cleanup.async{
             if(watch)WatchClient.stopNow(c)
             val management=WirelessControls(c)
-            if(management.consent){runCatching{WirelessWork.releaseNow(c)};management.setConsent(false)} else management.restorePairingExpiry()
-            if(allBack&&!management.expiryPending)management.disableDebugging()
+            // Shizuku mode: wireless debugging stays as it is (Shizuku may run on it, Codex review); consent still ends.
+            if(management.consent){if(!ShizukuStart.chosen(c))runCatching{WirelessWork.releaseNow(c)};management.setConsent(false)} else management.restorePairingExpiry()
+            // Shizuku mode: Shizuku runs on USB and wireless debugging, so they stay on (the dialog says so).
+            if(allBack&&!management.expiryPending&&!ShizukuStart.chosen(c))management.disableDebugging()
         }
         lifecycleScope.launch{
             val done=runCatching{work.await()}.isSuccess
@@ -626,7 +629,7 @@ class MainActivity : ComponentActivity() {
             "Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})","Build: ${Build.DISPLAY}","One UI: ${stored("deviceOneUi").let{v->v.toIntOrNull()?.takeIf{it>=10000}?.let{"${it/10000}.${it/100%100} ($v)"}?:v}}","Country: ${stored("deviceCountry")}",
             "Compatibility check: ${when{model.gate==Gate.UNSUPPORTED->"not supported (stopped safely)";LocalAdbSession.compatibilityConfirmed->"passed";else->"not checked yet (connect once and copy again)"}}",
             "Automatic management: ${if(model.autoManagement)"on" else "off"}",
-            "Start: ${if(PcStart.chosen(this))"PC" else "Wi-Fi"} (wireless pairing ${if(getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null)"yes" else "no"}), background watch ${if(model.backgroundWatch){if(model.watchRunning)"running" else if(WatchNotification.awaitingContact(this,model.usbDebugging))"connection unconfirmed" else "stopped"} else "off"}","App scope: ${model.applicationScope.name}",
+            "Start: ${if(ShizukuStart.chosen(this))"Shizuku (${ShizukuStart.state(this)})" else if(PcStart.chosen(this))"PC" else "Wi-Fi"} (wireless pairing ${if(getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null)"yes" else "no"}), background watch ${if(model.backgroundWatch){if(model.watchRunning)"running" else if(WatchNotification.awaitingContact(this,model.usbDebugging))"connection unconfirmed" else "stopped"} else "off"}","App scope: ${model.applicationScope.name}",
             "Registered apps: ${model.visibleEntries.count{it.enabled}} (applied ${model.lastVerifiedAppliedCount}, reapply needed ${model.reapplyCount})",
             WatchDiagnostics.report(this))+
             // Apps that need the person: state and reason only, never their names (README privacy promise).
@@ -668,6 +671,7 @@ class MainActivity : ComponentActivity() {
         val app=applicationContext
         val reapplying=if(hide&&!show)model.entries.filter{it.enabled}.map{it.identity.packageName}.toSet() else emptySet()
         val expectedInstalls=if(auto) model.entries.filter{it.enabled&&it.identity.userId==0}.associate{it.identity.packageName to it.identity} else emptyMap()
+        val assumeOn=if(hide&&!show&&!auto) model.discovered.filter{it.packageName in targets&&model.assumesOn(it)}.associate{it.packageName to it.uid} else emptyMap()
         val total=if(targets.isEmpty())requested.size else targets.size
         val started=BatchRuntime.start(total,hide,show,auto,beforeUninstall) { report ->
             if(!hide&&!show){
@@ -684,7 +688,7 @@ class MainActivity : ComponentActivity() {
                 // left and says not to uninstall yet (full review 2026-11-07). Not connected: nothing changes, press again.
                 if(unavailable.isNotEmpty())return@start BatchOutcome(false,emptyList(),journal.entries(),emptyList(),error=unavailable,beforeUninstall=beforeUninstall&&packages.isEmpty())
             }
-            BatchPipeline.run(app,targets,groupMap,hide,show,auto,beforeUninstall,reapplying,ReapplySource.APP_OPEN,{ForegroundState.canStartTargets},background=false,report=report,expectedInstalls=expectedInstalls)
+            BatchPipeline.run(app,targets,groupMap,hide,show,auto,beforeUninstall,reapplying,ReapplySource.APP_OPEN,{ForegroundState.canStartTargets},background=false,report=report,expectedInstalls=expectedInstalls,assumeOn=assumeOn)
         }
         if(started)skipNotice=if(needsCheck>0)"확인이 필요한 ${needsCheck}개 앱은 건너뛰었어요. 홈 목록에서 상태를 확인해주세요." else ""
         if(started)model=model.copy(busy=true,operationHide=hide,operationShow=show,autoReapplying=auto,progress=BatchProgress(0,total),completion=null,restoreSkipped=needsCheck,loadingApps=false,notice="",wirelessWarning="",batchResults=emptyList())
@@ -695,12 +699,30 @@ class MainActivity : ComponentActivity() {
         /** Work that must finish even when the screen is recreated (uninstall cleanup). */
         val cleanup=CoroutineScope(SupervisorJob()+Dispatchers.IO) }
     private fun openBackend(){openBackend(false)}
-    private fun openBackend(wirelessSetup:Boolean){pendingRestore=if(model.page==Page.RESTORE)model.homePicked else emptySet();checkOnResume=true;refreshJob?.cancel();discoveryJob?.cancel();invalidateScan();startActivity(Intent(this,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,wirelessSetup))}
+    private fun openBackend(wirelessSetup:Boolean,shizukuSwitch:Boolean=false){pendingRestore=if(model.page==Page.RESTORE)model.homePicked else emptySet();checkOnResume=true;refreshJob?.cancel();discoveryJob?.cancel();invalidateScan();startActivity(Intent(this,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,wirelessSetup).putExtra(LocalAdbSetupActivity.SHIZUKU_SWITCH,shizukuSwitch))}
     private fun <T> localBatch(userAction:Boolean=true,forceWireless:Boolean=false,block:()->T):T {
         return WirelessWork.run(this,userAction,endpointPort,onCleanup={cleanupNotice=it},hold=true,forceWireless=forceWireless){active->
             backend=active
             engine=SafetyEngine(active,store,System::currentTimeMillis,{BootSession.current(this)},observe=active::recordVerification)
             block()
+        }
+    }
+    /** Shizuku mode's problem in one sentence for Home and Settings; empty while Shizuku is ready. */
+    private fun shizukuIssue()=if(!ShizukuStart.chosen(this))"" else when(ShizukuStart.state(this)){
+        ShizukuStart.State.MISSING->"Shizuku가 설치되어 있지 않아요. Shizuku를 설치하거나 설정의 연결 방식에서 bluedotOFF 직접 연결로 바꿔주세요."
+        ShizukuStart.State.OFF->"Shizuku가 꺼져 있어요. Shizuku를 켠 뒤 bluedotOFF로 돌아오면 감시를 다시 시작해요."
+        ShizukuStart.State.ROOT->"루트 권한으로 실행 중인 Shizuku는 지원하지 않아요. Shizuku를 무선 디버깅으로 시작해주세요."
+        ShizukuStart.State.NOT_ALLOWED->"Shizuku에서 bluedotOFF를 허용해주세요. 허용한 뒤 돌아오면 감시를 다시 시작해요."
+        ShizukuStart.State.READY->""
+    }
+    /** Settings → 연결 방식: Shizuku mode is PC start with Shizuku as the starter; setup then starts the watch through Shizuku. */
+    private fun useShizuku(){
+        ScopeDialogs.watch(this,"Shizuku로 연결할까요?",LocalAdbSetupActivity.SHIZUKU_INTRO,"Shizuku로 연결"){
+            // Backing out of setup's Shizuku step goes back to this mode, PC start included (Gemini review).
+            getSharedPreferences("ui-state",0).edit().putBoolean("shizukuFromPc",PcStart.chosen(this)).apply()
+            ShizukuStart.choose(this,true)
+            if(!BackgroundWatch.enabled(this)){BackgroundWatch.set(this,true);getSharedPreferences("ui-state",0).edit().putBoolean("pcStartWatchOn",true).apply()}
+            openBackend(false,shizukuSwitch=true)
         }
     }
     /** Trying Wi-Fi keeps the running watch and the PC restart choice until setup succeeds. */

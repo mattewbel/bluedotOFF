@@ -52,6 +52,10 @@ internal interface SetupRuntime {
     val pcStart:Boolean get()=false
     val pcHelper:Boolean get()=false
     fun choosePcStart(on:Boolean) {}
+    /** 1.3.6 Shizuku mode (PC start with Shizuku as the starter), and the one-time offer while Shizuku is installed. */
+    val shizuku:Boolean get()=false
+    val shizukuOffer:Boolean get()=false
+    fun chooseShizuku(on:Boolean) {}
 }
 internal class AndroidSetupRuntime(private val context:Context,private var wirelessSetup:Boolean=false):SetupRuntime {
     override fun keepPairingAlive(required:Boolean):Boolean {
@@ -75,7 +79,8 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
     override fun completeFinalCheck(){check(ui.edit().putBoolean("finalCheckResolved",true).commit())}
     override fun verifyConnection(port:Int,started:()->Unit,current:()->Boolean){
         if(!current())throw java.util.concurrent.CancellationException()
-        WirelessWork.run(context,true,port,beforeDisable={ending=true}){backend->
+        // A switch back from PC start or Shizuku proves the wireless connection itself, not the running helper (Codex review).
+        WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=wirelessSetup,standalone=!pcStart){backend->
             started();backend.verify();JournalStore(context).entries()
             if(!current())throw java.util.concurrent.CancellationException()
         }
@@ -87,7 +92,7 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
         val controls=WirelessControls(context)
         controls.setConsent(true) // Only the explicit final-step action calls this.
         try {
-            WirelessWork.run(context,true,port,beforeDisable={ending=true},onCleanup={notice->
+            WirelessWork.run(context,true,port,beforeDisable={ending=true},standalone=!pcStart,onCleanup={notice->
                 if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
             }){backend->if(!controls.granted)backend.grantSelfAutomaticPermission()}
             check(controls.granted)
@@ -125,7 +130,7 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
         val revision=cache.revision()
         val valid={current()&&cache.revision()==revision}
         // Publish only after WirelessWork confirms helper EXIT/socket close.
-        val prepared=WirelessWork.run(context,true,port,beforeDisable={ending=true},onCleanup={notice->
+        val prepared=WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=wirelessSetup,standalone=!pcStart,onCleanup={notice->
             if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
         }){backend->
             started()
@@ -144,8 +149,12 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
     }
     override fun cancelPairing()=LocalAdbSession.cancelPairing()
     override val pcStart get()=!wirelessSetup&&PcStart.chosen(context)
-    override val pcHelper get()=WatchClient.available(context)
+    // Switching to Shizuku with a helper started another way: Shizuku itself must be ready too (Gemini review).
+    override val pcHelper get()=WatchClient.available(context)&&(!shizuku||ShizukuStart.state(context)==ShizukuStart.State.READY)
     override fun choosePcStart(on:Boolean){wirelessSetup=false;PcStart.choose(context,on)}
+    override val shizuku get()=pcStart&&ShizukuStart.chosen(context)
+    override val shizukuOffer get()=!wirelessSetup&&!PcStart.chosen(context)&&!ShizukuStart.offered(context)&&ShizukuStart.installed(context)
+    override fun chooseShizuku(on:Boolean){wirelessSetup=false;ShizukuStart.choose(context,on)}
     override fun debugReadOnly(port:Int,interrupt:Boolean) {
         check(app.bluedotoff.BuildConfig.DEBUG)
         if(interrupt)LocalAdbSession.interruptionProof(context,port)

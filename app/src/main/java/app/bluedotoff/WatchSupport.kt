@@ -31,7 +31,7 @@ object BackgroundWatch {
         if(!on)app.bluedotoff.adb.WatchClient.watchDisabled(c)
     }
     /** Watching (re)started: the next stop (and USB coming back) may be announced again. */
-    fun running(c:Context){prefs(c).edit().remove("watchStopNotified").remove("watchUsbBackNotified").putBoolean("watchRunning",true).apply();c.getSystemService(NotificationManager::class.java).cancel(4201)}
+    fun running(c:Context)=WatchNotification.clearEpisode(c,running=true)
     /** Process-wide: when USB debugging comes back while watching is stopped, say how to start it again (once per stop). */
     fun observeUsb(c:Context){
         val ctx=c.applicationContext
@@ -46,6 +46,25 @@ object WatchNotification {
     const val CHANNEL="watch"
     private const val ID=4201
     private const val UNCONFIRMED="CONTACT_UNCONFIRMED"
+    private const val STOP_OUTCOME="watchStopNoticeOutcome"
+    private const val STOP_OUTCOME_AT="watchStopNoticeOutcomeAt"
+    private const val STOP_OUTCOME_REASON="watchStopNoticeOutcomeReason"
+    private const val EPISODE_DELIVERY="watchStopNoticeDelivery"
+    private enum class Delivery(val label:String) { DENIED("denied"), APP_DISABLED("app notifications disabled"), CHANNEL_OFF("channel disabled"), ACCEPTED("post accepted"), FAILED("post failed") }
+    /** English diagnostic line for the most recent stop-notice delivery attempt. Kept across recovery. */
+    fun lastStopNoticeOutcome(c:Context):String? {
+        val p=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
+        val outcome=p.getString(STOP_OUTCOME,null)?.takeIf{value->Delivery.entries.any{it.label==value}}?:return null
+        val at=p.getLong(STOP_OUTCOME_AT,0L)
+        val time=if(at>0) java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.ofEpochMilli(at)) else "time unavailable"
+        val reason=p.getString(STOP_OUTCOME_REASON,null)?.takeIf{it==UNCONFIRMED||Reason.entries.any{r->r.name==it}}?.let{" ($it)"}.orEmpty()
+        return "Last watch stop notification: $outcome$reason at $time."
+    }
+    private fun saveStopOutcome(c:Context,reason:String,outcome:Delivery) {
+        c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit()
+            .putString(STOP_OUTCOME,outcome.label).putString(STOP_OUTCOME_REASON,reason).putString(EPISODE_DELIVERY,outcome.label)
+            .putLong(STOP_OUTCOME_AT,System.currentTimeMillis()).apply()
+    }
     // Display only: a previous live owner may still be reconnecting after the UI process was recreated.
     fun awaitingContact(c:Context,usbOn:Boolean):Boolean {
         val prefs=c.getSharedPreferences("ui-state",0)
@@ -57,17 +76,35 @@ object WatchNotification {
         }
     }
     fun unconfirmed(c:Context)=c.getSharedPreferences("ui-state",0).getString("watchStopNotified",null)==UNCONFIRMED
-    internal fun clearDisabled(c:Context){
-        c.getSharedPreferences("ui-state",0).edit().remove("watchStopNotified").remove("watchUsbBackNotified").apply()
+    internal fun contactNoticeHandled(c:Context):Boolean {
+        val prefs=c.getSharedPreferences("ui-state",0)
+        val reason=prefs.getString("watchStopNotified",null) ?: return false
+        return reason!=UNCONFIRMED || !shouldRetryDelivery(prefs)
+    }
+    /** True only when the current enabled stop has a recorded attempt that was not accepted by Android. */
+    fun noticeWasBlockedForCurrentStop(c:Context):Boolean {
+        if(!BackgroundWatch.enabled(c))return false
+        val p=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
+        val reason=p.getString("watchStopNotified",null)?:return false
+        if(reason==UNCONFIRMED)return false
+        val result=p.getString(EPISODE_DELIVERY,null)
+        return Delivery.entries.any { it!=Delivery.ACCEPTED && it.label==result }
+    }
+    internal fun clearDisabled(c:Context)=clearEpisode(c,running=false)
+    @Synchronized internal fun clearEpisode(c:Context,running:Boolean){
+        c.getSharedPreferences("ui-state",0).edit().remove("watchStopNotified").remove("watchUsbBackNotified")
+            .remove(EPISODE_DELIVERY).putBoolean("watchRunning",running).apply()
         c.getSystemService(NotificationManager::class.java).cancel(ID)
     }
     /** Lack of a report is not proof that the helper died. A confirmed stop may supersede this notice. */
-    fun contactMissing(c:Context){
+    fun contactMissing(c:Context)=synchronized(this){
         val prefs=c.getSharedPreferences("ui-state",0)
-        if(!BackgroundWatch.enabled(c)||prefs.contains("watchStopNotified"))return
-        prefs.edit().putString("watchStopNotified",UNCONFIRMED).apply()
-        WatchDiagnostics.record(c,WatchDiagnostics.Event.CONTACT_UNCONFIRMED)
-        post(c,"백그라운드 감시 연결을 확인하지 못했어요",UiText.text(c,"아직 감시의 응답이 없어요. bluedotOFF를 열어 상태를 확인해주세요."),usbAction=false)
+        if(!BackgroundWatch.enabled(c))return
+        val already=prefs.getString("watchStopNotified",null)
+        if(already!=null && (already!=UNCONFIRMED || !shouldRetryDelivery(prefs)))return
+        prefs.edit().putString("watchStopNotified",UNCONFIRMED).putString(EPISODE_DELIVERY,"pending").apply()
+        if(already==null)WatchDiagnostics.record(c,WatchDiagnostics.Event.CONTACT_UNCONFIRMED)
+        saveStopOutcome(c,UNCONFIRMED,post(c,"백그라운드 감시 연결을 확인하지 못했어요",UiText.text(c,"아직 감시의 응답이 없어요. bluedotOFF를 열어 상태를 확인해주세요."),usbAction=false))
     }
     enum class Reason(val message:String){
         BOOT("휴대폰이 다시 시작되어 백그라운드 감시가 멈췄어요."),
@@ -77,7 +114,9 @@ object WatchNotification {
     }
     /** What the user does to start watching again. Automatic management turns wireless debugging on by itself;
      *  without it the user turns it on too. Pairing is not needed again. */
-    fun advice(usbOn:Boolean,autoManaged:Boolean,pcOnly:Boolean=false)=when{
+    fun advice(usbOn:Boolean,autoManaged:Boolean,pcOnly:Boolean=false,shizuku:Boolean=false)=when{
+        shizuku&&!usbOn->"USB 디버깅을 다시 켜고, Shizuku가 켜져 있는지 확인한 뒤 bluedotOFF를 열어주세요."
+        shizuku->"다시 켜려면 Shizuku를 켠 뒤 bluedotOFF를 열어주세요."
         pcOnly&&!usbOn->"USB 디버깅을 다시 켜고, PC에서 bluedotOFF 시작 명령을 다시 실행해주세요."
         pcOnly->"다시 켜려면 PC에서 bluedotOFF 시작 명령을 다시 실행해주세요."
         !usbOn&&autoManaged->"USB 디버깅을 다시 켜고, Wi-Fi에 연결된 상태에서 bluedotOFF를 열어주세요."
@@ -88,21 +127,33 @@ object WatchNotification {
     private fun autoManaged(c:Context)=app.bluedotoff.adb.WirelessControls(c).let{it.consent&&it.granted}
     /** Once per stop: later reports stay quiet until watching runs again ([BackgroundWatch.running]). */
     fun stopped(c:Context,reason:Reason){
+        // Query external state before serializing the notification and its delivery record.
+        val usbOff=app.bluedotoff.adb.WatchClient.usbState(c)==app.bluedotoff.adb.WatchClient.UsbState.OFF
+        val recoveryEligible=reason==Reason.BOOT&&RestartRecoveryJob.eligible(c)
+        synchronized(this){stoppedLocked(c,reason,usbOff,recoveryEligible)}
+    }
+    private fun stoppedLocked(c:Context,reason:Reason,usbOff:Boolean,recoveryEligible:Boolean){
         c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit().putBoolean("watchRunning",false).apply()
         if(!BackgroundWatch.enabled(c))return
         if(reason==Reason.BOOT)WatchDiagnostics.record(c,WatchDiagnostics.Event.BOOT)
         // R-1: the after-restart job starts it again on Wi-Fi; the re-apply notice already says what to do if it cannot.
-        if(reason==Reason.BOOT&&RestartRecoveryJob.eligible(c))return
+        if(recoveryEligible)return
         val prefs=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
-        if(prefs.contains("watchStopNotified")&&!unconfirmed(c))return
-        if(reason==Reason.USB_DEBUGGING_OFF)WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_OFF)
-        if(reason==Reason.USB_STATE_UNKNOWN)WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_UNKNOWN)
-        prefs.edit().putString("watchStopNotified",reason.name).apply()
+        val reasonName=reason.name
+        val previous=prefs.getString("watchStopNotified",null)
+        if(previous!=null && previous!=UNCONFIRMED && !shouldRetryDelivery(prefs))return
+        if(previous!=reasonName && reason==Reason.USB_DEBUGGING_OFF)WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_OFF)
+        if(previous!=reasonName && reason==Reason.USB_STATE_UNKNOWN)WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_UNKNOWN)
+        prefs.edit().putString("watchStopNotified",reasonName).putString(EPISODE_DELIVERY,"pending").apply()
         WatchLog.event("state","watchStopNotice reason=${reason.name}")
-        val usbOff=app.bluedotoff.adb.WatchClient.usbState(c)==app.bluedotoff.adb.WatchClient.UsbState.OFF
         val message=UiText.text(c,reason.message)
-        val text=if(reason==Reason.USB_STATE_UNKNOWN)message else message+" "+UiText.text(c,advice(!usbOff,autoManaged(c),app.bluedotoff.adb.PcStart.chosen(c)))
-        post(c,"백그라운드 감시가 멈췄어요",text,usbAction=usbOff)
+        val text=if(reason==Reason.USB_STATE_UNKNOWN)message else message+" "+UiText.text(c,advice(!usbOff,autoManaged(c),app.bluedotoff.adb.PcStart.chosen(c),app.bluedotoff.adb.ShizukuStart.chosen(c)))
+        saveStopOutcome(c,reasonName,post(c,"백그라운드 감시가 멈췄어요",text,usbAction=usbOff))
+    }
+    // Older releases stored the stop reason alone. Preserve their once-per-stop behavior.
+    private fun shouldRetryDelivery(prefs:android.content.SharedPreferences):Boolean {
+        val result=prefs.getString(EPISODE_DELIVERY,null) ?: return false
+        return result!=Delivery.ACCEPTED.label
     }
     /** USB debugging is on again while watching is stopped (the app is not open; an open app starts it by itself). */
     fun usbBack(c:Context){
@@ -110,19 +161,21 @@ object WatchNotification {
         val prefs=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
         if(prefs.getBoolean("watchUsbBackNotified",false))return
         prefs.edit().putBoolean("watchUsbBackNotified",true).apply()
-        post(c,"USB 디버깅이 켜졌어요",UiText.text(c,if(app.bluedotoff.adb.PcStart.chosen(c))"PC에서 bluedotOFF 시작 명령을 실행하면 백그라운드 감시를 다시 시작해요." else if(autoManaged(c))"Wi-Fi에 연결된 상태에서 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요." else "Wi-Fi에 연결해 무선 디버깅을 켠 뒤 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요."),usbAction=false)
+        post(c,"USB 디버깅이 켜졌어요",UiText.text(c,if(app.bluedotoff.adb.ShizukuStart.chosen(c))"Shizuku가 켜져 있으면 bluedotOFF를 열 때 백그라운드 감시를 다시 시작해요." else if(app.bluedotoff.adb.PcStart.chosen(c))"PC에서 bluedotOFF 시작 명령을 실행하면 백그라운드 감시를 다시 시작해요." else if(autoManaged(c))"Wi-Fi에 연결된 상태에서 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요." else "Wi-Fi에 연결해 무선 디버깅을 켠 뒤 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요."),usbAction=false)
     }
-    private fun post(c:Context,title:String,text:String,usbAction:Boolean){
-        if(android.os.Build.VERSION.SDK_INT>=33&&c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)return
-        val manager=c.getSystemService(NotificationManager::class.java)
-        if(!manager.areNotificationsEnabled())return
-        manager.createNotificationChannel(NotificationChannel(CHANNEL,UiText.text(c,"백그라운드 감시"),NotificationManager.IMPORTANCE_DEFAULT).apply{description=UiText.text(c,"백그라운드 감시가 멈췄을 때 알려드려요.")})
-        val open=PendingIntent.getActivity(c,ID,Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val builder=Notification.Builder(c,CHANNEL).setSmallIcon(R.drawable.ic_dot).setContentTitle(UiText.text(c,title)).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text)).setContentIntent(open).setAutoCancel(true)
-        // Straight to Developer options, where USB debugging is switched on.
-        if(usbAction)builder.addAction(Notification.Action.Builder(null,UiText.text(c,"USB 디버깅 켜기"),
-            PendingIntent.getActivity(c,ID+1,Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())
-        try{manager.notify(ID,builder.build())}catch(_:SecurityException){/* Notifications are optional. */}
+    private fun post(c:Context,title:String,text:String,usbAction:Boolean):Delivery{
+        return try {
+            if(android.os.Build.VERSION.SDK_INT>=33&&c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)return Delivery.DENIED
+            val manager=c.getSystemService(NotificationManager::class.java)
+            if(!manager.areNotificationsEnabled())return Delivery.APP_DISABLED
+            if(manager.getNotificationChannel(CHANNEL)?.importance==NotificationManager.IMPORTANCE_NONE)return Delivery.CHANNEL_OFF
+            manager.createNotificationChannel(NotificationChannel(CHANNEL,UiText.text(c,"백그라운드 감시"),NotificationManager.IMPORTANCE_DEFAULT).apply{description=UiText.text(c,"백그라운드 감시가 멈췄을 때 알려드려요.")})
+            val open=PendingIntent.getActivity(c,ID,Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val builder=Notification.Builder(c,CHANNEL).setSmallIcon(R.drawable.ic_dot).setContentTitle(UiText.text(c,title)).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text)).setContentIntent(open).setAutoCancel(true)
+            if(usbAction)builder.addAction(Notification.Action.Builder(null,UiText.text(c,"USB 디버깅 켜기"),
+                PendingIntent.getActivity(c,ID+1,Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())
+            manager.notify(ID,builder.build());Delivery.ACCEPTED
+        }catch(_:SecurityException){Delivery.FAILED}catch(_:RuntimeException){Delivery.FAILED}
     }
 }
 

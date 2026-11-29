@@ -226,6 +226,35 @@ class SetupScreenTest {
         assertFalse(activity.isFinishing);assertFalse(runtime.pcStart);assertFalse(BackgroundWatch.enabled(context))
         assertEquals(SetupStage.WIFI_NOT_CONNECTED,SetupFlow.stage(session.facts))
     }
+    /** 1.3.6 (issue #10): an installed Shizuku is offered after the developer step; the watch notice first, then Shizuku's
+     *  own step (Shizuku off here: turn it on first, with an open button); the direct link goes back to the Wi-Fi steps. */
+    @Test fun shizukuOfferLeadsToShizukusStepAndBack(){
+        android.provider.Settings.Global.putInt(context.contentResolver,android.provider.Settings.Global.ADB_ENABLED,1)
+        BackgroundWatch.set(context,false);context.getSharedPreferences("ui-state",0).edit().remove("pcStartWatchOn").commit()
+        shadowOf(context.packageManager).installPackage(android.content.pm.PackageInfo().apply{packageName=ShizukuStart.PACKAGE;applicationInfo=android.content.pm.ApplicationInfo().apply{packageName=ShizukuStart.PACKAGE}})
+        runtime.wifiConnected=false;runtime.wireless=false;runtime.shizukuOffer=true
+        val views=show("05d-shizuku-offer")
+        val activity=controller!!.get()
+        fun views()=descendants(activity.findViewById<ViewGroup>(android.R.id.content))
+        assertEquals(SetupStage.SHIZUKU_OFFER,SetupFlow.stage(session.facts))
+        assertEquals(listOf("Shizuku로 연결"),views.filterIsInstance<Button>().map{it.text.toString()})
+        compose.mainClock.autoAdvance=false
+        views.filterIsInstance<Button>().single().performClick()
+        shadowOf(Looper.getMainLooper()).idle();compose.mainClock.advanceTimeBy(100)
+        compose.onNodeWithText("Shizuku로 연결할까요?").assertExists()
+        compose.onNodeWithText("Shizuku로 연결 (5초)").assertIsNotEnabled()
+        compose.mainClock.advanceTimeBy(5100)
+        compose.onNodeWithText("Shizuku로 연결").assertIsEnabled().performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(BackgroundWatch.enabled(context));assertTrue(runtime.shizuku);assertTrue(runtime.pcStart)
+        assertEquals(SetupStage.SHIZUKU_START,SetupFlow.stage(session.facts))
+        assertTrue(views().filterIsInstance<TextView>().any{it.text=="연결 준비 · 4 / 7"})
+        assertTrue(views().filterIsInstance<TextView>().any{it.text.startsWith("Shizuku를 먼저 켜 주세요")})
+        assertEquals(listOf("Shizuku 열기"),views().filterIsInstance<Button>().map{it.text.toString()})
+        views().filterIsInstance<TextView>().single{it.text=="bluedotOFF로 직접 연결할게요"}.performClick()
+        assertFalse(runtime.pcStart);assertFalse(runtime.shizuku);assertFalse(BackgroundWatch.enabled(context))
+        assertEquals(SetupStage.WIFI_NOT_CONNECTED,SetupFlow.stage(session.facts))
+    }
     /** A killed process restores the original launch Intent, not the locally changed one. */
     @Test fun backOnPcChosenHereSurvivesProcessStateRestoration(){
         android.provider.Settings.Global.putInt(context.contentResolver,android.provider.Settings.Global.ADB_ENABLED,1)

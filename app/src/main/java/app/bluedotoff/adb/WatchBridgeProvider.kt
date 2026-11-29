@@ -61,7 +61,10 @@ class WatchBridgeProvider:ContentProvider() {
             val draining=WatchClient.draining(b)
             val retryContact=!enabled&&!draining&&WatchClient.retryUsbContact(c,b)
             putBoolean("enabled",enabled)
-            if(enabled) WatchClient.exitReceiver(c,b)?.let { putBinder(WatchExitReport.EXTRA,it) }
+            if(enabled) {
+                WatchClient.exitReceiver(c,b)?.let { putBinder(WatchExitReport.EXTRA,it) }
+                WatchClient.observeContactPower(c,b)
+            }
             putBoolean("draining",draining)
             putBoolean("retryContact",retryContact)
             if(method=="attach"&&extras.getBoolean("initialContact")&&!enabled&&!draining&&!retryContact&&

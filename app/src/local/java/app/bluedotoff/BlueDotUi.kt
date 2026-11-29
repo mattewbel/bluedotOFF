@@ -70,7 +70,8 @@ fun TargetState.label(): String = when(this) {
     TargetState.UNSUPPORTED_STATE -> "권한 상태 확인 필요"
     TargetState.MISSING_TARGET -> "삭제된 앱 · 조치 필요 없음"
     TargetState.SHARED_UID_BLOCKED -> "다른 앱과 묶임 · 적용 불가"
-    TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW -> "앱 묶음 변경 · 확인 필요"
+    TargetState.SHARED_UID_CHANGED -> "앱 묶음 변경 · 확인 필요"
+    TargetState.NEEDS_REVIEW -> "확인 필요"
     TargetState.SHIZUKU_REQUIRED -> "연결 후 확인 필요"
     TargetState.FAILED_SAFE -> "다시 확인 필요"
     TargetState.FAILED_ROLLBACK -> "확인 필요 · 변경 잠김"
@@ -78,8 +79,17 @@ fun TargetState.label(): String = when(this) {
 }
 private fun Snapshot.blockReason(): String = rejectionReason()
 
+private fun Entry.reviewReason(): String? = when {
+    error.isNotBlank() -> UiText.error(error)
+    !enabled || restoreRequested -> null
+    state == TargetState.APPLIED && !settlingVerified -> "숨김이 유지되는지 다시 확인해야 해요."
+    state in listOf(TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE,TargetState.PENDING_SHOW,TargetState.NEEDS_REVIEW) ->
+        "작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요."
+    else -> null
+}
+
 @Composable
-fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, hide: (String)->Unit, restore: (String)->Unit, hideAll: ()->Unit, restoreAll: ()->Unit, openBackend: ()->Unit, setupBackend: ()->Unit, authorize: ()->Unit, refresh: ()->Unit, allowNotifications: ()->Unit, dismissNotifications: ()->Unit, begin: ()->Unit, loadApps: ()->Unit, clearNotice: ()->Unit, togglePick:(String)->Unit={}, addSelected:()->Unit={}, queryChanged:(String)->Unit={},filterChanged:(AppFilter)->Unit={},editHome:()->Unit={},toggleHome:(String)->Unit={},restoreSelected:()->Unit={},contentShown:()->Unit={},pickerRevision:Long=0L,historyViewChanged:(HistoryView)->Unit={},pickerViewChanged:(PickerView)->Unit={},wirelessExit:()->Unit={},toggleAll:()->Unit={},managementChanged:(Boolean)->Unit={},removeManagementPermission:()->Unit={},sharedInspect:(String)->Unit={},sharedAccept:()->Unit={},sharedDismiss:()->Unit={},scopeChange:()->Unit={},reapplyNeeded:(List<String>)->Unit={},notificationChanged:(Boolean)->Unit={},recheck:()->Unit={},bigGroupsAccept:()->Unit={},bigGroupsDismiss:()->Unit={},restorePickAll:(List<String>)->Unit={},rejectedDismiss:()->Unit={},showPick:(String)->Unit={},showPickAll:(List<String>)->Unit={},showSelected:()->Unit={},refreshHistory:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},openShow:()->Unit={},beforeUninstall:()->Unit={},uninstallDismiss:()->Unit={},openAppInfo:()->Unit={},copyDiagnostics:()->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},dismissFirmwareNotice:()->Unit={},updateOfferAnswer:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},openSecurity:()->Unit={}) {
+fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, hide: (String)->Unit, restore: (String)->Unit, hideAll: ()->Unit, restoreAll: ()->Unit, openBackend: ()->Unit, setupBackend: ()->Unit, authorize: ()->Unit, refresh: ()->Unit, allowNotifications: ()->Unit, dismissNotifications: ()->Unit, begin: ()->Unit, loadApps: ()->Unit, clearNotice: ()->Unit, togglePick:(String)->Unit={}, addSelected:()->Unit={}, queryChanged:(String)->Unit={},filterChanged:(AppFilter)->Unit={},editHome:()->Unit={},toggleHome:(String)->Unit={},restoreSelected:()->Unit={},contentShown:()->Unit={},pickerRevision:Long=0L,historyViewChanged:(HistoryView)->Unit={},pickerViewChanged:(PickerView)->Unit={},wirelessExit:()->Unit={},toggleAll:()->Unit={},managementChanged:(Boolean)->Unit={},removeManagementPermission:()->Unit={},sharedInspect:(String)->Unit={},sharedAccept:()->Unit={},sharedDismiss:()->Unit={},scopeChange:()->Unit={},reapplyNeeded:(List<String>)->Unit={},notificationChanged:(Boolean)->Unit={},recheck:()->Unit={},bigGroupsAccept:()->Unit={},bigGroupsDismiss:()->Unit={},restorePickAll:(List<String>)->Unit={},rejectedDismiss:()->Unit={},showPick:(String)->Unit={},showPickAll:(List<String>)->Unit={},showSelected:()->Unit={},refreshHistory:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},openShow:()->Unit={},beforeUninstall:()->Unit={},uninstallDismiss:()->Unit={},openAppInfo:()->Unit={},copyDiagnostics:()->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},dismissFirmwareNotice:()->Unit={},updateOfferAnswer:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},openSecurity:()->Unit={},useShizuku:()->Unit={}) {
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val motion = ValueAnimator.areAnimatorsEnabled()
@@ -88,7 +98,10 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
     val scheme = BlueDotAppearance.scheme(context,dark,tint)
     val surface = BlueDotAppearance.scheme(context,dark,0f).surface
     // A restore that skipped apps keeps its card: the 5-second snackbar alone read as "everything was restored".
-    val expires=model.completion?.let{!it.hide&&it.error.isBlank()&&it.cleanupWarning.isBlank()&&it.results.isNotEmpty()&&it.results.all{r->r.success}}==true&&model.restoreSkipped==0
+    val expires=model.completion?.let{done->
+        done.error.isBlank()&&done.cleanupWarning.isBlank()&&done.results.isNotEmpty()&&done.results.all{it.handled}&&
+            (!done.hide||done.results.any{it.skippedAlreadyOff!=null})
+    }==true&&model.restoreSkipped==0
     var showSkipped by rememberSaveable{mutableStateOf(false)}
     var completionVisible by remember(model.completion){mutableStateOf(true)}
     LaunchedEffect(model.completion){
@@ -159,12 +172,15 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     if(!model.busy&&(!expires||completionVisible))model.completion?.takeUnless{it.hide&&it.error.isBlank()&&it.cleanupWarning.isBlank()&&it.results.isNotEmpty()&&it.results.all{r->r.success}}?.let{done->
                         Surface(Modifier.fillMaxWidth().padding(bottom=8.dp),shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.secondaryContainer){
                             Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
-                                Text(done.summary(),style=MaterialTheme.typography.titleSmall)
+                                val headline=done.summary()
+                                Text(headline,style=MaterialTheme.typography.titleSmall)
+                                if(done.results.any{it.skippedAlreadyOff!=null} && headline!=done.alreadyOffNotice())
+                                    Text(done.alreadyOffNotice(),style=MaterialTheme.typography.bodySmall)
                                 if(!done.hide&&!done.show&&model.restoreSkipped>0){
                                     Text("확인이 필요한 ${model.restoreSkipped}개 앱은 건너뛰었어요.",style=MaterialTheme.typography.bodySmall)
                                     if(model.otherCheckCount>0)TextButton(onClick={showSkipped=true}){Text("남은 앱 보기")}
                                 }
-                                if(done.error.isNotBlank())Text(UiText.error(done.error),style=MaterialTheme.typography.bodySmall)
+                                if(done.error.isNotBlank() && UiText.error(done.error)!=headline)Text(UiText.error(done.error),style=MaterialTheme.typography.bodySmall)
                                 // Leaving the screen stops the batch; the unfinished apps stay selected, so say so (1.1.5).
                                 if(!done.auto&&done.error.contains("화면을 떠나")){val left=when{done.show->if(model.page==Page.SHOW)model.showPicked.size else 0;done.hide->if(model.page==Page.PICK)model.picked.size else 0;else->if(model.page==Page.RESTORE)model.homePicked.size else 0}
                                     if(left>0)Text("남은 ${left}개 앱은 선택된 그대로예요. 아래 버튼을 다시 누르면 이어서 진행해요.",style=MaterialTheme.typography.bodySmall)}
@@ -176,7 +192,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                         }
                     }
                     Box(Modifier.weight(1f)) { CompositionLocalProvider(LocalBottomActions provides reportActions) {
-                    if(model.page==Page.HELP) HelpScreen(openBackend,setupBackend,{navigate(model.pageBack)},setupFirst=model.gate!=Gate.READY,pcOnly=model.pcOnly)
+                    if(model.page==Page.HELP) HelpScreen(openBackend,setupBackend,{navigate(model.pageBack)},setupFirst=model.gate!=Gate.READY,pcOnly=model.pcOnly,shizuku=model.shizuku)
                     else if(model.gate!=Gate.READY) Wizard(model,openBackend,begin,{navigate(Page.HELP)},copyDiagnostics)
                     else when(model.page) {
                         Page.HOME -> HomeScreen(model,wide,{navigate(Page.PICK)},{showRestoreMenu=true},select,openBackend,{navigate(Page.HISTORY)},hide,editHome,toggleHome,restoreSelected,wirelessExit,{showReapplyNeeded=true},recheck,openDeveloperOptions=openDeveloperOptions,dismissFirmwareNotice=dismissFirmwareNotice,openUpdate=openUpdate,skipUpdate=skipUpdate,pcStart=pcStart,watchRetry={backgroundWatchChanged(true)},openSecurity=openSecurity)
@@ -186,7 +202,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                         Page.PICK -> PickerScreen(model,togglePick,addSelected,queryChanged,loadApps,openBackend,filterChanged,pickerViewChanged,toggleAll,sharedInspect)
                         Page.DETAIL -> DetailScreen(model,hide,restore,openBackend){navigate(model.detailBack)}
                         Page.REAPPLY -> ReapplyScreen(model,hideAll,openBackend,select)
-                        Page.SETTINGS -> SettingsScreen(model,notificationChanged,openBackend,refresh,{navigate(Page.HELP)},wirelessExit,managementChanged,removeManagementPermission,scopeChange,openShow,beforeUninstall,copyDiagnostics,autoReapplyChanged,backgroundWatchChanged,openDeveloperOptions,openBattery,updateCheckChanged,checkUpdateNow,openUpdate,pcStart,wifiSetup,watchAfterUsb)
+                        Page.SETTINGS -> SettingsScreen(model,notificationChanged,openBackend,refresh,{navigate(Page.HELP)},wirelessExit,managementChanged,removeManagementPermission,scopeChange,openShow,beforeUninstall,copyDiagnostics,autoReapplyChanged,backgroundWatchChanged,openDeveloperOptions,openBattery,updateCheckChanged,checkUpdateNow,openUpdate,pcStart,wifiSetup,watchAfterUsb,useShizuku)
                         Page.HELP -> Unit
                     }
                     } }
@@ -268,6 +284,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             dismissButton={DialogCancel(onClick={showRestoreMenu=false}){Text("취소")}})
         model.uninstallCheck?.takeIf{!model.busy}?.let{left->PanelAlert(onDismissRequest=uninstallDismiss,title={Text("앱 삭제 전 복원")},
             text={Text(if(left==0&&!model.usbDebugging&&!model.connected)"숨긴 앱을 모두 원래 상태로 되돌렸고, USB 디버깅과 무선 디버깅도 꺼져 있어요. 이제 bluedotOFF를 삭제해도 돼요. 앱을 삭제하면 권한과 연결 정보도 함께 지워져요."
+                else if(left==0&&model.shizuku)"숨긴 앱을 모두 원래 상태로 되돌렸어요. 이제 bluedotOFF를 삭제해도 돼요. 앱을 삭제하면 권한과 연결 정보도 함께 지워져요. USB 디버깅과 무선 디버깅은 Shizuku가 쓸 수 있어서 그대로 뒀어요."
                 else if(left==0)"숨긴 앱을 모두 원래 상태로 되돌렸어요. 이제 bluedotOFF를 삭제해도 돼요. 앱을 삭제하면 권한과 연결 정보도 함께 지워져요. USB 디버깅이나 무선 디버깅이 켜져 있다면 개발자 옵션에서 꺼주세요." else "${left}개 앱을 지금 복원하지 못했어요. 홈의 ‘등록한 앱’에서 상태를 확인한 뒤 다시 눌러주세요. 이 앱들이 남아 있는 동안에는 bluedotOFF를 삭제하지 마세요.")},
             confirmButton={if(left==0)DialogAction(onClick={uninstallDismiss();openAppInfo()}){Text("앱 정보 열기")} else DialogAction(onClick=uninstallDismiss){Text("확인")}},
             dismissButton={if(left==0)DialogCancel(onClick=uninstallDismiss){Text("닫기")}})}
@@ -323,12 +340,15 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
     val context=LocalContext.current
     val watchPrefs=remember(context){context.getSharedPreferences("ui-state",0)}
     var watchUnconfirmed by remember(context,m.usbDebugging){mutableStateOf(WatchNotification.awaitingContact(context,m.usbDebugging))}
+    var watchNoticeBlocked by remember(context){mutableStateOf(WatchNotification.noticeWasBlockedForCurrentStop(context))}
     DisposableEffect(watchPrefs,m.usbDebugging){
         val listener=android.content.SharedPreferences.OnSharedPreferenceChangeListener{_,key->
             if(key=="watchStopNotified"||key=="watchRunning")watchUnconfirmed=WatchNotification.awaitingContact(context,m.usbDebugging)
+            if(key==null||key.startsWith("watchStop")||key=="watchRunning")watchNoticeBlocked=WatchNotification.noticeWasBlockedForCurrentStop(context)
         }
         watchPrefs.registerOnSharedPreferenceChangeListener(listener)
         watchUnconfirmed=WatchNotification.awaitingContact(context,m.usbDebugging)
+        watchNoticeBlocked=WatchNotification.noticeWasBlockedForCurrentStop(context)
         onDispose{watchPrefs.unregisterOnSharedPreferenceChangeListener(listener)}
     }
     var showCheck by rememberSaveable{mutableStateOf(false)}
@@ -432,13 +452,15 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             if(m.backgroundWatch&&!m.watchRunning&&!m.pairingExpired&&!(m.watchStarting&&m.usbDebugging)&&m.gate==Gate.READY)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
                 Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text(if(watchUnconfirmed)"백그라운드 감시 연결을 확인하지 못했어요" else "백그라운드 감시가 멈춰 있어요",style=MaterialTheme.typography.titleMedium)
+                    if(!watchUnconfirmed&&watchNoticeBlocked)Text("감시가 멈췄을 때 알림을 보내지 못했어요.",style=MaterialTheme.typography.bodyMedium)
                     // Already open on Wi-Fi: "open bluedotOFF on Wi-Fi" is done, so offer the start itself (owner 2026-10-29).
-                    val retry=m.usbDebugging&&m.wifiConnected&&!m.pcOnly
-                    if(!watchUnconfirmed)Text(if(retry)"감시를 다시 켜지 못했어요." else WatchNotification.advice(m.usbDebugging,m.autoManagement,m.pcOnly),style=MaterialTheme.typography.bodyMedium)
+                    // Shizuku mode: what Shizuku needs comes first; there is no Wi-Fi way (owner 2026-11-29).
+                    val retry=m.usbDebugging&&if(m.shizuku)m.shizukuIssue.isEmpty() else m.wifiConnected&&!m.pcOnly
+                    if(!watchUnconfirmed)Text(if(retry)"감시를 다시 켜지 못했어요." else if(m.shizuku&&m.usbDebugging)m.shizukuIssue else WatchNotification.advice(m.usbDebugging,m.autoManagement,m.pcOnly,m.shizuku),style=MaterialTheme.typography.bodyMedium)
                     if(retry)TextButton(onClick=watchRetry){Text("감시 다시 켜기")}
                     if(!m.usbDebugging)TextButton(onClick=openDeveloperOptions){Text("USB 디버깅 켜기")}
                     // Without Wi-Fi a Wi-Fi user is stuck here too, so everyone gets the PC way (owner 2026-10-21).
-                    TextButton(onClick=pcStart){Text(if(m.pcOnly)"PC로 시작하는 방법" else "Wi-Fi가 없나요? PC로 시작하기")}
+                    if(!m.shizuku||m.shizukuInstalled)TextButton(onClick=pcStart){Text(if(m.shizuku)"Shizuku 열기" else if(m.pcOnly)"PC로 시작하는 방법" else "Wi-Fi가 없나요? PC로 시작하기")}
                 }
             }
             Text(when{m.allLastVerifiedApplied->"적용 완료";m.reapplyCount>0->"일부 앱의\n재적용이 필요해요";m.visibleEntries.any{it.enabled}->"일부 앱의\n상태 확인이 필요해요";else->"미적용"},style=MaterialTheme.typography.displaySmall)
@@ -608,8 +630,8 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
             val searchHeight=(32f+20f*LocalDensity.current.fontScale).coerceAtLeast(52f).dp
             OutlinedTextField(m.query,queryChanged,modifier=Modifier.weight(1f).height(searchHeight),singleLine=true,placeholder={Text("앱 검색",style=MaterialTheme.typography.bodyMedium)},textStyle=MaterialTheme.typography.bodyMedium,shape=RoundedCornerShape(14.dp))
             Row(verticalAlignment=Alignment.CenterVertically){
-                Text("전체 선택",Modifier.clickable(enabled=!m.busy&&!m.loadingApps&&available.any{m.canSelect(it)||m.canPickGroup(it)},onClick=toggleAll),style=MaterialTheme.typography.bodySmall)
-                TriStateCheckbox(state=when(PickerSelection.state(available.filter{m.canSelect(it)},m.picked)){SelectionState.NONE->androidx.compose.ui.state.ToggleableState.Off;SelectionState.SOME->androidx.compose.ui.state.ToggleableState.Indeterminate;SelectionState.ALL->androidx.compose.ui.state.ToggleableState.On},onClick=toggleAll,enabled=!m.busy&&!m.loadingApps&&available.any{m.canSelect(it)||m.canPickGroup(it)})
+                Text("전체 선택",Modifier.clickable(enabled=!m.busy&&!m.loadingApps&&available.any{m.canSelectAll(it)||m.canPickGroup(it)},onClick=toggleAll),style=MaterialTheme.typography.bodySmall)
+                TriStateCheckbox(state=when(PickerSelection.state(available.filter{m.canSelectAll(it)},m.picked)){SelectionState.NONE->androidx.compose.ui.state.ToggleableState.Off;SelectionState.SOME->androidx.compose.ui.state.ToggleableState.Indeterminate;SelectionState.ALL->androidx.compose.ui.state.ToggleableState.On},onClick=toggleAll,enabled=!m.busy&&!m.loadingApps&&available.any{m.canSelectAll(it)||m.canPickGroup(it)})
             }
         }
         if(m.loadingApps)Text("앱 확인 중…",style=MaterialTheme.typography.bodySmall)
@@ -641,7 +663,8 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
         }
         reason?.let{message->PanelAlert(onDismissRequest={reason=null},title={Text("앱 확인 결과")},text={Text(message)},confirmButton={DialogAction(onClick={reason=null}){Text("확인")}})}
         if(available.isEmpty()&&unavailable.isEmpty()&&!m.loadingApps)Text("조건에 맞는 앱이 없어요.",style=MaterialTheme.typography.bodySmall)
-        Column(Modifier.fillMaxWidth().bottomActions().padding(bottom=8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text(if(unmanagedNotSensitive)"‘숨김 남음 · 기록 없음’은 bluedotOFF 기록 없이 이미 숨겨져 있는 앱이에요. 다시 숨길 필요가 없고, 설정 → ‘숨김이 남은 앱’에서 숨김을 풀 수 있어요." else "선택한 앱을 등록하고 파란 위치 표시를 숨겨요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant);Primary("${m.picked.size}개 추가",add,enabled=m.picked.isNotEmpty()&&!m.busy)}
+        Column(Modifier.fillMaxWidth().bottomActions().padding(bottom=8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text(if(unmanagedNotSensitive)"‘숨김 남음 · 기록 없음’은 기록 없이 이미 숨겨진 앱이에요. 추가하면 다시 등록해서 계속 숨겨요. 기본 앱은 원래 꺼져 있었을 수 있어서 ‘전체 선택’에서 빠져요." else "선택한 앱을 등록하고 파란 위치 표시를 숨겨요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant);// Waits while the app list loads after a rotation: without it a leftover app would be registered with OFF (Codex review).
+            Primary("${m.picked.size}개 추가",add,enabled=m.picked.isNotEmpty()&&!m.busy&&!(m.loadingApps&&m.discovered.isEmpty()))}
     }
 }
 
@@ -731,7 +754,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         val viewRow=rememberLazyListState();LaunchedEffect(m.historyView){viewRow.animateScrollToItem(HistoryView.entries.indexOf(m.historyView))}
         LazyRow(state=viewRow,horizontalArrangement=Arrangement.spacedBy(8.dp)){items(HistoryView.entries){view->FilterChip(selected=m.historyView==view,onClick={viewChanged(view)},label={Text(view.label)})}}
         // With automatic management the app connects by itself when the tab opens; only manual users must connect first.
-        if(!reapply&&!m.connected&&!m.automaticReady){Text(if(m.pcOnly)"PC에서 bluedotOFF를 다시 시작해주세요." else "현재 기록을 확인하려면 무선 디버깅으로 연결해 주세요.");TextButton(onClick=open){Text("연결 설정 열기")}}
+        if(!reapply&&!m.connected&&!m.automaticReady){Text(if(m.shizuku)"Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요." else if(m.pcOnly)"PC에서 bluedotOFF를 다시 시작해주세요." else "현재 기록을 확인하려면 무선 디버깅으로 연결해 주세요.");TextButton(onClick=open){Text("연결 설정 열기")}}
         // One progress line only: the app-wide "앱 상태 확인 중…" bar already covers a re-check, and the pull spinner
         // slides back once released (the header button keeps spinning), so no second bar or spinner over the list.
         // isRefreshing stays false, so the pull state is sent back explicitly (it would otherwise stay at the threshold).
@@ -811,8 +834,13 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         Text(if(changedSinceVerification&&e?.restoreRequested!=true)"재적용 필요" else e?.let{m.status(it)}?:"bluedotOFF 미적용",style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurface)
         // Locked states (interrupted or unconfirmed work) cannot be fixed in the app yet (BACKLOG B-1). The original
         // value is kept in the restore record, so the one thing that must not happen is clearing data or uninstalling.
+        e?.reviewReason()?.let { reason ->
+            val neutral = e.state == TargetState.FAILED_SAFE || e.error.isBlank()
+            Surface(shape=RoundedCornerShape(16.dp),color=if(neutral)MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.errorContainer) {
+                Text(reason,Modifier.padding(16.dp),color=if(neutral)MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onErrorContainer)
+            }
+        }
         if(e?.enabled==true&&e.state in listOf(TargetState.NEEDS_REVIEW,TargetState.FAILED_ROLLBACK))Text("안전을 위해 이 앱은 더 바꾸지 않도록 잠가 두었어요. 원래 상태 기록은 그대로 있어요. 앱 데이터를 지우거나 bluedotOFF를 삭제하지 말고, 설정 → 진단 정보 복사 및 보내기로 알려주세요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-        if(e?.error?.isNotBlank()==true){val recoverable=e.state==TargetState.FAILED_SAFE;Surface(shape=RoundedCornerShape(16.dp),color=if(recoverable)MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.errorContainer){Text(UiText.error(e.error),Modifier.padding(16.dp),color=if(recoverable)MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onErrorContainer)}}
         HorizontalDivider()
         Text("위치 권한",style=MaterialTheme.typography.labelLarge)
         Text(if(s==null)"기기를 연결하면 현재 상태를 확인할 수 있어요." else if(grouped&&!s.fineDeclared)"이 앱은 위치 권한을 직접 요청하지 않고, 묶음의 표시 설정을 함께 써요." else if(!s.fineGranted)"정확한 위치 허용 안 됨" else if(s.backgroundGranted)"정확한 위치 · 항상 허용" else "정확한 위치 · 사용 중 허용",style=MaterialTheme.typography.bodyLarge)
@@ -853,7 +881,8 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     val items=remember{listOf(
         Triple("AOSP ADB (pairing)","Apache License 2.0","licenses/AOSP-ADB-NOTICE.txt"),
         Triple("BoringSSL","Apache License 2.0","licenses/BoringSSL-LICENSE.txt"),
-        Triple("fiat-crypto","Apache License 2.0","licenses/Fiat-Crypto-LICENSE.txt")
+        Triple("fiat-crypto","Apache License 2.0","licenses/Fiat-Crypto-LICENSE.txt"),
+        Triple("Shizuku API","MIT License","licenses/Shizuku-API-LICENSE.txt")
     ).map{(name,license,path)->Triple(name,license,runCatching{context.assets.open(path).bufferedReader().use{it.readText()}}.getOrDefault(""))}}
     var open by remember{mutableStateOf<String?>(null)}
     PanelAlert(onDismissRequest=close,title={Text("오픈소스 라이선스")},confirmButton={DialogAction(onClick=close){Text("닫기")}},text={
@@ -867,7 +896,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     })
 }
 
-@Composable private fun SettingsScreen(m:UiModel,notificationChanged:(Boolean)->Unit,open:()->Unit,refresh:()->Unit,help:()->Unit,wirelessExit:()->Unit,managementChanged:(Boolean)->Unit,removeManagementPermission:()->Unit,scopeChange:()->Unit,openShow:()->Unit={},beforeUninstall:()->Unit={},copyDiagnostics:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={}) {
+@Composable private fun SettingsScreen(m:UiModel,notificationChanged:(Boolean)->Unit,open:()->Unit,refresh:()->Unit,help:()->Unit,wirelessExit:()->Unit,managementChanged:(Boolean)->Unit,removeManagementPermission:()->Unit,scopeChange:()->Unit,openShow:()->Unit={},beforeUninstall:()->Unit={},copyDiagnostics:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},useShizuku:()->Unit={}) {
     var uninstallConfirm by remember{mutableStateOf(false)}
     val toRestore=m.entries.count{it.enabled&&it.state!=TargetState.MISSING_TARGET}
     // Owner 2026-11-01: always asked first, and the start button waits 5 seconds so the warning is read.
@@ -877,7 +906,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         PanelAlert(onDismissRequest={uninstallConfirm=false},title={Text(if(m.journalProblem)"복원 기록을 확인하지 못했어요" else "앱 삭제 전 복원")},
             text={if(m.journalProblem)Text("앱 데이터를 지우거나 앱을 삭제하지 마세요. 기록이 사라지면 숨긴 앱을 원래대로 되돌릴 수 없어요. 설정 → 진단 정보 복사 및 보내기로 알려주세요.") else Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
                 Text(if(toRestore>0)"등록한 ${toRestore}개 앱을 모두 원래 표시 상태로 되돌리고, 백그라운드 감시와 무선 디버깅 자동 관리를 꺼요." else "되돌릴 앱은 없어요. 백그라운드 감시와 무선 디버깅 자동 관리를 꺼요.")
-                Text(if(m.autoPermission)"모두 되돌리면 USB 디버깅과 무선 디버깅도 꺼요. 끝나면 bluedotOFF를 삭제해도 되는지 알려드려요." else "끝나면 bluedotOFF를 삭제해도 되는지 알려드려요. USB 디버깅과 무선 디버깅은 그다음 개발자 옵션에서 직접 꺼주세요.")}},
+                Text(if(m.shizuku)"끝나면 bluedotOFF를 삭제해도 되는지 알려드려요. Shizuku가 쓰는 USB 디버깅과 무선 디버깅은 그대로 둬요." else if(m.autoPermission)"모두 되돌리면 USB 디버깅과 무선 디버깅도 꺼요. 끝나면 bluedotOFF를 삭제해도 되는지 알려드려요." else "끝나면 bluedotOFF를 삭제해도 되는지 알려드려요. USB 디버깅과 무선 디버깅은 그다음 개발자 옵션에서 직접 꺼주세요.")}},
             confirmButton={if(m.journalProblem)DialogAction(onClick={uninstallConfirm=false}){Text("확인")} else DialogAction(onClick={uninstallConfirm=false;beforeUninstall()},enabled=wait==0){Text(if(wait>0)"복원 시작 (${wait})" else "복원 시작")}},dismissButton={if(!m.journalProblem)DialogCancel(onClick={uninstallConfirm=false}){Text("취소")}})
     }
     val context=LocalContext.current
@@ -940,8 +969,31 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         Text("휴대폰 재시작이나 앱 업데이트로 숨김이 풀리면 알려드려요. 절전 모드에서는 알림이 오지 않을 수 있어요.",style=MaterialTheme.typography.bodySmall)
         HorizontalDivider()
         SettingsGroup("연결")
+        // 1.3.6 (issue #10): how the background watch is started; the blue name opens the switch, like the scope name.
+        var methodDialog by remember{mutableStateOf(false)}
+        FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.spacedBy(4.dp)){
+            Text("연결 방식",Modifier.align(Alignment.CenterVertically).padding(end=12.dp),style=MaterialTheme.typography.titleMedium)
+            val methodColor=if(m.busy)MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
+            Row(Modifier.align(Alignment.CenterVertically).heightIn(min=48.dp).clip(RoundedCornerShape(12.dp))
+                .clickable(enabled=!m.busy,role=androidx.compose.ui.semantics.Role.Button,onClick={methodDialog=true}).padding(start=8.dp),verticalAlignment=Alignment.CenterVertically){
+                Text(if(m.shizuku)"Shizuku" else if(m.pcOnly)"PC로 시작" else "bluedotOFF 직접 연결",style=MaterialTheme.typography.bodyLarge,color=methodColor,translate=!m.shizuku)
+                Text(" ›",style=MaterialTheme.typography.bodyLarge,color=methodColor,translate=false)
+            }
+        }
+        if(m.shizuku&&m.shizukuIssue.isNotEmpty())Text(m.shizukuIssue,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.error)
+        if(methodDialog)PanelAlert(onDismissRequest={methodDialog=false},title={Text("연결 방식")},
+            text={Text(when{m.shizuku->"지금은 Shizuku로 백그라운드 감시를 시작해요. bluedotOFF 직접 연결로 바꾸려면 Wi-Fi에서 무선 디버깅으로 연결을 한 번 마쳐야 해요. 마칠 때까지는 Shizuku 방식이 그대로예요."
+                m.shizukuInstalled->"Shizuku로 바꾸면 Wi-Fi와 무선 디버깅 없이 백그라운드 감시로 동작해요. bluedotOFF를 업데이트해도 Shizuku가 켜져 있으면 감시를 다시 시작해요. USB 디버깅은 켜 두어야 해요."
+                else->"Shizuku를 설치하면 Shizuku로 백그라운드 감시를 시작할 수 있어요. Wi-Fi와 무선 디버깅 없이 동작하고, bluedotOFF를 업데이트해도 감시를 다시 시작해요."})},
+            confirmButton={when{
+                m.shizuku->DialogAction(onClick={methodDialog=false;wifiSetup()}){Text("bluedotOFF 직접 연결로 바꾸기")}
+                m.shizukuInstalled->DialogAction(onClick={methodDialog=false;useShizuku()}){Text("Shizuku로 바꾸기")}
+                else->DialogAction(onClick={methodDialog=false}){Text("닫기")}}},
+            dismissButton={if(m.shizuku||m.shizukuInstalled)DialogCancel(onClick={methodDialog=false}){Text("취소")}})
+        if(!m.shizuku||m.autoManagement){
         Row(Modifier.toggleable(value=m.autoManagement,enabled=!m.busy||(m.autoManagement&&!m.autoReapplying),role=androidx.compose.ui.semantics.Role.Switch,onValueChange={if(m.backgroundWatch){if(it)watchAutoOn=true else watchAutoOff=true} else if(it)autoConsent=true else managementChanged(false)}),verticalAlignment=Alignment.CenterVertically){Text("무선 디버깅 자동 관리",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=m.autoManagement,onCheckedChange=null,enabled=!m.busy||m.autoManagement)}
-        Text(when{!m.backgroundWatch->"앱을 사용하는 동안 연결을 유지하고, 앱을 나가면 잠시 후 무선 디버깅을 꺼요.";m.pcOnly->"PC에서 시작했어요. 재부팅이나 업데이트 뒤에는 PC에서 시작 명령을 다시 실행해주세요.";m.autoManagement->"백그라운드 감시를 쓰는 동안에는 평소에 무선 디버깅을 켜지 않아요. 재부팅이나 업데이트 뒤 감시를 다시 켤 때만 잠깐 켜요.";else->"백그라운드 감시를 다시 켜려면 Wi-Fi에 연결하고 무선 디버깅을 직접 켠 뒤 앱을 열어주세요."},style=MaterialTheme.typography.bodySmall)
+        Text(when{!m.backgroundWatch->"앱을 사용하는 동안 연결을 유지하고, 앱을 나가면 잠시 후 무선 디버깅을 꺼요.";m.shizuku->"Shizuku로 시작해서 무선 디버깅을 쓰지 않아요.";m.pcOnly->"PC에서 시작했어요. 재부팅이나 업데이트 뒤에는 PC에서 시작 명령을 다시 실행해주세요.";m.autoManagement->"백그라운드 감시를 쓰는 동안에는 평소에 무선 디버깅을 켜지 않아요. 재부팅이나 업데이트 뒤 감시를 다시 켤 때만 잠깐 켜요.";else->"백그라운드 감시를 다시 켜려면 Wi-Fi에 연결하고 무선 디버깅을 직접 켠 뒤 앱을 열어주세요."},style=MaterialTheme.typography.bodySmall)
+        }
         // Only while it is actually connected over wireless debugging (owner 2026-10-21: shown with it off).
         if(!m.autoManagement&&!m.backgroundWatch&&m.connected){
             Text("작업이 끝나면 무선 디버깅을 꺼두세요. 적용 상태와 복원 기록은 유지돼요.",style=MaterialTheme.typography.bodySmall)
@@ -1004,7 +1056,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     }
 }
 
-@Composable private fun HelpScreen(open:()->Unit,install:()->Unit,back:()->Unit={},setupFirst:Boolean=false,pcOnly:Boolean=false) {
+@Composable private fun HelpScreen(open:()->Unit,install:()->Unit,back:()->Unit={},setupFirst:Boolean=false,pcOnly:Boolean=false,shizuku:Boolean=false) {
     @Composable fun Group(title:String)=Text(title,style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.onSurface)
     @Composable fun Topic(title:String)=Text(title,style=MaterialTheme.typography.titleMedium)
     @Composable fun Setup(){
@@ -1024,9 +1076,9 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         else{
             val context=LocalContext.current
             Group("짧은 안내")
-            Text(UsageGuide.caption(pcOnly),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            UsageGuide.items(pcOnly).forEach{(q,a)->Topic(q);Text(a,color=MaterialTheme.colorScheme.onSurfaceVariant)}
-            TextButton(onClick={ShareText.send(context,UsageGuide.text(context,pcOnly))}){Text("이 안내 보내기")}
+            Text(UsageGuide.caption(pcOnly,shizuku),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            UsageGuide.items(pcOnly,shizuku).forEach{(q,a)->Topic(q);Text(a,color=MaterialTheme.colorScheme.onSurfaceVariant)}
+            TextButton(onClick={ShareText.send(context,UsageGuide.text(context,pcOnly,shizuku))}){Text("이 안내 보내기")}
             HorizontalDivider()
         }
         Group("자주 겪는 문제")
@@ -1035,6 +1087,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         Topic("감시가 멈췄을 때")
         Text("휴대폰을 재시작하거나 bluedotOFF를 업데이트하거나 USB 디버깅을 끄면 감시가 멈추고 알림과 홈에서 알려드려요. USB 디버깅을 다시 켜고 Wi-Fi에 연결된 상태에서 bluedotOFF를 열면 다시 시작해요(자동 관리가 꺼져 있으면 무선 디버깅도 켜주세요). 처음 연결할 때처럼 코드를 다시 넣을 필요는 없어요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
         Text("휴대폰을 재시작한 경우에는 자동 관리와 앱을 열 때 자동 재적용이 켜져 있으면, Wi-Fi에 연결될 때 감시를 다시 켜고 풀린 숨김도 다시 적용해요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
+        if(shizuku)Text("Shizuku로 시작했다면 Shizuku가 켜져 있을 때 감시를 다시 시작해요. 꺼져 있으면 Shizuku를 켠 뒤 bluedotOFF를 열어주세요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
         Text("Wi-Fi가 전혀 없다면 연결 준비의 Wi-Fi 단계에서 ‘Wi-Fi가 없나요? PC로 시작하기’를 누르세요. PC에서 명령을 한 번 실행해 감시를 시작하고, 재시작이나 업데이트 뒤에는 그 명령을 다시 실행해요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
         Topic("연결이 안 될 때")
         Text("‘앱을 켤 때만 적용’으로 숨긴 뒤에는 보안 위험 자동 차단을 다시 켜도 돼요. 숨김을 확인하거나 다시 적용할 때만 설정 → 보안 및 개인정보 보호에서 잠시 꺼주세요. 백그라운드 감시 중 USB 디버깅이 꺼지면 감시가 멈춰요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1140,6 +1193,7 @@ private fun demo(applied:Boolean=false,gate:Gate=Gate.READY,page:Page=Page.HOME)
                 Column(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable{open(e.identity.packageName)}.padding(vertical=8.dp),verticalArrangement=Arrangement.spacedBy(2.dp)){
                     Text(e.label,translate=false,style=MaterialTheme.typography.titleSmall)
                     Text(m.status(e),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    e.reviewReason()?.let{Text(it,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}
                 }
                 HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.35f))
             }

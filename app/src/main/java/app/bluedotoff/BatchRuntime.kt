@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class BatchOutcome(val hide:Boolean,val results:List<BatchResult>,val entries:List<Entry>,
-    val snapshots:List<Snapshot>,val cleanupWarning:String="",val error:String="",val completedAt:Long=0,val show:Boolean=false,val auto:Boolean=false,val beforeUninstall:Boolean=false)
+    val snapshots:List<Snapshot>,val cleanupWarning:String="",val error:String="",val completedAt:Long=0,val show:Boolean=false,val auto:Boolean=false,val beforeUninstall:Boolean=false,val confirmedWrites:Int=0)
 data class BatchUiState(val id:Long=0,val progress:BatchProgress?=null,val outcome:BatchOutcome?=null,val hide:Boolean=true,val show:Boolean=false,val auto:Boolean=false) {
     val busy get()=progress!=null&&progress.phase!=BatchPhase.FINISHED
 }
@@ -33,10 +33,14 @@ object BatchRuntime {
 
 fun BatchOutcome.summary():String {
     val success=results.count{it.success}
-    val failed=results.size-success
+    val failed=results.count{!it.handled}
+    if (failed==0 && error.isNotBlank() && results.any { it.skippedAlreadyOff != null }) return UiText.error(error)
+    if (results.isNotEmpty() && results.all { it.skippedAlreadyOff != null }) return alreadyOffNotice()
     return if(failed==0&&error.isBlank()) {
         if(auto)"${success}개 앱 자동 재적용 완료" else if(hide)"${success}개 앱 적용 완료" else if(show)"${success}개 앱의 숨김을 풀었어요." else "${success}개 앱을 원래 표시 상태로 복원했어요."
     } else {
         if(auto)"자동 재적용 ${success}개 · 확인 필요 ${failed}개" else if(hide)"적용 ${success}개 · 확인 필요 ${failed}개" else if(show)"숨김 풀기 ${success}개 · 확인 필요 ${failed}개" else "원래 상태 복원 ${success}개 · 확인 필요 ${failed}개"
     }
 }
+
+internal fun BatchOutcome.alreadyOffNotice() = "표시가 이미 꺼져 있어 등록하지 않았어요 (${results.count { it.skippedAlreadyOff != null }}개)."

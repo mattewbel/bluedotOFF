@@ -25,6 +25,7 @@ object ResidentWatchHelper {
     private var appUpdatedAt=0L
     private val operationLock=Any()
     private val callbacks=Executors.newSingleThreadExecutor()
+    private val callbackQueue=WatchCallbackQueue(callbacks)
     @Volatile private var targets:Map<String,Int> = emptyMap()
     @Volatile private var targetVersion=0L
     private val delivery=WatchDelivery()
@@ -152,8 +153,9 @@ object ResidentWatchHelper {
             am.javaClass.getMethod("removeContentProviderExternalAsUser",String::class.java,IBinder::class.java,Int::class.javaPrimitiveType).apply{isAccessible=true}.invoke(am,WatchProtocol.AUTHORITY,token,0)
         }
     }
-    private fun send(method:String,packages:Set<String> = emptySet()){
-        callbacks.execute {
+    private fun send(method:String,packages:Set<String> = emptySet()) = enqueueDelivery(method,packages,false)
+    private fun enqueueDelivery(method:String,packages:Set<String>,periodic:Boolean){
+        callbackQueue.enqueue(periodic) {
             val packet=delivery.offer(packages,targets.keys)
             try { delivery.acknowledge(packet,deliver(method,packet,monitor=true)) }
             catch(_:Exception){monitorInstallOrExit()}
@@ -270,7 +272,7 @@ object ResidentWatchHelper {
         server.attachInterface(null,WatchProtocol.DESCRIPTOR)
         // An orphan whose initial handshake fails must not remain privileged indefinitely.
         phase("CLIENT_HANDSHAKE");deliver("attach",initial=true)
-        val health=object:Runnable{override fun run(){if(stopping)return;if(monitorInstallOrExit())send("state");main.postDelayed(this,60_000)}}
+        val health=object:Runnable{override fun run(){if(stopping)return;if(monitorInstallOrExit())enqueueDelivery("state",emptySet(),periodic=true);main.postDelayed(this,60_000)}}
         main.postDelayed(health,60_000)
         phase("RUNNING")
         Looper.loop()

@@ -34,6 +34,8 @@ internal class FakeSetupRuntime:SetupRuntime {
     override fun skipBatteryChoice(){batteryChoiceResolved=true}
     override var pcStart=false;override var pcHelper=false
     override fun choosePcStart(on:Boolean){pcStart=on}
+    override var shizuku=false;override var shizukuOffer=false
+    override fun chooseShizuku(on:Boolean){shizuku=on;pcStart=on;shizukuOffer=false}
     override var finalCheckResolved=true
     var initialChecks=0;var fullScans=0
     override fun completeFinalCheck(){finalCheckResolved=true}

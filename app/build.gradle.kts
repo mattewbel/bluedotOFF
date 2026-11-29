@@ -4,12 +4,23 @@ val releaseSecrets = Properties().apply {
     val secretFile = rootProject.file("../.private/bluedotOFF-release.properties")
     if(secretFile.isFile)secretFile.inputStream().use { load(it) }
 }
+// -PtestForks=N runs N test JVMs at once (owner 2026-11-29: faster builds, CPU left for other work); default 1.
+val testForks = (findProperty("testForks") as String?)?.toInt() ?: 1
+// Parallel forks race on Robolectric's shared download lock on Windows ("Couldn't create lock file"), so they read the
+// SDK jars already cached by a normal run offline. shortcut: a new SDK jar needs one run without -PtestForks first.
+val robolectricJars = layout.buildDirectory.dir("robolectric-offline")
+val robolectricOffline = tasks.register<Sync>("robolectricOfflineJars") {
+    from(fileTree("${System.getProperty("user.home")}/.m2/repository/org/robolectric/android-all-instrumented") { include("**/*.jar") })
+    eachFile { path = name }
+    includeEmptyDirs = false
+    into(robolectricJars)
+}
 android {
     namespace = "app.bluedotoff"
     compileSdk = 37
     compileSdkMinor = 0
     ndkVersion = "27.2.12479018"
-    defaultConfig { applicationId = "app.bluedotoff"; minSdk = 30; targetSdk = 37; versionCode = 74; versionName = "1.3.5" }
+    defaultConfig { applicationId = "app.bluedotoff"; minSdk = 30; targetSdk = 37; versionCode = 85; versionName = "1.3.6" }
     flavorDimensions += "transport"
     productFlavors {
         create("local") { dimension = "transport" }
@@ -26,7 +37,9 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     testOptions {
         unitTests.isIncludeAndroidResources = true
-        unitTests.all { it.maxHeapSize = "2048m"; it.forkEvery=1; it.systemProperty("screenshotDir", rootProject.layout.projectDirectory.dir("artifacts/ui-preview").asFile.absolutePath) }
+        unitTests.all { it.maxHeapSize = "2048m"; it.forkEvery=1; it.maxParallelForks=testForks
+            if(testForks>1){it.dependsOn(robolectricOffline);it.systemProperty("robolectric.offline","true");it.systemProperty("robolectric.dependency.dir",robolectricJars.get().asFile.absolutePath)}
+            it.systemProperty("screenshotDir", rootProject.layout.projectDirectory.dir("artifacts/ui-preview").asFile.absolutePath) }
     }
     signingConfigs {
         if(releaseSecrets.isNotEmpty())create("localRelease") {
@@ -48,6 +61,9 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    // 1.3.6 (issue #10): the optional Shizuku connection (MIT, licenses/Shizuku-API-LICENSE.txt).
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("androidx.compose.ui:ui-test-junit4")

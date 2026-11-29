@@ -44,9 +44,11 @@ class Review130Rc11FixesTest {
         assertTrue(JournalStore(c).commit(Entry(Identity(pkg,0,10123,listOf("signer"),100,1,100),"Map",256,true,TargetState.APPLIED,200,"fixture","boot",true,invariantDigest="fixture",settlingVerified=true)))
         (WatchClient::class.java.getDeclaredField("cooldown").apply{isAccessible=true}.get(WatchClient) as WatchCooldown).result(pkg,SystemClock.elapsedRealtime(),false)
         val done=CountDownLatch(1);val checked=AtomicReference<Boolean>()
-        WatchClient.checkNow(c){checked.set(it);done.countDown()}
+        val writes=AtomicReference<Int>()
+        WatchClient.checkNow(c){complete,count->checked.set(complete);writes.set(count);done.countDown()}
         assertTrue(done.await(5,TimeUnit.SECONDS))
         assertEquals(0,server.requests)
         assertEquals(false,checked.get())
+        assertEquals(0,writes.get())
     }
 }

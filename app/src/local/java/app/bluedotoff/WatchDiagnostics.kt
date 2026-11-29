@@ -75,8 +75,10 @@ internal object WatchDiagnostics {
     }
 
     /** English text suitable for the user's existing support email and clipboard. */
-    fun report(context: Context): String = listOf(legacyReport(context),
-        WatchEvidence.report(context).ifEmpty { "Build 70+ watch evidence: no start or exit evidence recorded." })
+    fun report(context: Context): String = listOfNotNull(legacyReport(context),
+        WatchEvidence.report(context).ifEmpty { "Build 70+ watch evidence: no start or exit evidence recorded." },
+        runCatching { WatchNotification.lastStopNoticeOutcome(context) }.getOrNull(),
+        runCatching { WatchPowerEvidence.report(context).trimEnd() }.getOrNull())
         .filter { it.isNotEmpty() }.joinToString("\n")
 
     private fun legacyReport(context: Context): String = runCatching {

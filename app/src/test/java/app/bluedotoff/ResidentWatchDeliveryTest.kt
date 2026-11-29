@@ -115,5 +115,25 @@ class ResidentWatchDeliveryTest {
         changed();tick(1000);tick(5000)
         assertEquals(listOf(target,target,target,target),endpoint.accepted)
         assertFalse(field("stopping").getBoolean(null))
+
+        val occupied=java.util.concurrent.CountDownLatch(1)
+        val release=java.util.concurrent.CountDownLatch(1)
+        worker.execute { occupied.countDown(); release.await(10,TimeUnit.SECONDS) }
+        val previousCalls=endpoint.calls.size
+        val previousTargets=endpoint.accepted.size
+        fun periodic() {
+            invoke("enqueueDelivery",arrayOf(String::class.java,Set::class.java,Boolean::class.javaPrimitiveType!!),
+                "state",emptySet<String>(),true)
+        }
+        try {
+            assertTrue(occupied.await(5,TimeUnit.SECONDS))
+            repeat(25) { periodic() }
+            invoke("send",arrayOf(String::class.java,Set::class.java),"event",setOf(target))
+            repeat(25) { periodic() }
+            invoke("send",arrayOf(String::class.java,Set::class.java),"state",emptySet<String>()) // Explicit retry.
+        } finally { release.countDown() }
+        worker.submit {}.get(6,TimeUnit.SECONDS)
+        assertEquals(listOf("state","event","state","state"),endpoint.calls.drop(previousCalls))
+        assertEquals(listOf(target),endpoint.accepted.drop(previousTargets))
     }
 }

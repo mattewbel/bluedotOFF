@@ -50,7 +50,8 @@ object PcStart {
         "명령은 끝났는데 휴대폰 화면이 넘어가지 않으면: bluedotOFF의 백그라운드 감시가 켜져 있는지 확인한 뒤 명령을 한 번 더 실행하세요.")
     private fun prefs(c:Context)=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
     fun chosen(c:Context)=prefs(c).getBoolean("pcStart",false)
-    fun choose(c:Context,on:Boolean){check(prefs(c).edit().putBoolean("pcStart",on).commit())}
+    /** Choosing (or leaving) PC start also ends Shizuku mode (Gemini review: a PC choice made during the switch back to the standalone connection). */
+    fun choose(c:Context,on:Boolean){check(prefs(c).edit().putBoolean("pcStart",on).putBoolean("shizukuStart",false).commit())}
     fun mac(c:Context)=prefs(c).getBoolean("pcMac",false)
     fun setMac(c:Context,on:Boolean){prefs(c).edit().putBoolean("pcMac",on).apply()}
     /** Writes the start script into the app's own shared-storage folder (adb shell can read it); false if unavailable. */

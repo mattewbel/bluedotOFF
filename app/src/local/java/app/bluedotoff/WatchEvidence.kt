@@ -17,7 +17,8 @@ internal object WatchEvidence {
     val helperStages = setOf("PROFILE", "PACKAGE_CALLBACK", "PROCESS_CALLBACK", "CLIENT_HANDSHAKE")
     private val errorKinds = setOf("SECURITY", "REMOTE", "REFLECTION", "IO", "STATE", "OTHER")
     private val exitReasons = WatchExitReason.entries.map { it.name }.toSet()
-    private val gates = setOf("USB_OFF", "USB_UNREADABLE", "WIFI_DISCONNECTED", "SCREEN_NOT_ACTIVE")
+    private val gates = setOf("USB_OFF", "USB_UNREADABLE", "WIFI_DISCONNECTED", "SCREEN_NOT_ACTIVE",
+        "SHIZUKU_MISSING", "SHIZUKU_OFF", "SHIZUKU_ROOT", "SHIZUKU_NOT_ALLOWED")
     private const val LIMIT = 12
 
     private fun prefs(c: Context) = c.getSharedPreferences("watch-evidence", Context.MODE_PRIVATE)

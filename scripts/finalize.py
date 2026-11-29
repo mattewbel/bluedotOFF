@@ -7,7 +7,7 @@ android='{http://schemas.android.com/apk/res/android}'
 env=dict(os.environ,JAVA_HOME=str(max(Path('C:/Program Files/Eclipse Adoptium').glob('jdk-17*'))))
 sdk=Path(os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or Path.home()/'AppData/Local/Android/Sdk')
 tools=sdk/'build-tools/36.0.0'
-permissions={'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS','android.permission.FOREGROUND_SERVICE','android.permission.WRITE_SECURE_SETTINGS','android.permission.ACCESS_NETWORK_STATE','android.permission.INTERNET','android.permission.ACCESS_LOCAL_NETWORK','android.permission.POST_NOTIFICATIONS','android.permission.RECEIVE_BOOT_COMPLETED','android.permission.USE_FULL_SCREEN_INTENT','app.bluedotoff.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'}
+permissions={'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS','android.permission.FOREGROUND_SERVICE','android.permission.WRITE_SECURE_SETTINGS','android.permission.ACCESS_NETWORK_STATE','android.permission.INTERNET','android.permission.ACCESS_LOCAL_NETWORK','android.permission.POST_NOTIFICATIONS','android.permission.RECEIVE_BOOT_COMPLETED','android.permission.USE_FULL_SCREEN_INTENT','app.bluedotoff.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION','moe.shizuku.manager.permission.API_V23'}
 gradle=(root/'app/build.gradle.kts').read_text(encoding='utf-8-sig')
 # The owner's test-only watch log file (2026-11-09) must never reach a published release.
 assert '"TEST_LOG", "false"' in gradle,'TEST_LOG is on: test builds only, set it to "false" before a release'
@@ -28,7 +28,8 @@ for variant,suffix,expected in [('localDebug','','3b3b208f92d3d437acf30c333d9a7b
     assert pairing.attrib[android+'exported']=='false' and pairing.attrib[android+'foregroundServiceType']=='shortService' and pairing.attrib[android+'stopWithTask']=='true'
     for name in ['app.bluedotoff.adb.WirelessReleaseJob','app.bluedotoff.UpdateCheckJob','app.bluedotoff.RestartRecoveryJob']:
         assert services[name].attrib[android+'exported']=='false' and services[name].attrib[android+'permission']=='android.permission.BIND_JOB_SERVICE'
-    assert all('shizuku' not in str(e.attrib).lower() for e in manifest.iter())
+    # 1.3.6 (issue #10): Shizuku appears only as its API permission, its binder provider (+ its V3 marker) and the package query.
+    assert sorted(e.tag+':'+e.attrib.get(android+'name','') for e in manifest.iter() if 'shizuku' in str(e.attrib).lower())==['meta-data:moe.shizuku.client.V3_SUPPORT','package:moe.shizuku.privileged.api','provider:rikka.shizuku.ShizukuProvider','uses-permission:moe.shizuku.manager.permission.API_V23']
     assert next(e for e in application.findall('activity') if e.attrib[android+'name'].endswith('LocalAdbSetupActivity')).attrib[android+'exported']=='false'
     assert next(e for e in application.findall('receiver') if e.attrib[android+'name'].endswith('PairingReplyReceiver')).attrib[android+'exported']=='false'
     assert next(e for e in application.findall('receiver') if e.attrib[android+'name'].endswith('LifecycleReceiver')).attrib[android+'exported']=='false'
@@ -39,7 +40,9 @@ for variant,suffix,expected in [('localDebug','','3b3b208f92d3d437acf30c333d9a7b
     refresh=next(e for e in application.findall('receiver') if e.attrib[android+'name'].endswith('WidgetRefreshReceiver'))
     assert refresh.attrib[android+'exported']=='false' and not refresh.findall('intent-filter')
     providers={p.attrib[android+'name']:p for p in application.findall('provider')}
-    assert set(providers)=={'app.bluedotoff.adb.WatchBridgeProvider','androidx.startup.InitializationProvider'}
+    assert set(providers)=={'app.bluedotoff.adb.WatchBridgeProvider','androidx.startup.InitializationProvider','rikka.shizuku.ShizukuProvider'}
+    shizuku=providers['rikka.shizuku.ShizukuProvider']
+    assert shizuku.attrib[android+'authorities']=='app.bluedotoff.shizuku' and shizuku.attrib[android+'permission']=='android.permission.INTERACT_ACROSS_USERS_FULL' and shizuku.attrib[android+'multiprocess']=='false'
     watch=providers['app.bluedotoff.adb.WatchBridgeProvider']
     assert watch.attrib[android+'authorities']=='app.bluedotoff.watch' and watch.attrib[android+'permission']=='android.permission.INTERACT_ACROSS_USERS_FULL'
     assert providers['androidx.startup.InitializationProvider'].attrib[android+'exported']=='false'
@@ -47,9 +50,8 @@ for variant,suffix,expected in [('localDebug','','3b3b208f92d3d437acf30c333d9a7b
     cert=next(line.split(': ',1)[1].strip() for line in sign.stdout.splitlines() if 'certificate SHA-256 digest:' in line);assert cert==expected
     align=subprocess.run([str(tools/'zipalign.exe'),'-c','-P','16','4',str(apk)],capture_output=True);assert align.returncode==0
     with zipfile.ZipFile(apk) as z:
-        assert all(not re.search('shizuku|rikka',name,re.I) for name in z.namelist())
-        for name in z.namelist():
-            if name.endswith('.dex'):assert b'Lrikka/shizuku/' not in z.read(name) and b'Lmoe/shizuku/' not in z.read(name)
+        # The Shizuku API is the only new library (1.3.6), shipped with its MIT license.
+        assert 'assets/licenses/Shizuku-API-LICENSE.txt' in z.namelist()
         native=z.read('lib/arm64-v8a/libbluedot_adb.so');assert native[:5]==b'\x7fELF\x02'
         phoff=struct.unpack_from('<Q',native,32)[0];size,count=struct.unpack_from('<HH',native,54)
         loads=[struct.unpack_from('<IIQQQQQQ',native,phoff+i*size)[7] for i in range(count) if struct.unpack_from('<I',native,phoff+i*size)[0]==1]
@@ -65,7 +67,7 @@ for directory in ['core/build/test-results/test','app/build/test-results/testLoc
     result['testCounts'][directory]=sum(int(s.get('tests',0)) for s in suites)
 source=list((root/'app/src/main/java').rglob('*.kt'))+list((root/'app/src/local/java').rglob('*.kt'))+list((root/'core/src/main').rglob('*.kt'))
 for p in source:
-    if p.name in {"MinimalPrivilegedHelper.kt","WirelessControls.kt"}:continue
+    if p.name in {"MinimalPrivilegedHelper.kt","WirelessControls.kt","ShizukuStart.kt"}:continue
     text=p.read_text(encoding='utf-8-sig');assert not re.search(r'Runtime\.getRuntime|ProcessBuilder|bindUserService\(|grantRuntimePermission\(|revokeRuntimePermission\(|setSystemProperty\(|Settings\.(?:Global|Secure|System)\.put|setLocationEnabled\(|import (?:rikka|moe)\.shizuku',text),p
 opens=[p.name for p in source for _ in re.finditer(r'openConnection\(|Socket\(|HttpClient|OkHttp|WebView',p.read_text(encoding='utf-8-sig'))]
 assert opens==['UpdateCheck.kt'],opens
@@ -94,6 +96,11 @@ for operation in ['grant','revoke']:
     assert 'ProcessBuilder("/system/bin/pm","'+operation+'","--user","0","app.bluedotoff","android.permission.WRITE_SECURE_SETTINGS")' in helper
 assert not re.search(r'Settings\.(?:Global|Secure|System)\.put',helper)
 assert not re.search(r'ProcessBuilder|Runtime\.getRuntime|updatePermissionFlags',controls)
+# 1.3.6 Shizuku: one UserService bind, and its shell process runs only the fixed "PC로 시작" script (no other command).
+shizuku=(root/'app/src/main/java/app/bluedotoff/adb/ShizukuStart.kt').read_text(encoding='utf-8-sig')
+assert shizuku.count('Shizuku.bindUserService(')==1 and shizuku.count('ProcessBuilder(')==1 and 'ProcessBuilder("sh","-c",PcStart.SCRIPT)' in shizuku and 'check(android.os.Process.myUid()==2000)' in shizuku
+assert not re.search(r'Runtime\.getRuntime|newProcess|grantRuntimePermission\(|Settings\.(?:Global|Secure|System)\.put|updatePermissionFlags',shizuku)
+assert [p.name for p in source if re.search(r'import (?:rikka|moe)\.shizuku|rikka\.shizuku\.',p.read_text(encoding='utf-8-sig'))]==['ShizukuStart.kt']
 # Provenance: which source the audited APKs came from, and whether it had uncommitted changes.
 git=lambda *a:subprocess.run(['git',*a],cwd=root,capture_output=True,text=True,check=True).stdout.strip()
 result['source']={'commit':git('rev-parse','HEAD'),'uncommittedChanges':bool(git('status','--porcelain','--','.'))}

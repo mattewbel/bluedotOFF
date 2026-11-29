@@ -55,6 +55,23 @@ class SetupFlowTest {
         assertEquals(SetupStage.BATTERY_OPTIMIZATION,stage(battery));SetupFlow.presentation(battery).let{assertEquals(6,it.progress);assertEquals(8,it.total)}
         assertEquals("배터리 사용 제한 해제",SetupProgress.steps(battery)[5].label)
     }
+    /** 1.3.6 (issue #10): an installed Shizuku is offered once after the developer step; choosing it is PC start with
+     *  Shizuku as the starter (same 7 steps, own step 4), declining keeps the Wi-Fi steps. */
+    @Test fun shizukuIsOfferedThenRunsThePcStartSteps(){
+        val offer=SetupFacts(wifiConnected=false,wireless=false,shizukuOffer=true)
+        assertEquals(SetupStage.SHIZUKU_OFFER,stage(offer));SetupFlow.presentation(offer).let{assertEquals(SetupAction.SHIZUKU,it.action);assertEquals(4,it.progress);assertEquals(11,it.total)}
+        assertEquals(SetupStage.DEVELOPER_OPTIONS_OFF,stage(offer.copy(developer=false)))
+        assertEquals(SetupStage.WIFI_NOT_CONNECTED,stage(offer.copy(shizukuOffer=false)))
+        val chosen=SetupFacts(wifiConnected=false,wireless=false,applicationScopeResolved=false,pcStart=true,shizuku=true)
+        assertEquals(SetupStage.SHIZUKU_START,stage(chosen));SetupFlow.presentation(chosen).let{assertEquals(4,it.progress);assertEquals(7,it.total)}
+        assertEquals(SetupStage.SHIZUKU_START,stage(chosen.copy(shizukuOffer=true)))
+        assertEquals(SetupStage.VERIFYING,stage(chosen.copy(pcHelper=true)))
+        SetupFlow.presentation(chosen.copy(pcHelper=true,error=SetupStage.CONNECTION_RECOVERY)).body.let{assertFalse(it.contains("PC"));assertTrue(it.contains("Shizuku"))}
+        val verified=chosen.copy(pcHelper=true,verified=true)
+        assertEquals(SetupStage.APPLICATION_SCOPE,stage(verified))
+        assertEquals("Shizuku로 시작",SetupProgress.steps(verified)[3].label);assertEquals(7,SetupProgress.steps(verified).size)
+        assertEquals("Shizuku로 시작",SetupProgress.steps(verified.copy(batteryChoiceRequired=true,batteryChoiceResolved=false))[3].label)
+    }
     @Test fun autoBlockerExplainsTheGreyedOutWirelessSwitch(){
         val blocked=SetupFlow.presentation(SetupFacts(paired=true,wireless=false,autoBlocked=true))
         assertEquals(SetupStage.WIRELESS_DEBUGGING_OFF,blocked.stage);assertEquals(SetupAction.SECURITY_SETTINGS,blocked.action);assertTrue(blocked.title.contains("자동 차단"))

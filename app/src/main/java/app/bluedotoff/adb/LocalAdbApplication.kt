@@ -11,6 +11,7 @@ class LocalAdbApplication:android.app.Application(){
         runCatching{app.bluedotoff.ReapplyStats.since(this)}
         app.bluedotoff.LifecycleEvents.widget={app.bluedotoff.StatusWidget.update(this)}
         app.bluedotoff.BackgroundWatch.observeUsb(this)
+        ShizukuStart.observe(this)
         runCatching{WatchClient.initialize(this)}.onFailure{app.bluedotoff.WatchLog.event("state","watchInitFailed=${it.javaClass.simpleName}");WatchClient.initFailed(this)}
         // The process may have died while holding wireless debugging on; turn it off unless a screen opens meanwhile.
         if(WirelessWork.held(this))android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({WirelessWork.release(this)},5000)

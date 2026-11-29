@@ -25,6 +25,7 @@ internal class OrderlyHelperChain {
 object WirelessWork {
     internal class ServiceNotFound:IllegalStateException("연결을 찾지 못했어요. 무선 디버깅의 네트워크 허용과 연결 정보를 확인해주세요.")
     internal class WirelessRequired:IllegalStateException("무선 디버깅을 켜주세요.")
+    const val SHIZUKU_DOWN="Shizuku로 시작한 백그라운드 감시가 실행 중이 아니에요. Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요."
     private val lock=Any()
     /** True while this app holds a lease; its own wireless ON/OFF must not look like a user-made connection change. */
     @Volatile var leasing=false;private set
@@ -56,11 +57,16 @@ object WirelessWork {
     /** [noScreen]: wireless debugging may be turned on with no visible screen: [RestartRecoveryJob] starting the watch (R-1)
      *  and the widget's refresh tap ([WidgetCheckService]). [stillWanted] is asked again once the lease lock is held: a
      *  widget request that waited for another task may have expired or been cancelled meanwhile (Codex review 2026-11-06). */
-    fun <T> run(context:Context,userAction:Boolean,knownPort:Int?=null,beforeDisable:()->Unit={},onCleanup:(String)->Unit={},hold:Boolean=false,forceWireless:Boolean=false,noScreen:Boolean=false,stillWanted:()->Boolean={true},block:(LocalAdbBackend)->T):T =
-        lease(context,userAction,knownPort,beforeDisable,onCleanup,hold,forceWireless,noScreen,stillWanted=stillWanted){it.single(block)}
+    fun <T> run(context:Context,userAction:Boolean,knownPort:Int?=null,beforeDisable:()->Unit={},onCleanup:(String)->Unit={},hold:Boolean=false,forceWireless:Boolean=false,noScreen:Boolean=false,stillWanted:()->Boolean={true},standalone:Boolean=false,block:(LocalAdbBackend)->T):T =
+        lease(context,userAction,knownPort,beforeDisable,onCleanup,hold,forceWireless,noScreen,stillWanted=stillWanted,standalone=standalone){it.single(block)}
     /** [background]: the after-restart batch, which runs on the watch's connection without a visible screen. */
     fun <T> runBatch(context:Context,userAction:Boolean,onCleanup:(String)->Unit={},hold:Boolean=false,background:Boolean=false,block:(BatchSession)->T):T =
         lease(context,userAction,null,{},onCleanup,hold,false,false,background,block=block)
+    /** An explicit widget tap owns one wireless lease across its scan and bounded reapply chunks. */
+    internal fun <T> widgetBatch(context:Context,stillWanted:()->Boolean,onCleanup:(String)->Unit,block:(app.bluedotoff.BatchHelpers)->T):T =
+        lease(context,userAction=true,knownPort=null,beforeDisable={},onCleanup=onCleanup,hold=true,forceWireless=true,noScreen=true,stillWanted=stillWanted) { session ->
+            block(app.bluedotoff.BatchHelpers { work -> session.single(work) })
+        }
     class BatchSession internal constructor(private val connection:LocalAdbSession.HelperConnection?,private val resident:WatchClient.Session?=null,private val background:Boolean=false) {
         private val chain=OrderlyHelperChain()
         internal fun <T> single(block:(LocalAdbBackend)->T):T =
@@ -70,11 +76,14 @@ object WirelessWork {
             return single(block)
         }
     }
-    private fun <T> lease(context:Context,userAction:Boolean,knownPort:Int?,beforeDisable:()->Unit,onCleanup:(String)->Unit,hold:Boolean,forceWireless:Boolean,noScreen:Boolean=false,background:Boolean=false,stillWanted:()->Boolean={true},block:(BatchSession)->T):T=synchronized(lock) {
+    private fun <T> lease(context:Context,userAction:Boolean,knownPort:Int?,beforeDisable:()->Unit,onCleanup:(String)->Unit,hold:Boolean,forceWireless:Boolean,noScreen:Boolean=false,background:Boolean=false,stillWanted:()->Boolean={true},standalone:Boolean=false,block:(BatchSession)->T):T=synchronized(lock) {
         check(stillWanted()){"요청이 오래되어 실행하지 않았어요."}
         if(!forceWireless&&WatchClient.available(context)){onCleanup("");return@synchronized WatchClient.exclusive(context){block(BatchSession(null,it,background))}}
         // A background batch never opens its own wireless lease: without the watch it stops here.
         check(!background){"백그라운드 감시가 실행 중이 아니에요."}
+        // Shizuku mode never turns on wireless debugging itself (owner 2026-11-29), also for automatic re-applies of a
+        // user paired before; only setup's switch back to the standalone connection ([standalone]) may connect.
+        check(standalone||!ShizukuStart.chosen(context)){SHIZUKU_DOWN}
         // Cleared on every exit, including a refused start before the connection try block (GPT review 2026-10-11).
         leasing=true
         try{leaseLocked(context,userAction,knownPort,beforeDisable,onCleanup,hold,noScreen,block)}finally{leasing=false}

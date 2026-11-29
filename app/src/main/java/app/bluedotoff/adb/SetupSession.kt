@@ -128,6 +128,7 @@ class SetupSession internal constructor(private val context:Context,private val 
     fun openManual(){manual=true;refresh()}
     /** "Wi-Fi가 없나요?" -> "PC로 시작" (and back). The wireless pairing state is left as it is. */
     fun choosePcStart(on:Boolean){if(closed)return;runtime.choosePcStart(on);error=null;verified=false;verifiedPort=null;attempts=0;cancelInput();refresh()}
+    fun chooseShizuku(on:Boolean){if(closed)return;runtime.chooseShizuku(on);error=null;verified=false;verifiedPort=null;attempts=0;cancelInput();refresh()}
     fun chooseConnection(){error=null;verified=false;attempts=0;discovery?.choose(LocalAdbDiscovery.CONNECT);refresh()}
     fun retryConnection(){error=null;verified=false;attempts=0;if(discovery==null)observe();refresh()}
     fun debugReadOnly(interrupt:Boolean){
@@ -185,7 +186,7 @@ class SetupSession internal constructor(private val context:Context,private val 
             pairAdvertisement=found!=null,pairing=pairing,connecting=connecting,verifying=verifying,verified=verified,forcePairing=forcePairing,error=error,completedOffline=runtime.intentionalExit&&!wireless,
             managementChoiceResolved=runtime.managementChoiceResolved,managing=managing,applicationScopeResolved=app.bluedotoff.ScopePreferences(context).resolved,finalCheckResolved=runtime.finalCheckResolved,
             autoBlocked=runtime.autoBlocked,batteryChoiceRequired=runtime.batteryChoiceRequired,batteryChoiceResolved=runtime.batteryChoiceResolved,
-            pcStart=pc,pcHelper=helper
+            pcStart=pc,pcHelper=helper,shizukuOffer=!pc&&!paired&&runtime.shizukuOffer,shizuku=pc&&runtime.shizuku
         )
         val stage=SetupFlow.stage(facts)
         if(!dev||!wifi||!pairingNeeded||error!=null)settingsHandoff=false

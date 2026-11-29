@@ -50,11 +50,22 @@ class DetailActionTest {
     @Test fun unverifiedAppliedRemainsRetryable(){
         showDetail(entry(TargetState.APPLIED,enabled=true,settlingVerified=false))
         compose.onNodeWithText("bluedotOFF 재적용").assertIsEnabled()
+        compose.onNodeWithText("숨김이 유지되는지 다시 확인해야 해요.").assertExists()
     }
     @Test fun recoverableFailureRemainsRetryable(){
         showDetail(entry(TargetState.FAILED_SAFE,enabled=true,settlingVerified=false,error="작업을 중단했고 원래 상태를 확인했어요."))
         compose.onNodeWithText("bluedotOFF 재적용").assertIsEnabled()
         compose.onNodeWithText("원래 표시 상태로 복원").assertIsEnabled()
+    }
+
+    @Test fun pendingRestoreShowsCurrentReasonAlongsideOriginalOffHistory(){
+        showDetail(entry(TargetState.NEEDS_REVIEW,enabled=true,settlingVerified=false,
+            error="복원을 확인하지 못했습니다. 추가 변경을 차단했습니다.").copy(originalBit=0,restoreRequested=true))
+        compose.onNodeWithText("복원을 완료하지 못했어요. 이 앱의 자동 재적용은 중지했어요.").assertExists()
+        val reason=compose.onNodeWithText("원래대로 되돌렸는지 확인하지 못했어요. 안전을 위해 이 앱은 더 바꾸지 않아요.")
+        val original=compose.onNodeWithText("등록할 때부터 표시가 꺼져 있던 앱이에요. 복원해도 꺼진 상태 그대로예요.")
+        org.junit.Assert.assertTrue(reason.fetchSemanticsNode().positionInRoot.y < original.fetchSemanticsNode().positionInRoot.y)
+        org.junit.Assert.assertEquals("확인 필요",TargetState.NEEDS_REVIEW.label())
     }
 
     @Test fun latestReadShowingResetAllowsReapplyDespiteOlderAppliedRecord(){

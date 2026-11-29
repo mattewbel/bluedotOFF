@@ -9,9 +9,28 @@ class UiModelShowTest {
     private val off=DiscoveredApp("demo.old","기존 위치 앱",10001,launcher=true,indicator=IndicatorAssessment(IndicatorEligibility.EXEMPT_SYSTEM_USAGE,true,0x100),hasLocationDeclaration=true)
     private val id=Identity("demo.old",0,10001,listOf("demo"),1,1,1)
     private val snapshot=Snapshot(id,"기존 위치 앱",listOf("demo.old"),true,true,true,false,0x80301,0x301,0,4,4,false)
-    @Test fun anOffAppWithoutARecordIsLeftOffAndCanBeShownButNotPicked(){
+    @Test fun anOffAppWithoutARecordIsLeftOffAndCanBeShownOrPicked(){
         val m=UiModel(discovered=listOf(off))
-        assertEquals(listOf("demo.old"),m.leftOffApps.map{it.packageName});assertTrue(m.canShow(off));assertFalse(m.canSelect(off))
+        assertEquals(listOf("demo.old"),m.leftOffApps.map{it.packageName});assertTrue(m.canShow(off))
+        assertTrue(m.canSelect(off));assertTrue(m.canSelectAll(off));assertTrue(m.assumesOn(off))
+    }
+    /** Preinstalled: may be OFF from the factory, so it is picked one by one and keeps OFF as its original. */
+    @Test fun aPreinstalledLeftoverIsPickedOneByOneAndNotAssumedOn(){
+        val system=off.copy(preinstalled=true)
+        val m=UiModel(discovered=listOf(system))
+        assertTrue(m.canSelect(system));assertFalse(m.canSelectAll(system));assertFalse(m.assumesOn(system))
+    }
+    /** Without the real app list the rows are placeholders (launcher, not preinstalled): nothing is assumed ON and
+     *  "전체 선택" takes no leftover app (Codex review). */
+    @Test fun placeholderRowsAreNeverAssumedOn(){
+        val m=UiModel(candidates=listOf(snapshot.copy(fineFlags=0x80201)))
+        assertFalse(m.displayApps.any{m.assumesOn(it)})
+        assertTrue(m.displayApps.all{m.leftOff(it)&&!m.canSelectAll(it)})
+    }
+    /** A "needs check" mark after another app changed (or a stopped batch) must not drop the guess (Gemini/Codex review). */
+    @Test fun aNeedsCheckMarkKeepsTheGuess(){
+        val marked=off.copy(check=CandidateCheck.NEEDS_CHECK)
+        assertTrue(UiModel(discovered=listOf(marked)).assumesOn(marked))
     }
     @Test fun aRegisteredAppIsRestoredNotShown(){
         val m=UiModel(discovered=listOf(off),entries=listOf(Entry(id,"기존 위치 앱",0,true,TargetState.APPLIED,1,"demo","demo",false,settlingVerified=true)))
@@ -38,7 +57,9 @@ class UiModelShowTest {
         val listedOn=off.copy(indicator=IndicatorAssessment(IndicatorEligibility.STRONG_CANDIDATE,false,0x100))
         val restored=Entry(id,"기존 위치 앱",0,false,TargetState.NOT_APPLIED,1,"demo","demo",false,settlingVerified=true)
         val m=UiModel(discovered=listOf(listedOn),entries=listOf(restored),candidates=listOf(snapshot.copy(fineFlags=0x80201)))
-        assertTrue(m.leftOff(listedOn));assertTrue(m.canShow(listedOn));assertFalse(m.canSelect(listedOn))
+        assertTrue(m.leftOff(listedOn));assertTrue(m.canShow(listedOn));assertTrue(m.canSelect(listedOn))
+        // Its record says the original was OFF: registering it again must not assume ON (Gemini/Codex review).
+        assertFalse(m.assumesOn(listedOn))
         // And the other way round: an inventory that says OFF does not hide a latest ON read.
         assertFalse(UiModel(discovered=listOf(off),candidates=listOf(snapshot)).leftOff(off))
     }

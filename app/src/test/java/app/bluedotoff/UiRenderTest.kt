@@ -452,6 +452,7 @@ class UiRenderTest {
         controller.get().setContent{BlueDotApp(model(applied=true).copy(entries=listOf(base,failed,reapply)),{}, {pkg->opened=pkg}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})}
         compose.onNodeWithText("직접 확인할 앱 1개").performClick()
         compose.onNodeWithText("상태 확인이 필요한 앱").assertExists()
+        compose.onNode(hasText("확인 실패") and hasAnyAncestor(isDialog())).assertExists()
         compose.onNode(hasText("버스") and hasAnyAncestor(isDialog())).assertDoesNotExist()
         compose.onNode(hasText("지도") and hasAnyAncestor(isDialog())).performClick()
         compose.waitForIdle();org.junit.Assert.assertEquals("demo.map",opened)
@@ -468,6 +469,18 @@ class UiRenderTest {
         compose.onNodeWithText("다시 켜려면 Wi-Fi에 연결해 무선 디버깅을 켠 뒤 bluedotOFF를 열어주세요.").assertExists()
         compose.runOnIdle{current.value=current.value.copy(watchRunning=true)}
         compose.onNodeWithText("백그라운드 감시가 멈춰 있어요").assertDoesNotExist()
+    }
+    @Test fun stoppedWatchExplainsBlockedNoticeAndClearsExplanationAfterRecovery(){
+        val activity=controller.get()
+        val app=activity.application
+        BackgroundWatch.set(app,true)
+        shadowOf(app).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        WatchNotification.stopped(app,WatchNotification.Reason.STOPPED)
+        activity.setContent{BlueDotApp(model(applied=true).copy(backgroundWatch=true,usbDebugging=true,watchRunning=false),{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})}
+        val hint="감시가 멈췄을 때 알림을 보내지 못했어요."
+        compose.onNodeWithText(hint).assertExists()
+        compose.runOnIdle{BackgroundWatch.running(app)}
+        compose.onNodeWithText(hint).assertDoesNotExist()
     }
     @Test fun homeUpdatesWhenWatchContactBecomesUnconfirmedAndRecovers(){
         val prefs=controller.get().getSharedPreferences("ui-state",0)
@@ -633,16 +646,16 @@ class UiRenderTest {
         compose.onNodeWithText("Keep completed apps as they are. Check only the apps that need attention.").assertDoesNotExist()
     }
     private val leftOffApp=DiscoveredApp("demo.old","기존 위치 앱",10001,launcher=true,indicator=IndicatorAssessment(IndicatorEligibility.EXEMPT_SYSTEM_USAGE,true,0x100),hasLocationDeclaration=true)
-    /** After a journal reset (e.g. bluedotOFF reinstalled) an OFF app has no record: it is listed but not offered for
-     *  hiding (that would record OFF as its original), and "표시 켜기" is pointed to instead. */
-    @Test fun offTargetsAfterJournalResetAreListedButNotPickable(){
+    /** After a journal reset (e.g. bluedotOFF reinstalled) an OFF app has no record: it is listed and can be added
+     *  again (1.3.6 build 85: registered with ON as its original, so the watch keeps it hidden). */
+    @Test fun offTargetsAfterJournalResetAreListedAndPickable(){
         val m=model(page=Page.PICK).copy(entries=emptyList(),discovered=listOf(leftOffApp),historyAvailable=true)
         render("76-picker-cleared-journal",m)
         compose.onNodeWithText("기존 위치 앱").assertExists()
         compose.onNodeWithText("숨김 남음 · 기록 없음").assertExists()
         compose.onNodeWithText("등록한 앱").assertDoesNotExist()
-        compose.onNodeWithText("‘숨김 남음 · 기록 없음’은 bluedotOFF 기록 없이 이미 숨겨져 있는 앱이에요. 다시 숨길 필요가 없고, 설정 → ‘숨김이 남은 앱’에서 숨김을 풀 수 있어요.").assertExists()
-        assertFalse(m.canSelect(leftOffApp))
+        compose.onNodeWithText("‘숨김 남음 · 기록 없음’은 기록 없이 이미 숨겨진 앱이에요. 추가하면 다시 등록해서 계속 숨겨요. 기본 앱은 원래 꺼져 있었을 수 있어서 ‘전체 선택’에서 빠져요.").assertExists()
+        assertTrue(m.canSelect(leftOffApp))
     }
     /** Settings: "앱 삭제 전 복원" with its explanation, and "진단 정보 복사 및 보내기" under 정보 및 지원. */
     /** Automatic re-apply keeps Home visible with one progress line (no full-screen overlay). */
@@ -1144,7 +1157,14 @@ class UiRenderTest {
     @Test fun persistentShowsSpecificReason(){val m=history().copy(entries=emptyList(),historyView=HistoryView.ALL);render("33-persistent-reason",m.copy(discovered=m.discovered.map{it.copy(block=BlockReason.PERSISTENT_CORE.message)}));compose.onNodeWithText(BlockReason.PERSISTENT_CORE.message).assertExists();compose.onNodeWithText("숨기기").assertDoesNotExist()}
     @Test fun verifiedSingletonHistoryInlineAction(){var called="";val m=history().copy(entries=emptyList());render("34-singleton-inline",m.copy(discovered=m.discovered.map{it.copy(label="카카오맵",sharedUserId="daum.uid.shared",uidClass=UidClass.SINGLETON_SHARED_USER,indicatorHint=FineIndicatorHint.SENSITIVE)})){called=it};compose.onNodeWithText("숨기기").performClick();assert(called=="demo.weather");compose.onNodeWithText("최근 위치 사용").assertExists()}
     @Test fun reviewStateNeverOffersHideOrRestore(){val m=model(page=Page.DETAIL);val e=m.entries.single().copy(state=TargetState.NEEDS_REVIEW,sharedUserId="test.shared",error=OwnershipChangedException().message!!);val s=Snapshot(e.identity,"날씨",listOf(e.identity.packageName),true,true,true,false,0x200,0x300,0,4,4,false,sharedUserId="test.shared",singletonVerified=true);render("35-peer-change-review",m.copy(selected=e.identity.packageName,entries=listOf(e),candidates=listOf(s)));compose.onNodeWithText(e.error).assertExists();compose.onNodeWithText("bluedotOFF 재적용").assertDoesNotExist();compose.onNodeWithText("숨김 해제 · 원래 상태로 복원").assertDoesNotExist()}
-    @Test fun peerReviewHistoryHasNoInlineWriteAction(){val m=history().let{it.copy(entries=it.entries.map{e->e.copy(state=TargetState.NEEDS_REVIEW)})};render("36-history-peer-review",m);compose.onNodeWithText("앱 묶음 변경 · 확인 필요").assertExists();compose.onNodeWithText("숨기기").assertDoesNotExist()}
+    @Test fun peerReviewHistoryHasNoInlineWriteAction(){val m=history().let{it.copy(entries=it.entries.map{e->e.copy(state=TargetState.SHARED_UID_CHANGED)})};render("36-history-peer-review",m);compose.onNodeWithText("앱 묶음 변경 · 확인 필요").assertExists();compose.onNodeWithText("숨기기").assertDoesNotExist()}
+    @Test fun unclassifiedReviewDoesNotClaimTheGroupChangedOrOfferToHide(){
+        val m=history().let{it.copy(entries=it.entries.map{e->e.copy(state=TargetState.NEEDS_REVIEW)})}
+        controller.get().setContent{BlueDotApp(m,{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})}
+        compose.onNodeWithText("확인 필요").assertExists()
+        compose.onNodeWithText("앱 묶음 변경 · 확인 필요").assertDoesNotExist()
+        compose.onNodeWithText("숨기기").assertDoesNotExist()
+    }
     @Test fun osSensitivityResetHasAccurateReapplyAction(){val m=history().copy(entries=history().entries.map{it.copy(state=TargetState.NEEDS_REAPPLY_POLICY)});render("37-os-policy-reapply",m);compose.onNodeWithText("표시 설정 변경 · 재적용 필요").assertExists();compose.onNodeWithText("재적용").assertIsEnabled();compose.onNodeWithText("bluedotOFF 적용 중 ✓").assertDoesNotExist()}
     private fun history(applied:Boolean=false)=model(applied=applied,page=Page.HISTORY).let{m->m.copy(discovered=listOf(DiscoveredApp(m.entries.single().identity.packageName,"날씨",10792,launcher=true,access=LocationAccess(fine=System.currentTimeMillis()))),historyAvailable=true)}
     /** Tapping an app in History opens its detail page; the header has a refresh button. */

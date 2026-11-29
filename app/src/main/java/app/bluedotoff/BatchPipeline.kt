@@ -5,13 +5,18 @@ import app.bluedotoff.adb.WirelessWork
 import app.bluedotoff.adb.WatchClient
 import app.bluedotoff.core.*
 
+/** Each chunk gets a live backend for the duration of its callback. */
+internal fun interface BatchHelpers {
+    fun run(work:(BinderBackend)->Unit)
+}
+
 /** One apply/restore batch, shared by the screen (MainActivity.perform) and the after-restart job (R-1, 1.2.0).
  *  [canStart]: the screen's "still visible" rule or the job's "not stopped"; [background]: no screen holds this batch,
  *  so it never turns wireless debugging on or keeps it (the job uses the running watch's connection). */
 internal object BatchPipeline {
     fun run(app:Context,targets:List<String>,groupMap:Map<String,List<String>>,hide:Boolean,show:Boolean,auto:Boolean,beforeUninstall:Boolean,
         reapplying:Set<String>,autoSource:ReapplySource,canStart:()->Boolean,background:Boolean,report:(BatchProgress)->Unit,
-        expectedInstalls:Map<String,Identity> = emptyMap()):BatchOutcome {
+        expectedInstalls:Map<String,Identity> = emptyMap(), connectedHelpers:BatchHelpers?=null, assumeOn:Map<String,Int> = emptyMap()):BatchOutcome {
         val journal=JournalStore(app)
         val selection=if(auto) AutomaticReapply(expectedInstalls) else null
         val runtimePrefs=app.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
@@ -23,12 +28,12 @@ internal object BatchPipeline {
         var warning=""
         var failure=""
         var cursor=0
-        val rememberResult:(BatchResult)->Unit={result->
+        val rememberResult:(BatchResult)->Unit=remember@{result->
+            result.skippedAlreadyOff?.let { observed[result.packageName]=it; return@remember }
             if(result.success) WatchClient.clearCompletedRetry(app,result.packageName)
             if(hide&&!show&&(auto||result.packageName in reapplying))ReapplyHistoryStore(app).record(result,if(auto)autoSource else ReapplySource.MANUAL,rewrote=result.packageName in rewrote)
         }
-        try {
-            WirelessWork.runBatch(app,!background,onCleanup={if(it.isNotBlank())warning=it},hold=!background,background=background) { session ->
+        fun process(session:BatchHelpers) {
             // This session and restore-intent saves share LocalAdbSession.exclusive; check a queued batch once here.
             if (selection != null) {
                 val registered=journal.entries().filter { it.identity.userId==0 }.associateBy { it.identity.packageName }
@@ -38,7 +43,8 @@ internal object BatchPipeline {
                 if(!canStart()){failure="화면을 떠나서 남은 앱은 바꾸지 않았어요. 이미 끝난 적용과 등록 기록은 그대로예요.";break}
                 report(BatchProgress(cursor,targets.size,BatchPhase.CONNECTING))
                 session.run { active ->
-                    val engine=SafetyEngine(active,journal,System::currentTimeMillis,{BootSession.current(app)},automaticReapply=selection,observe={phase,snapshot,wrote->
+                    // An app that is already off is registered too (as in 1.3.5): Android can turn it back on at a restart (Fold7, 2026-11-29).
+                    val engine=SafetyEngine(active,journal,System::currentTimeMillis,{BootSession.current(app)},automaticReapply=selection,assumeOn=assumeOn,observe={phase,snapshot,wrote->
                         active.recordVerification(phase,snapshot,wrote);if(wrote)rewrote+=snapshot.identity.packageName
                         if(phase=="settled_1500ms")observed[snapshot.identity.packageName]=snapshot
                     })
@@ -64,7 +70,7 @@ internal object BatchPipeline {
                         val chunk=targets.drop(cursor).takeWhile{it !in groupMap}.take(BatchWindow.MAX_TARGETS)
                         val onResult:(BatchResult)->Unit={result->
                             rememberResult(result)
-                            if(!result.success)observed.remove(result.packageName)
+                            if(!result.handled)observed.remove(result.packageName)
                             completed++;report(BatchProgress(completedBefore+completed,targets.size,BatchPhase.CHECKING))
                         }
                         val window=when{
@@ -85,7 +91,7 @@ internal object BatchPipeline {
                             val result=runner.run(pkg){if(show)engine.userShow(it,canStart) else engine.userOne(it,hide,canStart)}
                             rememberResult(result)
                             results.add(result);cursor++;count++
-                            if(!result.success)observed.remove(pkg)
+                            if(!result.handled)observed.remove(pkg)
                             report(BatchProgress(cursor,targets.size,BatchPhase.CHECKING))
                         }
                     }
@@ -95,14 +101,20 @@ internal object BatchPipeline {
                 // Cleanup failures remain separate from target success. Do not open another lease.
                 if(warning.isNotEmpty()||failure.isNotEmpty())break
             }
+        }
+        try {
+            if(connectedHelpers!=null)process(connectedHelpers)
+            else WirelessWork.runBatch(app,!background,onCleanup={if(it.isNotBlank())warning=it},hold=!background,background=background) { session ->
+                process(BatchHelpers { work -> session.run(work) })
             }
         }catch(e:Exception){failure=e.message?:"현재 상태를 확인하지 못했어요."}
         val untouched=if(runner.stopped||pipelineStopped)"앞선 작업의 복원이나 연결을 먼저 확인해야 해서 바꾸지 않았어요." else "작업을 멈춰서 이 앱은 바꾸지 않았어요."
         while(cursor<targets.size){results.add(BatchResult(targets[cursor++],error=untouched))}
-        val outcome=BatchOutcome(hide,results,journal.entries(),observed.values.toList(),warning,failure,show=show,auto=auto,beforeUninstall=beforeUninstall)
+        val confirmedWrites=results.count{it.success&&it.packageName in rewrote}
+        val outcome=BatchOutcome(hide,results,journal.entries(),observed.values.toList(),warning,failure,show=show,auto=auto,beforeUninstall=beforeUninstall,confirmedWrites=confirmedWrites)
         if(hide&&!show&&auto&&autoSource==ReapplySource.APP_OPEN){
             val verified=results.filter{it.success}
-            WatchDiagnostics.openWork(app,verified.size,verified.count{it.packageName in rewrote})
+            WatchDiagnostics.openWork(app,verified.size,confirmedWrites)
         }
         // Restore can resolve a dismissed issue too, including when no Activity survives to consume this outcome.
         runCatching{ReapplyNotification.clear(app)}

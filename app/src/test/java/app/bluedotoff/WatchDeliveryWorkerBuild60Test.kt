@@ -60,6 +60,7 @@ class WatchDeliveryWorkerBuild60Test {
         val readFailures=mutableSetOf<String>()
         var writeRequests=0
         var reportedFine=0x200
+        var allowWidgetFixtureWrite=false
         init { attachInterface(null,WatchProtocol.DESCRIPTOR) }
         private fun targetUid(target:String)=uid+targets.indexOf(target)
         private fun packageInfo(target:String):PackageInfo {
@@ -92,7 +93,16 @@ class WatchDeliveryWorkerBuild60Test {
                 }
                 "GET_RAW_APP_OPS"->{method="checkOperationRaw";descriptor="com.android.internal.app.IAppOpsService";bytes=parcel{writeInt(4)}
                 }
-                "UPDATE_FINE_SENSITIVITY_BIT","UPDATE_SHARED_FINE_SENSITIVITY_BIT"->{writeRequests++;error("read-only fixture rejected a setter")}
+                "UPDATE_FINE_SENSITIVITY_BIT","UPDATE_SHARED_FINE_SENSITIVITY_BIT"->{
+                    writeRequests++
+                    check(allowWidgetFixtureWrite&&op=="UPDATE_FINE_SENSITIVITY_BIT"){"read-only fixture rejected a setter"}
+                    val before=reportedFine
+                    val wanted=q.getInt("value")
+                    reportedFine=(before and SENSITIVITY_BIT.inv()) or wanted
+                    return JSONObject().put("method","updatePermissionFlags").put("descriptor","android.permission.IPermissionManager")
+                        .put("mask",SENSITIVITY_BIT).put("value",wanted).put("user",0)
+                        .put("package",q.getString("package")).put("beforeFineFlags",before)
+                }
                 else->error("unexpected helper request $op")
             }
             return JSONObject().put("method",method).put("descriptor",descriptor).put("parcel",bytes)
@@ -167,6 +177,34 @@ class WatchDeliveryWorkerBuild60Test {
         val receipt=receive(helper)
         assertArrayEquals("only the completed event revision is acknowledged",longArrayOf(41L),receipt.checked)
         assertTrue(receipt.failed.isEmpty())
+    }
+
+    @Test fun widgetCountsAVerifiedResidentRewriteOnlyForTheTapThatNeededIt(){
+        val sdk=Build.VERSION.SDK_INT
+        val maker=Build.MANUFACTURER
+        org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java,"SDK_INT",37)
+        org.robolectric.shadows.ShadowBuild.setManufacturer("samsung")
+        try{
+            val helper=Helper(app,listOf(packageName),signature).apply{reportedFine=0x300;allowWidgetFixtureWrite=true}
+            start(helper)
+            val (snap,firmware)=WatchClient.exclusive(app){s->s.run{it.read(packageName) to it.compatibleFirmware()}}
+            val (base,_)=targetEntry()
+            addEntry(base.copy(identity=snap.identity,firmware=firmware.key,invariantDigest=snap.invariantDigest()))
+            fun tap():Pair<Boolean,Int>{
+                val done=CountDownLatch(1)
+                var result=false to -1
+                WatchClient.checkNow(app){read,written->result=read to written;done.countDown()}
+                assertTrue(done.await(10,TimeUnit.SECONDS))
+                return result
+            }
+            assertEquals(true to 1,tap())
+            assertEquals(true to 0,tap())
+            assertEquals(1,helper.writeRequests)
+            assertEquals(0x200,helper.reportedFine)
+        }finally{
+            org.robolectric.util.ReflectionHelpers.setStaticField(Build.VERSION::class.java,"SDK_INT",sdk)
+            org.robolectric.shadows.ShadowBuild.setManufacturer(maker)
+        }
     }
 
     @Test fun restoreIntentCreatedBeforeWorkerReadIsRespectedAndThenAcknowledgedAsHandled() {

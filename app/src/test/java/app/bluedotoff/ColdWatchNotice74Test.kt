@@ -117,6 +117,24 @@ class ColdWatchNotice74Test {
         assertTrue(notice())
     }
 
+    @Test fun newContactLossSignalCanRetryBlockedUncertainNoticeWithoutClaimingADeath() {
+        cold()
+        WatchUsbReadSequence.set(*IntArray(128){-1})
+        shadowOf(c).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        WatchClient.initialize(c)
+        step(150_000)
+        assertTrue(WatchNotification.unconfirmed(c))
+        assertFalse(notice())
+        shadowOf(c).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        WatchClient.startupFailed(c)
+        step(150_000)
+        assertTrue(notice())
+        assertTrue(WatchNotification.unconfirmed(c))
+        manager.cancel(4201)
+        WatchClient.startupFailed(c)
+        step(150_000)
+        assertFalse(notice())
+    }
     @Test fun aFirstOpenWithoutAnyWatchHistoryDoesNotAnnounceADeath() {
         cold(savedWatch=false)
         WatchUsbReadSequence.set(*IntArray(128){-1})

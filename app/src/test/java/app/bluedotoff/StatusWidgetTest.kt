@@ -73,6 +73,7 @@ class StatusWidgetTest {
         assertEquals("2개 앱 숨김 유지",v.text(R.id.widget_title))
         assertEquals(StatusWidget.time(context,1_000_000L),v.text(R.id.widget_status))
         assertTrue(v.shown(R.id.widget_refresh))
+        assertEquals("확인하고 필요한 앱 재적용",v.findViewById<View>(R.id.widget_refresh).contentDescription)
         assertEquals("확인 중…",render(state(false).copy(wireless=true,refreshing=true)).text(R.id.widget_status))
         // Not eligible here (no automatic management, no pairing): the stored state never offers the refresh.
         assertFalse(state(false).wireless)
@@ -82,7 +83,7 @@ class StatusWidgetTest {
         assertEquals("2개 앱 숨김 유지",v.text(R.id.widget_title))
         assertEquals("감시 중 · ${StatusWidget.time(context,1_000_000L)}",v.text(R.id.widget_status))
         assertTrue(v.shown(R.id.widget_refresh))
-        assertEquals("지금 확인",v.findViewById<View>(R.id.widget_refresh).contentDescription)
+        assertEquals("확인하고 필요한 앱 재적용",v.findViewById<View>(R.id.widget_refresh).contentDescription)
         assertEquals("확인 중…",render(state(true).copy(refreshing=true)).text(R.id.widget_status))
     }
     @Test fun theWatchIsTheLiveConnectionNotAStoredFlag(){
@@ -145,6 +146,50 @@ class StatusWidgetTest {
     @Test @Config(qualifiers="en-rUS") fun inEnglishTheWidgetSpeaksEnglish(){
         assertEquals("Watch off",render(state(false)).text(R.id.widget_title))
         assertEquals("2 apps kept hidden",render(state(true)).text(R.id.widget_title))
+    }
+    @Test fun verifiedCompletionIsTemporaryAndDoesNotHideAttentionOrStop(){
+        val normal=state(true).copy(completed=3)
+        assertEquals("앱 3개 재적용 완료",render(normal).text(R.id.widget_title))
+        assertEquals("앱 3개 재적용 완료",render(normal,30).text(R.id.widget_title))
+        val attention=normal.copy(reapply=1)
+        assertEquals("다시 적용할 앱 1개",render(attention).text(R.id.widget_title))
+        assertEquals("앱 3개 재적용 완료",render(attention).text(R.id.widget_status))
+        assertEquals("다시 적용할 앱 1개",render(attention,30).text(R.id.widget_title))
+        assertEquals("감시 꺼짐",render(normal.copy(watching=false)).text(R.id.widget_title))
+        assertEquals("무선 디버깅 끄기",render(normal.copy(notice="cleanup"),30).text(R.id.widget_title))
+        assertEquals("cleanup",render(normal.copy(notice="cleanup")).text(R.id.widget_status))
+        assertEquals("확인 중…",render(normal.copy(refreshing=true)).text(R.id.widget_status))
+    }
+    @Test fun completionExpiresAndANewRequestClearsIt(){
+        StatusWidget.showCompletion(context,3)
+        assertEquals(3,state(true).completed)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(StatusWidget.COMPLETION_DURATION_MS))
+        assertEquals(0,state(true).completed)
+        StatusWidget.showCompletion(context,2)
+        StatusWidget.refresh(context)
+        assertEquals(0,state(true).completed)
+        StatusWidget.showCompletion(context,0)
+        assertEquals(0,state(true).completed)
+    }
+    @Test fun oldExpiryCannotClearANewerCompletion(){
+        StatusWidget.showCompletion(context,2)
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+        StatusWidget.showCompletion(context,3)
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(4))
+        assertEquals(3,state(true).completed)
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+        assertEquals(0,state(true).completed)
+    }
+    @Test fun expiryBroadcastDoesNotStartARefresh(){
+        StatusWidget.showCompletion(context,2)
+        context.sendBroadcast(Intent(context,WidgetRefreshReceiver::class.java).setAction(StatusWidget.ACTION_EXPIRE))
+        assertEquals(2,state(true).completed)
+        StatusWidget.clearCompletion(context)
+    }
+    @Test @Config(qualifiers="en-rUS") fun completionIsTranslated(){
+        assertEquals("Reapplied to 3 apps",render(state(true).copy(completed=3)).text(R.id.widget_title))
+        assertEquals("Reapplied to 1 app",render(state(true).copy(completed=1)).text(R.id.widget_title))
+        assertEquals("Check and reapply to apps as needed",render(state(true)).findViewById<View>(R.id.widget_refresh).contentDescription)
     }
     private fun layout(s:StatusWidget.State,widthDp:Int,heightDp:Int):View{
         val density=context.resources.displayMetrics.density

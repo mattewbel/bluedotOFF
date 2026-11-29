@@ -5,9 +5,9 @@ enum class SetupStage {
     WELCOME, NOTIFICATION_PERMISSION, DEVELOPER_OPTIONS_OFF, WIFI_NOT_CONNECTED, WIRELESS_DEBUGGING_OFF,
     NEARBY_PERMISSION, GUIDE_PAIRING_CODE_PAGE, WAIT_FOR_PAIRING_ADVERTISEMENT,
     PAIRING_NOTIFICATION_READY, PAIRING, CONNECTING, VERIFYING, AUTOMATIC_MANAGEMENT, ENABLING_MANAGEMENT, APPLICATION_SCOPE, FINAL_CHECK, READY,
-    PAIRING_RETRY, CONNECTION_RECOVERY, DISCOVERY_RECOVERY, SESSION_EXPIRED, UNSUPPORTED, BATTERY_OPTIMIZATION, PC_START
+    PAIRING_RETRY, CONNECTION_RECOVERY, DISCOVERY_RECOVERY, SESSION_EXPIRED, UNSUPPORTED, BATTERY_OPTIMIZATION, PC_START, SHIZUKU_OFFER, SHIZUKU_START
 }
-enum class SetupAction { START, NOTIFICATIONS, DEVICE_INFO, WIFI_SETTINGS, WIRELESS_SETTINGS, NEARBY, AUTOMATIC_MANAGEMENT, APPLICATION_SCOPE, RETRY_PAIRING, RETRY_CONNECTION, CHOOSE_CONNECTION, RESUME, NONE, SECURITY_SETTINGS, BATTERY_OPTIMIZATION }
+enum class SetupAction { START, NOTIFICATIONS, DEVICE_INFO, WIFI_SETTINGS, WIRELESS_SETTINGS, NEARBY, AUTOMATIC_MANAGEMENT, APPLICATION_SCOPE, RETRY_PAIRING, RETRY_CONNECTION, CHOOSE_CONNECTION, RESUME, NONE, SECURITY_SETTINGS, BATTERY_OPTIMIZATION, SHIZUKU }
 data class SetupFacts(
     val welcomed:Boolean=true, val notificationResolved:Boolean=true,
     val developer:Boolean=true, val wireless:Boolean=true, val supported:Boolean=true,
@@ -18,7 +18,10 @@ data class SetupFacts(
     val managementChoiceResolved:Boolean=true, val managing:Boolean=false, val applicationScopeResolved:Boolean=true, val finalCheckResolved:Boolean=true,
     val autoBlocked:Boolean=false, val batteryChoiceRequired:Boolean=false, val batteryChoiceResolved:Boolean=true,
     /** 1.2.1: the user chose "PC로 시작" (no Wi-Fi), and a verified watch helper started from the PC is attached. */
-    val pcStart:Boolean=false, val pcHelper:Boolean=false
+    val pcStart:Boolean=false, val pcHelper:Boolean=false,
+    /** 1.3.6 (issue #10): Shizuku is installed and the user has not answered the offer yet; [shizuku]: the helper is
+     *  started through Shizuku instead of a PC ([pcStart] is set too, so every other PC-start rule applies). */
+    val shizukuOffer:Boolean=false, val shizuku:Boolean=false
 )
 data class SetupPresentation(val stage:SetupStage,val progress:Int,val title:String,val body:String,val action:SetupAction,val button:String="",val total:Int=11)
 object SetupFlow {
@@ -40,12 +43,13 @@ object SetupFlow {
         !f.developer->SetupStage.DEVELOPER_OPTIONS_OFF
         // PC start: the helper comes from the PC, so Wi-Fi, wireless debugging, pairing and automatic management are skipped.
         f.pcStart->when {
-            !f.pcHelper->SetupStage.PC_START
+            !f.pcHelper->if(f.shizuku)SetupStage.SHIZUKU_START else SetupStage.PC_START
             f.verifying||f.connecting->SetupStage.VERIFYING
             f.error!=null->f.error
             f.verified->completed(f.copy(managementChoiceResolved=true,managing=false))
             else->SetupStage.VERIFYING
         }
+        f.shizukuOffer->SetupStage.SHIZUKU_OFFER
         !f.wifiConnected->SetupStage.WIFI_NOT_CONNECTED
         f.verified&&f.completedOffline&&f.paired->completed(f)
         !f.nearbyResolved&&(!f.paired||f.forcePairing)->SetupStage.NEARBY_PERMISSION
@@ -83,12 +87,14 @@ object SetupFlow {
             SetupStage.READY->SetupPresentation(s,11+extra,"준비 완료","연결을 확인했어요.",SetupAction.NONE)
             SetupStage.PAIRING_RETRY->SetupPresentation(s,7,"새 페어링 코드를 열어주세요","코드가 맞지 않거나 시간이 만료됐어요. 새 코드 화면을 열고 다시 입력해주세요.",SetupAction.RETRY_PAIRING,"새 코드로 다시 연결")
             // PC start: re-pairing is not the way out (Codex R5); a second helper is refused while the first lives, hence the restart.
-            SetupStage.CONNECTION_RECOVERY->SetupPresentation(s,8,"기기 연결을 다시 확인해주세요",if(f.pcStart)"PC에서 시작한 백그라운드 감시를 확인하지 못했어요. ‘연결 다시 확인’을 눌러주세요. 계속 안 되면 휴대폰을 다시 시작한 뒤 PC에서 시작 명령을 다시 실행해주세요." else "연결 승인이 해제됐거나 연결이 끊겼을 수 있어요. 다시 확인해도 연결되지 않으면 한 번만 다시 페어링해주세요.",SetupAction.RETRY_CONNECTION,"연결 다시 확인")
+            SetupStage.CONNECTION_RECOVERY->SetupPresentation(s,8,"기기 연결을 다시 확인해주세요",if(f.shizuku)"Shizuku로 시작한 백그라운드 감시를 확인하지 못했어요. ‘연결 다시 확인’을 눌러주세요. 계속 안 되면 휴대폰을 다시 시작하고 Shizuku를 켠 뒤 이 화면을 다시 열어주세요." else if(f.pcStart)"PC에서 시작한 백그라운드 감시를 확인하지 못했어요. ‘연결 다시 확인’을 눌러주세요. 계속 안 되면 휴대폰을 다시 시작한 뒤 PC에서 시작 명령을 다시 실행해주세요." else "연결 승인이 해제됐거나 연결이 끊겼을 수 있어요. 다시 확인해도 연결되지 않으면 한 번만 다시 페어링해주세요.",SetupAction.RETRY_CONNECTION,"연결 다시 확인")
             SetupStage.DISCOVERY_RECOVERY->SetupPresentation(s,8,"이 기기의 연결을 선택해주세요","무선 디버깅이 켜져 있는지 확인한 뒤, 목록에서 이 휴대폰을 선택해주세요.",SetupAction.CHOOSE_CONNECTION,"연결할 기기 선택")
             SetupStage.SESSION_EXPIRED->SetupPresentation(s,7,"연결 준비가 잠시 중단됐어요","코드 화면을 다시 열어 이어서 연결할 수 있어요.",SetupAction.RESUME,"이어서 연결")
             // A phone that worked before (paired) and now fails the structure check was most likely updated: re-pairing
             // will not help, and the restore record must be kept.
             SetupStage.PC_START->SetupPresentation(s,4,"PC에서 bluedotOFF를 시작해주세요","Wi-Fi 없이 쓰려면 PC에서 명령을 한 번 실행해야 해요. 실행하면 이 화면이 자동으로 다음 단계로 넘어가요.",SetupAction.NONE)
+            SetupStage.SHIZUKU_OFFER->SetupPresentation(s,4,"Shizuku로 연결할까요?","이 휴대폰에 Shizuku가 있어요. Shizuku로 연결하면 Wi-Fi와 무선 디버깅 없이 백그라운드 감시로 동작하고, bluedotOFF를 업데이트해도 감시를 다시 시작해요. USB 디버깅은 켜 두어야 하고, Shizuku가 꺼져 있으면 다시 숨기지 못해요.",SetupAction.SHIZUKU,"Shizuku로 연결")
+            SetupStage.SHIZUKU_START->SetupPresentation(s,4,"Shizuku로 시작해요","Shizuku에서 bluedotOFF를 허용하면 백그라운드 감시를 시작해요. 시작하면 이 화면이 자동으로 다음 단계로 넘어가요.",SetupAction.NONE)
             SetupStage.UNSUPPORTED->if(f.supported&&f.paired)SetupPresentation(s,3,"휴대폰 업데이트로 내부 구조가 바뀌었어요",OS_CHANGED,SetupAction.NONE)
                 else SetupPresentation(s,3,"이 기기의 지원 여부를 확인할 수 없어요","Samsung One UI 9 이상에서 지원 여부를 확인할 수 있어요. 대상 앱의 설정은 변경하지 않았어요.",SetupAction.NONE)
         }
@@ -97,7 +103,7 @@ object SetupFlow {
     }
     /** PC start's own step numbers (no Wi-Fi, wireless debugging, pairing or connection-method steps); [SetupProgress.pcLabels]. */
     private fun pcProgress(s:SetupStage,extra:Int)=when(s){
-        SetupStage.WELCOME->1;SetupStage.NOTIFICATION_PERMISSION->2;SetupStage.DEVELOPER_OPTIONS_OFF->3;SetupStage.PC_START->4
+        SetupStage.WELCOME->1;SetupStage.NOTIFICATION_PERMISSION->2;SetupStage.DEVELOPER_OPTIONS_OFF->3;SetupStage.PC_START,SetupStage.SHIZUKU_START->4
         SetupStage.BATTERY_OPTIMIZATION->6;SetupStage.APPLICATION_SCOPE->6+extra;SetupStage.FINAL_CHECK,SetupStage.READY->7+extra
         else->5
     }
@@ -117,7 +123,7 @@ data class SetupStepStatus(val number:Int,val label:String,val complete:Boolean,
 object SetupProgress {
     val labels=listOf("시작하기","알림 선택","개발자 옵션","Wi-Fi 연결","근처 기기 권한","무선 디버깅","페어링 코드 입력","기기와 앱 확인","연결 유지 방법","적용 범위","최종 기기 확인")
     val pcLabels=listOf("시작하기","알림 선택","개발자 옵션","PC로 시작","기기와 앱 확인","적용 범위","최종 기기 확인")
-    fun labels(f:SetupFacts)=if(f.pcStart){if(f.batteryChoiceRequired)pcLabels.take(5)+"배터리 사용 제한 해제"+pcLabels.drop(5) else pcLabels}
+    fun labels(f:SetupFacts)=if(f.pcStart){(if(f.shizuku)pcLabels.take(3)+"Shizuku로 시작"+pcLabels.drop(4) else pcLabels).let{if(f.batteryChoiceRequired)it.take(5)+"배터리 사용 제한 해제"+it.drop(5) else it}}
         else if(f.batteryChoiceRequired)labels.take(9)+"배터리 사용 제한 해제"+labels.drop(9) else labels
     fun steps(f:SetupFacts):List<SetupStepStatus> {
         val current=SetupFlow.presentation(f).progress

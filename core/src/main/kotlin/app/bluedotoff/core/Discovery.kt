@@ -96,8 +96,9 @@ object DiscoveryPolicy {
     },historyAvailable)
 }
 
-data class BatchResult(val packageName: String, val entry: Entry? = null, val error: String = "") {
+data class BatchResult(val packageName: String, val entry: Entry? = null, val error: String = "", val skippedAlreadyOff: Snapshot? = null) {
     val success get() = error.isEmpty() && entry != null
+    val handled get() = success || skippedAlreadyOff != null
     companion object {
         /** The only states a finished operation may end in without an error. */
         val DONE=setOf(TargetState.APPLIED,TargetState.NOT_APPLIED)
@@ -115,7 +116,8 @@ object TargetBatch {
                 val e=action(pkg)
                 if(e.state in listOf(TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW))stopped=true
                 BatchResult.of(pkg,e)
-            }catch(e:OwnershipChangedException){stopped=true;BatchResult(pkg,error=e.message?:"앱 묶음 상태 확인 필요")}
+            }catch(skip:AlreadyOffAtRegistration){BatchResult(pkg,skippedAlreadyOff=skip.snapshot)}
+            catch(e:OwnershipChangedException){stopped=true;BatchResult(pkg,error=e.message?:"앱 묶음 상태 확인 필요")}
             catch(e:JournalPersistenceException){stopped=true;BatchResult(pkg,error=e.message?:"복원 기록 저장 확인 필요")}
             catch(e:SafetyException){BatchResult(pkg,error=e.message?:"현재 상태 확인 필요")}
             catch(e:Exception){stopped=true;BatchResult(pkg,error=e.message?:"연결 또는 현재 상태 확인 필요")}

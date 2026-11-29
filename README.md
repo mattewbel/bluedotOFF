@@ -11,7 +11,7 @@
 An app for Samsung One UI 9 (Android 17) phones that **hides the blue location indicator (Blue Dot) only for the apps you choose**.
 Location permissions and location history stay as they are. bluedotOFF changes a single setting that controls the status bar indicator, and it records the previous state so you can undo it in the app.
 
-- On Wi-Fi, you can set up bluedotOFF on your phone using **Wireless debugging**. Without Wi-Fi, you can [start it from a PC over USB](#no-wi-fi-start-from-a-pc). Neither method requires root or an unlocked bootloader.
+- On Wi-Fi, you can set up bluedotOFF on your phone using **Wireless debugging**. Without Wi-Fi, you can [start it from a PC over USB](#no-wi-fi-start-from-a-pc). If you already use Shizuku, you can [connect through Shizuku](#already-use-shizuku-connect-through-shizuku) instead. None of these requires root or an unlocked bootloader.
 - No ads, no analytics, no tracking. The internet is used only if you turn on the optional [update check](#update-check) (off by default), to check GitHub for a new version.
 
 > **Note:** bluedotOFF is a personal project and is not affiliated with Samsung or Google. It uses Developer options and a debugging connection; use it at your own risk. You can restore the original state from the app, but **restore everything before uninstalling the app**.
@@ -115,7 +115,7 @@ Pairing is needed only once.
 - **Restore:** Home → **Restore apps** → **Restore all**, or **Choose apps** (also Home → **Edit**) to pick apps with search and Select all like Add apps, then **Restore N**. You can also restore one app from its detail screen with **Restore original display setting**.
 - **Reapply:** When the blue dot comes back, Home shows what you can do. Under **Apps to reapply**, tap **Reapply** to review the list and start. Under **Apps to check yourself**, tap **See why**, then choose an app to see what you can do next. Each row appears only when it has apps. For automatic recovery after a restart, see [Background watch](#background-watch).
 - **Check again:** Tap ↻ next to **Last checked N min ago** on Home to recheck your registered apps right away.
-- **Widget:** Add the bluedotOFF widget to your home screen (long-press the home screen → Widgets). It shows whether background watch is running, how many apps are kept hidden or need attention, and when they were last checked. ↻ on the widget checks again: through background watch while it runs, or, with background watch off and [automatic management](#manage-wireless-debugging-automatically) on, by turning Wireless debugging on for a few seconds over Wi-Fi (it only checks; open the app to hide apps again). Tap the widget to open the app.
+- **Widget:** Long-press the home screen and choose **Widgets → bluedotOFF**. Tap ↻ to check your registered apps and reapply hiding where needed. The widget uses background watch when it’s running. With the watch switched off and [automatic management](#manage-wireless-debugging-automatically) enabled, it connects over Wi-Fi. After a successful reapply, the widget briefly shows how many apps it re-hid, then returns to the current status. Tap the widget itself to review any apps that still need attention.
 - **Shortcuts:** Long-press the bluedotOFF icon for **View history** and **Add apps**.
 - **Before uninstalling:** Settings → **Restore before uninstalling**. It returns every hidden app to its original state (and turns off background watch and automatic wireless debugging management) and then tells you whether you can uninstall bluedotOFF. A confirmation waits five seconds before you can start. Once all registered apps are restored, the app also turns USB and wireless debugging off if it has the required settings permission; otherwise, turn them off in Developer options.
 - **Keep the screen open while it works.** If you leave the app during apply or restore, the remaining apps are not changed. Apps already done stay as they are.
@@ -144,7 +144,7 @@ In Settings → **Connection** (off by default). The first time you turn it on, 
 - **What it does:** While USB debugging is on, apps that lost hiding (an app changed its own settings or was updated) are hidden again as soon as the change is detected, even without opening bluedotOFF. This usually takes a few seconds but can be slower, for example in power saving. Wi-Fi and wireless debugging can be off meanwhile.
 - **Failed re-hides:** If re-hiding a single app that bluedotOFF hid before fails safely (nothing was changed), the watch tries again after 10 minutes, up to 3 times in 24 hours while the problem lasts. Shared app groups are not retried this way. Restoring that app cancels this.
 - **What it needs:** USB debugging has to stay on. The app never turns USB debugging on for you; it opens Developer options for you. If USB debugging is off when you turn the switch on, the app explains this first, and the watch turns on only once you come back with USB debugging on.
-- **Starting and restarting:** Starting the watch briefly needs Wi-Fi and wireless debugging, or a PC ([Start from a PC](#no-wi-fi-start-from-a-pc)). Restarting the phone, updating bluedotOFF or turning USB debugging off stops it. After a restart, with automatic management and **Reapply automatically when opened** on, it starts again by itself once Wi-Fi connects and re-hides what the restart undid; otherwise a notification tells you. Turn USB debugging back on and open the app while connected to Wi-Fi to start it again (automatically with automatic management on; otherwise turn wireless debugging on yourself first). While it is stopped, Home says so, and a notification tells you when USB debugging is on again.
+- **Starting and restarting:** Starting the watch briefly needs Wi-Fi and wireless debugging, or a PC ([Start from a PC](#no-wi-fi-start-from-a-pc)), or Shizuku ([Connect through Shizuku](#already-use-shizuku-connect-through-shizuku)). Restarting the phone, updating bluedotOFF or turning USB debugging off stops it. After a restart, with automatic management and **Reapply automatically when opened** on, it starts again by itself once Wi-Fi connects and re-hides what the restart undid; otherwise a notification tells you. Turn USB debugging back on and open the app while connected to Wi-Fi to start it again (automatically with automatic management on; otherwise turn wireless debugging on yourself first). While it is stopped, Home says so, and a notification tells you when USB debugging is on again.
 - If you see **“Couldn’t check the background watch connection”**, bluedotOFF is waiting to hear from the watch. The notice clears when the watch reconnects.
 - **With automatic management:** While watching, wireless debugging stays off. The **Manage wireless debugging automatically** switch is locked and is used only to start the watch again.
 - **Which apps:** Only registered apps that are currently applied. Restored or unregistered apps, reinstalled apps and apps that need checking are left alone. Shared groups are handled only when the whole group is registered.
@@ -173,6 +173,16 @@ If it doesn't work, **If the command doesn't work** in the app explains the usua
 
 Then you can hide and restore apps without Wi-Fi, and the watch re-hides apps as described above. After restarting the phone or updating bluedotOFF, run the command again (if you turned USB debugging off, turn it back on first); Home and a notification say so, and **How to start from a PC** shows the steps again. Automatic re-hiding after a restart is not available this way. The script only starts the app's own watch helper (no network port); the app accepts it only after the usual checks.
 
+### Already use Shizuku? Connect through Shizuku
+
+Optional, for people who already run [Shizuku](https://github.com/RikkaApps/Shizuku) without root. bluedotOFF does not need Shizuku.
+
+- In first-time setup, step 4 asks **Connect with Shizuku?** when Shizuku is installed. **Connect directly with bluedotOFF** keeps the usual Wi-Fi steps. You can switch later in Settings → **Connection method**.
+- Shizuku mode works only as the [background watch](#background-watch); USB debugging has to stay on. bluedotOFF asks Shizuku to run the same start script as [Start from a PC](#no-wi-fi-start-from-a-pc), so the same watch helper runs with the same checks. bluedotOFF itself needs no Wi-Fi or wireless debugging then.
+- After updating bluedotOFF, the watch starts again by itself while Shizuku is running. After a phone restart it starts again once Shizuku is running again (without root, Shizuku needs Wi-Fi and wireless debugging to start after a restart); with **Reapply automatically when opened** on, it also re-hides what the restart undid.
+- If Shizuku is off, has not allowed bluedotOFF, or runs as root (not supported), bluedotOFF does not fall back to wireless debugging: Home and Settings say what Shizuku needs. To go back, Settings → **Connection method** → **Switch to direct bluedotOFF connection** (one Wi-Fi pairing).
+- **Restore before uninstalling** leaves USB and wireless debugging on in Shizuku mode, because Shizuku uses them.
+
 ### Update check
 
 Off by default. The app asks once (choose **Turn on** or **Turn off**), and you can change it any time in Settings → **Check for updates**.
@@ -191,7 +201,7 @@ Off by default. The app asks once (choose **Turn on** or **Turn off**), and you 
 - An app update signals that hiding should be checked; it does not mean hiding was necessarily lost. With background watch off, there is no real-time monitoring. **When you open the app again**, it rechecks only the apps Android reported as changed (update, install, component change), or all registered apps if 10 minutes have passed. Tap ↻ next to **Last checked** on Home to check at any time. Changes missed while bluedotOFF is fully closed are checked the next time you open it. Reapply notifications cannot report them right away, and notifications may not arrive in power saving mode.
 - If the connection drops or the state cannot be confirmed, the app does not report success and stops changing things. If you see **Restore needs review**, do not clear app data; connect again and recheck.
 - **Reset this app's pairing** only clears this app's connection data. To remove the phone's record, go to Wireless debugging → Paired devices → bluedotOFF → Forget.
-- Apps whose indicator was already off stay off after restoring (that is their exact original state). To turn the indicator on, unhide them in Settings → **Apps left hidden (only after a reinstall)**.
+- Apps whose indicator was already off stay off after restoring (that is their exact original state). Exception: an app you installed that shows **Hidden · no record** (left hidden by an earlier install) and that you add again counts as hidden by bluedotOFF, so restoring turns its indicator on. To turn the indicator on without registering, unhide apps in Settings → **Apps left hidden (only after a reinstall)**.
 
 ## Language
 
@@ -203,10 +213,13 @@ Translations other than English and Korean are new — if a sentence reads wrong
 
 Please open an issue in this repository's [Issues](../../issues). If the app stopped making changes (for example **Restore needs review**), do not clear app data; ask in Issues instead. Do not post personal information (phone numbers, accounts, location history screens, etc.). Tapping Settings → About & support → **Copy and send diagnostic info** opens your mail app; sending it or pasting it into an issue helps a lot. It contains the device, Android and app versions, the compatibility check result, the automatic management and scope settings and the number of registered and applied apps and, for apps that need checking, their state and reason, not the names of your apps or your location history. It also includes the last ten background watch connection events with their times, and separate totals for the latest background and app-open reapply work.
 
+Starting with 1.3.6 build 78, diagnostics show when the watch last responded, the Android power settings observed before a disconnect, and whether Android accepted a watch-stop notification. They also include recent exit reasons for the main bluedotOFF app process when Android provides them. These details cannot establish whether Samsung put the app to sleep or why the separate watch helper exited.
+
 ## Privacy and security
 
 - The network permission is used for the on-phone Wireless debugging connection (127.0.0.1), Android's local service discovery (NSD) that finds its port, and the optional [update check](#update-check). **With the update check off, bluedotOFF does not use the internet at all.** The only other thing that leaves the phone is diagnostic info you send yourself from your mail app.
 - The background watch helper opens no external port and accepts only fixed requests from this app (signature checked).
+- In Shizuku mode, the only thing bluedotOFF asks Shizuku to run is its own fixed start script for that helper.
 - Connection keys are encrypted with the phone's secure storage (AndroidKeyStore) and are not backed up.
 - Pairing codes and keys are never written to logs or the clipboard.
 - The full-screen notification permission only keeps the **Enter code** prompt on screen while you pair (only while the phone is unlocked; it never opens a screen by itself).
@@ -229,4 +242,4 @@ Requires JDK 17, Android SDK 37, build-tools 36, NDK 27.2.12479018 and CMake 3.2
 
 ### License
 
-bluedotOFF is distributed under the [Apache License 2.0](LICENSE). Bundled third-party code: AndroidX/Kotlin (Apache 2.0), parts of AOSP ADB pairing (Apache 2.0), BoringSSL/fiat-crypto (permissive). Full third-party license texts are in `app/src/main/assets/licenses/`.
+bluedotOFF is distributed under the [Apache License 2.0](LICENSE). Bundled third-party code: AndroidX/Kotlin (Apache 2.0), parts of AOSP ADB pairing (Apache 2.0), BoringSSL/fiat-crypto (permissive), Shizuku API (MIT). Full third-party license texts are in `app/src/main/assets/licenses/`.

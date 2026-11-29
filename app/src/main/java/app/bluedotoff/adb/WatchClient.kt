@@ -12,6 +12,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -47,6 +49,8 @@ object WatchClient {
     private var lastStart=0L
     private var lastStartNeededWireless=false
     private val worker=Executors.newSingleThreadExecutor()
+    private val samplingPower=java.util.concurrent.atomic.AtomicBoolean()
+    private val diagnosticWorker=Dispatchers.IO.asExecutor()
     private val queueLock=Any()
     private val pending=mutableSetOf<String>()
     private var eventReceipts=WatchReceipts()
@@ -163,6 +167,22 @@ object WatchClient {
         true
     }
     internal fun connected()=current?.binder?.isBinderAlive==true
+    internal fun observeContactPower(c:Context,binder:IBinder) {
+        val ticket=synchronized(queueLock) {
+            if(current?.binder!=binder)return
+            val next=WatchPowerEvidence.reserveContact(!samplingPower.get()) ?: return
+            samplingPower.set(true)
+            next
+        }
+        // A slow power service must not stall the helper's reply or build up a diagnostic queue.
+        try {
+            diagnosticWorker.execute {
+                try { WatchPowerEvidence.sample(c,ticket) }
+                catch(_:RuntimeException) { /* Telemetry is optional when a system service is unavailable. */ }
+                finally { samplingPower.set(false) }
+            }
+        } catch(_:java.util.concurrent.RejectedExecutionException) { samplingPower.set(false) }
+    }
     internal fun exitReceiver(c:Context,binder:IBinder):IBinder?=synchronized(queueLock){
         val owner=current?.takeIf { it.binder==binder } ?: return null
         val watchId=owner.profile.optString("watchId")
@@ -264,6 +284,7 @@ object WatchClient {
                 }
                 eventReceipts=WatchReceipts()
                 current=Connection(binder,profile,death,sameHelper)
+                WatchPowerEvidence.beginSession(c)
                 if(!sameHelper) WatchEvidence.attached(c,profile.optString("startAttempt"),profile.optBoolean("externalStart"))
                 unownedUsbReported=false
                 ui.edit().putString("watchId",profile.getString("watchId")).apply()
@@ -310,7 +331,7 @@ object WatchClient {
         reportCheck=null;contactDelayed=false
     }
     private fun awaitReport(c:Context){
-        if(reportCheck!=null||c.getSharedPreferences("ui-state",0).contains("watchStopNotified"))return
+        if(reportCheck!=null||WatchNotification.contactNoticeHandled(c))return
         val check=object:Runnable{
             override fun run(){
                 synchronized(queueLock){
@@ -363,6 +384,7 @@ object WatchClient {
             if(current?.binder!=binder)return
             current?.let { owner ->
                 WatchEvidence.died(c,owner.profile.optString("watchId"),owner.profile.optString("startAttempt"))
+                WatchPowerEvidence.died(c)
                 clearUsbRecheck(owner)
             }
             current=null
@@ -504,6 +526,28 @@ object WatchClient {
             if(!stillWanted()){synchronized(queueLock){lastStart=0};return false}
             // A start blocked before any connection is not a try: Wi-Fi turned on seconds later must not wait 30 s (owner 2026-10-26).
             val screenEligible=ForegroundState.active||afterRestart
+            if(ShizukuStart.chosen(c)){
+                // Shizuku mode (1.3.6, issue #10): only Shizuku starts the helper, no Wi-Fi or wireless debugging; when
+                // Shizuku is off the screens say so, there is no wireless fallback (owner 2026-11-29).
+                val shizuku=ShizukuStart.state(c)
+                if(shizuku!=ShizukuStart.State.READY){
+                    WatchEvidence.blocked(c,"SHIZUKU_${shizuku.name}")
+                    WatchLog.event("state","watchStartBlocked shizuku=$shizuku");synchronized(queueLock){lastStart=0};lost(c);return available(c)
+                }
+                stage="RESIDENT_LAUNCH"
+                WatchEvidence.entered(c,attempt.toString(),stage)
+                val started=ShizukuStart.launch(c)
+                WatchLog.event("state","shizukuLaunch ok=$started")
+                check(started){"Shizuku start failed"}
+                stage="HANDSHAKE_WAIT"
+                WatchEvidence.entered(c,attempt.toString(),stage)
+                val contacted=attaching.await(10,TimeUnit.SECONDS)
+                val ready=contacted&&available(c)
+                if(!ready)stage=if(contacted)"HANDSHAKE_UNAVAILABLE" else "HANDSHAKE_TIMEOUT"
+                check(ready){"Watch helper handshake failed"}
+                WatchEvidence.availableAfterStart(c,attempt.toString())
+                return true
+            }
             if(!screenEligible||!WifiConnection.connected(c)){
                 WatchEvidence.blocked(c,if(screenEligible)"WIFI_DISCONNECTED" else "SCREEN_NOT_ACTIVE")
                 WatchLog.event("state","watchStartBlocked foreground=${ForegroundState.active} wifiConnected=${WifiConnection.connected(c)}");synchronized(queueLock){lastStart=0};lost(c);return available(c)
@@ -610,19 +654,30 @@ object WatchClient {
     /** Apps a watch run read to an end (still hidden, hidden again, or left for a reason); guarded by [queueLock]. An app
      *  skipped by the retry pause, put off for the app's own work or not reached is not here (GPT rc11 review). */
     private val checked=HashSet<String>()
+    /** Only count confirmed rewrites from rounds that dequeued after this particular tap. Guarded by queueLock. */
+    private class WidgetTap(val owner:Connection,val targets:Set<String>){val written=mutableSetOf<String>()}
+    private var widgetTap:WidgetTap?=null
     /** Widget "지금 확인" (owner 2026-10-29): every app the watch guards goes through the same check as after a change
      *  event (an app still hidden is only read). [done] gets true only when every one of them was read to an end; an app
      *  waiting for its retry is not read here, so it keeps [done] false (Codex review 2026-11-06). */
-    fun checkNow(c:Context,done:(Boolean)->Unit){
+    fun checkNow(c:Context,done:(Boolean,Int)->Unit){
         val eligible=JournalStore(c).entries().filter(WatchPolicy::eligible)
         val names=eligible.filterNot(WatchPolicy::retrying).map{it.identity.packageName}.toSet()
         val waiting=eligible.any(WatchPolicy::retrying)
-        if(!available(c)){done(false);return}
+        val owner=current
+        if(owner==null||!available(c)){done(false,0);return}
+        val tap=WidgetTap(owner,names)
         val failures=workFailures
-        synchronized(queueLock){checked-=names}
+        synchronized(queueLock){checked-=names;widgetTap=tap}
         signal(c,names)
         // The single worker runs this after the queue that holds [names].
-        worker.execute{done(!waiting&&available(c)&&workFailures==failures&&synchronized(queueLock){checked.containsAll(names)})}
+        worker.execute{
+            val (complete,count)=synchronized(queueLock){
+                if(widgetTap===tap)widgetTap=null
+                (current===owner&&checked.containsAll(names)) to tap.written.size
+            }
+            done(!waiting&&complete&&available(c)&&workFailures==failures,count)
+        }
     }
     internal fun receiveEvents(c:Context,binder:IBinder,packet:Map<String,Long>,eligible:Set<String>):WatchReceipt=synchronized(queueLock){
         if(current?.binder!=binder||!available(c))return WatchReceipt()
@@ -641,7 +696,9 @@ object WatchClient {
                 while(true){
                     admissionOwner=null
                     val signalAt=synchronized(queueLock){firstSignalAt};val workerAt=SystemClock.elapsedRealtime()
+                    val tap:WidgetTap?
                     val (names,receipts,revisions)=synchronized(queueLock){
+                        tap=widgetTap
                         val batch=pending.toSet()
                         pending.clear()
                         Triple(batch,eventReceipts,eventReceipts.starting(batch))
@@ -699,7 +756,12 @@ object WatchClient {
                                             if(result.entry?.let(WatchPolicy::retrying)==true)needsTimer+=result.packageName
                                             else if(result.entry!=null)handled+=result.packageName
                                             else if(available(c)&&!BatchRuntime.state.value.busy)errors+=result.packageName
-                                            if(result.success&&result.packageName in rewrote)confirmedWrites+=result.packageName
+                                            if(result.success&&result.packageName in rewrote){
+                                                confirmedWrites+=result.packageName
+                                                if(tap!=null&&result.packageName in tap.targets)synchronized(queueLock){
+                                                    if(widgetTap===tap&&current===tap.owner)tap.written+=result.packageName
+                                                }
+                                            }
                                             if(result.success){retry(c).succeeded(result.packageName);StatusWidget.watchConfirmed(c)}
                                             synchronized(queueLock){if(result.success)checked+=result.packageName else checked-=result.packageName}
                                             WatchLog.event("timing","pkg=${result.packageName} ok=${result.success} toWorker=${workerAt-signalAt}ms lockWait=${lockAt-workerAt}ms connect=${readyAt-lockAt}ms checks=${doneAt-(firstRead[result.packageName]?:readyAt)}ms total=${doneAt-signalAt}ms")

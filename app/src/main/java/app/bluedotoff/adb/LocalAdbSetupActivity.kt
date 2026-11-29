@@ -22,7 +22,10 @@ import app.bluedotoff.core.*
 
 /** One actual step and one primary action; technical diagnostics are kept in advanced options. */
 class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
-    companion object { const val WIRELESS_SETUP="app.bluedotoff.WIRELESS_SETUP"; private const val PC_CHOSEN_HERE="app.bluedotoff.PC_CHOSEN_HERE" }
+    companion object { const val WIRELESS_SETUP="app.bluedotoff.WIRELESS_SETUP"; private const val PC_CHOSEN_HERE="app.bluedotoff.PC_CHOSEN_HERE"
+        /** Opened from Settings → 연결 방식: Back on the Shizuku step returns to the previous mode and to Settings. */
+        const val SHIZUKU_SWITCH="app.bluedotoff.SHIZUKU_SWITCH"
+        const val SHIZUKU_INTRO="Shizuku로 연결하면 백그라운드 감시 방법으로만 동작해요. bluedotOFF를 업데이트해도 Shizuku가 켜져 있으면 감시를 다시 시작하고, 휴대폰을 다시 시작하면 Shizuku가 다시 켜진 뒤에 시작해요." }
     private lateinit var session:SetupSession
     private lateinit var box:LinearLayout
     private val colors by lazy { BlueDotAppearance.scheme(this) }
@@ -213,9 +216,9 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     private fun render(){
         if(isDestroyed||!::box.isInitialized||permissionDialog)return
         val f=session.facts;val p=SetupFlow.presentation(f)
-        if(p.stage==SetupStage.READY&&foreground&&!navigating&&!advanced){navigating=true;getSharedPreferences("ui-state",0).let{if(f.pcStart&&!it.contains("setupNotice"))it.edit().putString("setupNotice",PcStart.DONE).apply()};returnHome();return}
+        if(p.stage==SetupStage.READY&&foreground&&!navigating&&!advanced){navigating=true;getSharedPreferences("ui-state",0).let{if(f.pcStart&&!f.shizuku&&!it.contains("setupNotice"))it.edit().putString("setupNotice",PcStart.DONE).apply()};returnHome();return}
         // The pending USB choice must re-render: with USB debugging already on, that render is where step 9 finishes.
-        val key="${p.stage}|${p.total}|${f.autoBlocked}|${session.notifications}|${session.manualInput}|${session.needsPort}|${session.inputError}|$advanced|${session.diagnosticResult}|${session.managementError}|${session.scanProgress}|$usbChoicePending|${f.pcStart&&WatchClient.usbEnabled(this)}|${f.pcStart&&app.bluedotoff.BackgroundWatch.enabled(this)}|${f.pcStart&&PcStart.mac(this)}"
+        val key="${p.stage}|${p.total}|${f.autoBlocked}|${session.notifications}|${session.manualInput}|${session.needsPort}|${session.inputError}|$advanced|${session.diagnosticResult}|${session.managementError}|${session.scanProgress}|$usbChoicePending|${f.pcStart&&WatchClient.usbEnabled(this)}|${f.pcStart&&app.bluedotoff.BackgroundWatch.enabled(this)}|${f.pcStart&&PcStart.mac(this)}|${if(f.shizuku)ShizukuStart.state(this) else null}|$shizukuRun"
         if(lastKey==key)return;lastKey=key;code?.text?.clear();code=null;box.removeAllViews()
         progress(p.progress,p.total)
         text(p.title,28f)
@@ -284,6 +287,8 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
             text(PcStart.AGAIN,14f)
             link("Wi-Fi로 연결할게요"){stopPc()}
         }
+        if(p.stage==SetupStage.SHIZUKU_OFFER)link("bluedotOFF로 직접 연결할게요"){session.chooseShizuku(false)}
+        if(p.stage==SetupStage.SHIZUKU_START)shizukuStart()
         if(p.stage==SetupStage.BATTERY_OPTIMIZATION)link("나중에"){session.skipBatteryChoice()}
         if(p.stage==SetupStage.NOTIFICATION_PERMISSION)link("알림 없이 계속"){recommendNotifications()}
         if(p.stage==SetupStage.NEARBY_PERMISSION)link("직접 입력으로 연결"){session.skipNearby()}
@@ -326,6 +331,57 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     private fun noWifi(){
         app.bluedotoff.ScopeDialogs.watch(this,"Wi-Fi 없이 PC로 시작할까요?","보통은 Wi-Fi로 시작해요. 다른 휴대폰의 핫스팟에 연결해도 될 수 있어요. Wi-Fi가 전혀 없다면 PC와 USB 케이블로 시작할 수 있어요. PC로 시작하면 백그라운드 감시 방법으로만 동작하고, 휴대폰을 다시 시작하거나 bluedotOFF를 업데이트할 때마다 PC에서 명령을 다시 실행해야 해요.","PC로 시작"){startPc()}
     }
+    /** 1.3.6 Shizuku mode: the watch risk notice (as for PC start), then the steps Shizuku needs. */
+    private fun offerShizuku(){
+        app.bluedotoff.ScopeDialogs.watch(this,"Shizuku로 연결할까요?",SHIZUKU_INTRO,"Shizuku로 연결"){chooseShizuku()}
+    }
+    private fun chooseShizuku(){
+        intent.removeExtra(WIRELESS_SETUP);intent.putExtra(PC_CHOSEN_HERE,true)
+        val ui=getSharedPreferences("ui-state",0)
+        if(!app.bluedotoff.BackgroundWatch.enabled(this)){app.bluedotoff.BackgroundWatch.set(this,true);ui.edit().putBoolean("pcStartWatchOn",true).apply()}
+        shizukuRun=0;session.chooseShizuku(true)
+    }
+    /** 0 idle, 1 starting, 2 failed (the user retries). */
+    private var shizukuRun=0
+    /** What Shizuku still needs comes first; once it is ready the watch starts by itself (once; a failure waits for the user). */
+    private fun shizukuStart(){
+        if(!app.bluedotoff.BackgroundWatch.enabled(this)){text("백그라운드 감시가 꺼져 있어서 Shizuku로 시작할 수 없어요.",14f);button("백그라운드 감시 켜기"){chooseShizuku()};link("bluedotOFF로 직접 연결할게요"){stopShizuku()};return}
+        when(ShizukuStart.state(this)){
+            ShizukuStart.State.MISSING->text("Shizuku가 설치되어 있지 않아요. Shizuku를 설치하고 켠 뒤 이 화면을 다시 열어주세요.",14f)
+            ShizukuStart.State.OFF->{text("Shizuku를 먼저 켜 주세요. Shizuku 앱에서 시작한 뒤 이 화면으로 돌아오면 이어서 진행해요.",14f);button("Shizuku 열기"){ShizukuStart.open(this)}}
+            ShizukuStart.State.ROOT->text("루트 권한으로 실행 중인 Shizuku는 지원하지 않아요. Shizuku를 무선 디버깅으로 시작해주세요.",14f)
+            ShizukuStart.State.NOT_ALLOWED->{text("Shizuku에서 bluedotOFF를 허용해주세요.",14f);button("Shizuku에서 허용"){ShizukuStart.request(this)}}
+            ShizukuStart.State.READY->when{
+                !WatchClient.usbEnabled(this)->{text("Shizuku로 시작하려면 USB 디버깅이 켜져 있어야 해요.",14f);link("USB 디버깅 켜러 가기"){app.bluedotoff.SettingsEntrypoints.developerOptions(this)}}
+                shizukuRun==2->{text("Shizuku로 시작하지 못했어요. 다시 시도해주세요.",14f);button("다시 시도"){startShizukuWatch()}}
+                else->{add(ProgressBar(this).apply{indeterminateTintList=ColorStateList.valueOf(colors.primary.toArgb())});if(shizukuRun==0)box.post{startShizukuWatch()}}
+            }
+        }
+        text("USB 디버깅은 켜 두세요. Shizuku가 꺼져 있으면 숨김이 풀린 앱을 다시 숨기지 못하고 안내만 보여드려요.",14f)
+        link("bluedotOFF로 직접 연결할게요"){stopShizuku()}
+    }
+    private fun startShizukuWatch(){
+        if(shizukuRun==1)return
+        shizukuRun=1;lastKey="";render()
+        val c=applicationContext
+        Thread{
+            val ok=runCatching{WatchClient.ensureStarted(c,userAction=true)}.getOrDefault(false)
+            runOnUiThread{shizukuRun=if(ok)0 else 2;lastKey="";session.refresh();render()}
+        }.start()
+    }
+    /** Back to the standalone connection: the watch is turned off again only if choosing Shizuku turned it on. */
+    private fun stopShizuku(){
+        val here=intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false)
+        // Already in Shizuku mode (not chosen on this screen): the mode stays until the wireless setup has passed (Codex review).
+        if(!here){startActivity(Intent(this,LocalAdbSetupActivity::class.java).putExtra(WIRELESS_SETUP,true));finish();return}
+        intent.removeExtra(PC_CHOSEN_HERE)
+        val ui=getSharedPreferences("ui-state",0)
+        if(ui.getBoolean("pcStartWatchOn",false)){app.bluedotoff.BackgroundWatch.set(this,false);ui.edit().remove("pcStartWatchOn").apply()}
+        val pc=ui.getBoolean("shizukuFromPc",false);ui.edit().remove("shizukuFromPc").apply()
+        session.chooseShizuku(false)
+        if(pc)session.choosePcStart(true)
+        if(intent.getBooleanExtra(SHIZUKU_SWITCH,false))finish()
+    }
     private fun startPc(){
         intent.removeExtra(WIRELESS_SETUP);intent.putExtra(PC_CHOSEN_HERE,true)
         val ui=getSharedPreferences("ui-state",0)
@@ -335,7 +391,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     private fun returnHome(){
         // Keep the working PC choice until this wireless setup has actually passed its checks.
         if(intent.getBooleanExtra(WIRELESS_SETUP,false)&&!session.facts.pcStart&&session.facts.verified){
-            check(getSharedPreferences("ui-state",0).edit().putBoolean("pcStart",false).remove("pcStartWatchOn").commit())
+            check(getSharedPreferences("ui-state",0).edit().putBoolean("pcStart",false).putBoolean("shizukuStart",false).remove("pcStartWatchOn").remove("shizukuFromPc").commit())
         }
         if(securitySettingsOpened&&session.facts.verified&&!session.facts.pcStart&&!app.bluedotoff.BackgroundWatch.enabled(this))
             getSharedPreferences("ui-state",0).edit().putBoolean(AutoBlocker.SETUP_VISIT,true).apply()
@@ -368,6 +424,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         SetupAction.RETRY_CONNECTION,SetupAction.RESUME->session.retryConnection()
         SetupAction.CHOOSE_CONNECTION->session.chooseConnection()
         SetupAction.SECURITY_SETTINGS->openSecuritySettings()
+        SetupAction.SHIZUKU->offerShizuku()
         SetupAction.NONE->Unit
     }}
     override fun onRequestPermissionsResult(r:Int,p:Array<String>,g:IntArray){
@@ -384,6 +441,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         if(stage==SetupStage.NOTIFICATION_PERMISSION&&!session.notifications)recommendNotifications()
         // PC chosen on this screen from step 4: back returns to the Wi-Fi step, one of the two is needed anyway (owner 2026-11-01).
         else if(stage==SetupStage.PC_START&&intent.getBooleanExtra(PC_CHOSEN_HERE,false))stopPc()
+        else if(stage==SetupStage.SHIZUKU_START&&(intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false)))stopShizuku()
         else finish()
     }
     private fun recommendNotifications(){

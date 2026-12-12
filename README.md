@@ -61,6 +61,7 @@ bluedotOFF has one goal:
 |---|---|---|---|---|---|---|---|
 | Galaxy Z Fold7 | SM-F966N | 9 | Korea | ✅ Developer | ✅ Developer | ✅ Developer | ✅ Developer (daily use) |
 | Galaxy Z Fold8 | SM-F971N | 9.0 | Korea (KOO) | ✅ User report | ✅ User report (KakaoMap, Naver Map) | ✅ User report | Not reported |
+| Galaxy A24 4G | SM-A245F | 9.0 | New Zealand (XNZ) | ✅ [User report](https://github.com/mattewbel/bluedotOFF/issues/12) (Shizuku, v1.3.6) | ✅ User report (NetMonster) | Not reported | Not reported |
 | Galaxy S24+ | SM-S926B | 9.0 | Europe (Germany) | ✅ User diagnostics | Not reported | Not reported | ✅ User diagnostics |
 | Galaxy S25 | Not reported | Not reported | US | ✅ User report | ✅ User report | Not reported | Not reported |
 | Galaxy S25 Ultra | SM-S938Z | 9.0 | Japan | ✅ User report | ✅ User report | Not reported | Not reported |

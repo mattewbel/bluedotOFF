@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <application>
+        <activity android:name="app.bluedotoff.UpdateGuideActivity" android:exported="false" />
         <activity android:name="app.bluedotoff.adb.LocalAdbSetupActivity" android:exported="false">
         </activity>
         <receiver android:name="app.bluedotoff.adb.PairingReplyReceiver" android:exported="false"/>

@@ -12,7 +12,8 @@ import java.util.concurrent.Executors
 
 /** Experimental shell daemon. Owns event subscriptions, not the app-private journal or automatic write policy.
  * App callbacks always re-read the durable journal and use the existing SafetyEngine. Independently authored;
- * no Shizuku source/dependency. No root, settings writes, socket, command executor or arbitrary Binder forwarding. */
+ * no Shizuku source/dependency. No root, settings writes, command executor or arbitrary Binder forwarding. The special build uses
+ * one abstract socket only for process exclusion; it never accepts or handles socket traffic. */
 @androidx.annotation.RequiresApi(37)
 object ResidentWatchHelper {
     private lateinit var context:Context
@@ -30,10 +31,15 @@ object ResidentWatchHelper {
     @Volatile private var targetVersion=0L
     private val delivery=WatchDelivery()
     private val windows=listOf(app.bluedotoff.core.EventWindow(750,3_000),app.bluedotoff.core.EventWindow(5_000,15_000))
-    private val ends=windows.map{w->Runnable{val names=w.take();if(names.isNotEmpty())send("event",names)}}
+    private val ends=windows.map{w->Runnable{
+        val names=w.take().filterTo(linkedSetOf()){it in targets}
+        if(!stopping&&names.isNotEmpty())send("event",names)
+    }}
+    private val permissionSignals=WatchPermissionSignals()
     private val receivers=mutableListOf<Any>()
     @Volatile private var stopping=false
     @Volatile private var exitReport:IBinder?=null
+    @Volatile private var authenticated=false
     private var startAttempt=""
     private fun exit(reason:WatchExitReason,code:Int=0) {
         try { WatchExitReport.send(exitReport,reason) } finally { System.exit(code) }
@@ -88,6 +94,8 @@ object ResidentWatchHelper {
             try {
                 synchronized(operationLock){
                     check(!stopping);validateInstall()
+                    // A validated app RPC may precede the initial provider reply. Never time out an authorized write.
+                    authenticated=true
                     val r=JSONObject(json)
                     val result=when(code){
                         WatchProtocol.REQUEST->MinimalPrivilegedHelper.residentRequest(r)
@@ -145,6 +153,7 @@ object ResidentWatchHelper {
                 }else if(!response.getBoolean("draining")){stopping=true;main.post{exit(WatchExitReason.CONTACT_REFUSED)}}
                 return WatchReceipt()
             }
+            synchronized(operationLock) { authenticated=true }
             response.getBinder(WatchExitReport.EXTRA)?.let { exitReport=it }
             configureReply(JSONArray(response.getString("targets")?:"[]"),versionAtRequest)
             return WatchReceipt(response.getLongArray("checkedRevisions") ?: longArrayOf(),
@@ -164,11 +173,27 @@ object ResidentWatchHelper {
     private fun changed(pkg:String){
         if(!targets.containsKey(pkg)||stopping)return
         // PermissionController may recompute flags asynchronously after PACKAGE_CHANGED. Two bounded checks, no polling.
+        main.post{changedOnMain(pkg)}
+    }
+    private fun changedOnMain(pkg:String){
+        if(!targets.containsKey(pkg)||stopping)return
+        val now=SystemClock.uptimeMillis()
+        windows.forEachIndexed{i,w->
+            val due=w.add(pkg,now);if(due.isNotEmpty())send("event",due)
+            main.removeCallbacks(ends[i]);main.postDelayed(ends[i],w.delay)
+        }
+    }
+    /** A real permission change can reveal the indicator before the 750 ms package window ends.
+     * Dispatch a bounded hint now; keep both original follow-ups and all app-owned safety checks. */
+    private fun permissionChanged(uid:Int){
         main.post{
-            val now=SystemClock.uptimeMillis()
-            windows.forEachIndexed{i,w->
-                val due=w.add(pkg,now);if(due.isNotEmpty())send("event",due)
-                main.removeCallbacks(ends[i]);main.postDelayed(ends[i],w.delay)
+            if(stopping)return@post
+            val names=targets.filterValues{it==uid}.keys
+            names.forEach(::changedOnMain)
+            val immediate=permissionSignals.offer(names,targets.keys,SystemClock.uptimeMillis())
+            if(immediate.isNotEmpty()){
+                android.util.Log.i("bluedotOFF-watch","permission signal targets=${immediate.size}")
+                send("event",immediate)
             }
         }
     }
@@ -224,7 +249,7 @@ object ResidentWatchHelper {
     private fun permissionChanges():Boolean=runCatching{
         val type=Class.forName("android.content.pm.PackageManager\$OnPermissionsChangedListener")
         val listener=Proxy.newProxyInstance(type.classLoader,arrayOf(type)){_,m,args->
-            when(m.name){"onPermissionsChanged"->{val uid=args!![0] as Int;targets.filterValues{it==uid}.keys.forEach(::changed);null};"hashCode"->System.identityHashCode(server);"equals"->false;"toString"->"BlueDotWatchPermissionListener";else->null}}
+            when(m.name){"onPermissionsChanged"->{permissionChanged(args!![0] as Int);null};"hashCode"->System.identityHashCode(server);"equals"->false;"toString"->"BlueDotWatchPermissionListener";else->null}}
         pm().javaClass.getMethod("addOnPermissionsChangeListener",type).apply{isAccessible=true}.invoke(pm(),listener)
         permissionListener=listener
     }.isSuccess
@@ -257,6 +282,21 @@ object ResidentWatchHelper {
     }
     private fun start(args:Array<String>,phase:(String)->Unit) {
         check(args.size in 1..2&&Process.myUid()==2000)
+        phase("OWNER_LOCK")
+        if (!WatchOwnerLock.acquire()) {
+            android.util.Log.w("bluedotOFF-watch", "OWNER_LOCK_UNAVAILABLE")
+            System.exit(72)
+        }
+        Thread({
+            Thread.sleep(60_000)
+            val expired = synchronized(operationLock) {
+                if (authenticated) false else { stopping=true; true }
+            }
+            if (expired) {
+                android.util.Log.w("bluedotOFF-watch", "INITIAL_CONTACT_UNCONFIRMED")
+                System.exit(73)
+            }
+        }, "watch-initial-contact").apply { isDaemon=true }.start()
         startAttempt=(args.getOrNull(1)?.let(java.util.UUID::fromString) ?: java.util.UUID.randomUUID()).toString()
         apk=args[0];proof=MinimalPrivilegedHelper.initializeResident(apk)
         main=Handler(Looper.getMainLooper()!!)
@@ -264,7 +304,7 @@ object ResidentWatchHelper {
         context=thread.javaClass.getMethod("getSystemContext").invoke(thread) as Context
         am=Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)?:error("Activity service unavailable")
         val pi=pm().getPackageInfo("app.bluedotoff",PackageManager.GET_SIGNING_CERTIFICATES);appUid=pi.applicationInfo!!.uid;appUpdatedAt=pi.lastUpdateTime;signer=signatures(pi);validateInstall()
-        proof.put("watchProtocol",1).put("watchId",java.util.UUID.randomUUID().toString()).put("appUpdatedAt",appUpdatedAt)
+        proof.put("ownerLock", "abstract-v1").put("watchProtocol",1).put("watchId",java.util.UUID.randomUUID().toString()).put("appUpdatedAt",appUpdatedAt)
             .put("startAttempt",startAttempt).put("externalStart",args.size==1)
         phase("PACKAGE_CALLBACK");packageChanges();phase("PROCESS_CALLBACK");foregroundChanges()
         proof.put("packageEvents",true)

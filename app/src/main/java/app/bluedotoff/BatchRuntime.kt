@@ -6,8 +6,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class BatchOutcome(val hide:Boolean,val results:List<BatchResult>,val entries:List<Entry>,
-    val snapshots:List<Snapshot>,val cleanupWarning:String="",val error:String="",val completedAt:Long=0,val show:Boolean=false,val auto:Boolean=false,val beforeUninstall:Boolean=false,val confirmedWrites:Int=0)
-data class BatchUiState(val id:Long=0,val progress:BatchProgress?=null,val outcome:BatchOutcome?=null,val hide:Boolean=true,val show:Boolean=false,val auto:Boolean=false) {
+    val snapshots:List<Snapshot>,val cleanupWarning:String="",val error:String="",val completedAt:Long=0,val show:Boolean=false,val auto:Boolean=false,val beforeUninstall:Boolean=false,val confirmedWrites:Int=0,val managementExcluded:Boolean?=null,
+    val attemptedCount:Int=0,val interruptedByException:Boolean=false,val unsupportedFirmware:Boolean=false)
+data class BatchUiState(val id:Long=0,val progress:BatchProgress?=null,val outcome:BatchOutcome?=null,val hide:Boolean=true,val show:Boolean=false,val auto:Boolean=false,val managementAction:Boolean=false) {
     val busy get()=progress!=null&&progress.phase!=BatchPhase.FINISHED
 }
 
@@ -17,14 +18,14 @@ object BatchRuntime {
     private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     private val mutable=MutableStateFlow(BatchUiState())
     val state=mutable.asStateFlow()
-    @Synchronized fun start(total:Int,hide:Boolean=true,show:Boolean=false,auto:Boolean=false,beforeUninstall:Boolean=false,work:suspend ((BatchProgress)->Unit)->BatchOutcome):Boolean {
+    @Synchronized fun start(total:Int,hide:Boolean=true,show:Boolean=false,auto:Boolean=false,beforeUninstall:Boolean=false,managementAction:Boolean=false,work:suspend ((BatchProgress)->Unit)->BatchOutcome):Boolean {
         if(mutable.value.busy)return false
         val id=mutable.value.id+1
-        mutable.value=BatchUiState(id,BatchProgress(0,total),hide=hide,show=show,auto=auto)
+        mutable.value=BatchUiState(id,BatchProgress(0,total),hide=hide,show=show,auto=auto,managementAction=managementAction)
         scope.launch {
-            val outcome=try {work {progress->mutable.value=BatchUiState(id,progress,hide=hide,show=show,auto=auto)}}
+            val outcome=try {work {progress->mutable.value=BatchUiState(id,progress,hide=hide,show=show,auto=auto,managementAction=managementAction)}}
                 catch(_:Exception){BatchOutcome(hide,emptyList(),emptyList(),emptyList(),error="작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요.",show=show,auto=auto,beforeUninstall=beforeUninstall)}
-            mutable.value=BatchUiState(id,BatchProgress(total,total,BatchPhase.FINISHED),outcome.copy(completedAt=System.nanoTime()/1_000_000),hide,show,auto)
+            mutable.value=BatchUiState(id,BatchProgress(total,total,BatchPhase.FINISHED),outcome.copy(completedAt=System.nanoTime()/1_000_000),hide,show,auto,managementAction)
             onIdle?.invoke()
         }
         return true

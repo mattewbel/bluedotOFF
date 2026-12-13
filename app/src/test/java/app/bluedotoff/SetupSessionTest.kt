@@ -331,6 +331,20 @@ class SetupSessionTest {
     @Test fun savedIdentityRetriesAtMostTwiceThenRequiresUserAction(){runtime.paired=true;runtime.connectEndpoint=LocalAdbDiscovery.Endpoint("saved",42000);runtime.connectFailure=true;session.refresh();queue.next();shadowOf(Looper.getMainLooper()).idleFor(1100,TimeUnit.MILLISECONDS);queue.next();shadowOf(Looper.getMainLooper()).idle();assertEquals(SetupStage.CONNECTION_RECOVERY,stage());repeat(10){session.refresh()};assertEquals(2,runtime.connectCalls);assertTrue(queue.tasks.isEmpty())}
     @Test fun wirelessOffInvalidatesLateConnectionResult(){runtime.paired=true;runtime.connectEndpoint=LocalAdbDiscovery.Endpoint("saved",42000);session.refresh();runtime.wireless=false;session.refresh();queue.next();shadowOf(Looper.getMainLooper()).idle();assertEquals(SetupStage.WIRELESS_DEBUGGING_OFF,stage());assertFalse(session.facts.verified)}
     @Test fun permissionDenialUsesInputWithoutNotification(){runtime.notifications=false;session.skipNotifications();runtime.pairEndpoint=LocalAdbDiscovery.Endpoint("own",37000);session.refresh();assertTrue(session.manualInput);assertEquals(SetupStage.PAIRING_NOTIFICATION_READY,stage());assertTrue(shadowOf(manager).allNotifications.isEmpty());session.submit("123456");assertEquals(1,queue.tasks.size)}
+    @Test fun splitScreenCanReturnToSameNotificationPairingWhenPermissionsAreAvailable(){
+        val generation=readyCode();session.openManual();assertTrue(session.manualInput)
+        assertTrue(session.returnToNotificationPairing());assertFalse(session.manualInput)
+        assertEquals(generation,noticeGeneration());assertEquals(SetupStage.PAIRING_NOTIFICATION_READY,stage())
+    }
+    @Test fun notificationReturnStaysManualIfBackgroundStartFails(){
+        readyCode();session.openManual();runtime.aliveAllowed=false
+        assertFalse(session.returnToNotificationPairing());assertTrue(session.manualInput)
+    }
+    @Test fun splitScreenReturnRespectsNotificationAndNearbyPermissionRefusals(){
+        session.openManual();runtime.notifications=false;assertFalse(session.returnToNotificationPairing());assertTrue(session.manualInput)
+        runtime.notifications=true;runtime.broad=false
+        assertFalse(session.returnToNotificationPairing());assertTrue(session.manualInput)
+    }
     @Test fun sessionTimeoutStopsObservationAndDiscardsOldReplies(){val token=readyCode();shadowOf(Looper.getMainLooper()).idleFor(300001,TimeUnit.MILLISECONDS);assertEquals(SetupStage.SESSION_EXPIRED,stage());assertTrue(shadowOf(manager).allNotifications.isEmpty());session.submit("123456",token);assertTrue(queue.tasks.isEmpty());assertTrue(runtime.closed>0)}
     @Test fun detachAndReattachForRotationPreserveReplyGeneration(){val token=readyCode();val callback:()->Unit={};session.attach(callback);session.detach(callback);session.attach{};session.submit("123456",token);assertEquals(1,queue.tasks.size)}
     @Test fun realSettingsOverrideSessionUiOnResume(){runtime.developer=false;session.resume();assertEquals(SetupStage.DEVELOPER_OPTIONS_OFF,stage());runtime.developer=true;runtime.wireless=false;session.resume();assertEquals(SetupStage.WIRELESS_DEBUGGING_OFF,stage())}

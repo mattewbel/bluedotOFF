@@ -4,7 +4,11 @@ import android.app.Application
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import app.bluedotoff.core.*
+import app.bluedotoff.adb.LocalAdbBackend
+import app.bluedotoff.adb.LocalAdbSession
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,8 +34,247 @@ class RestoreDiagnosticsTest {
             settlingVerified=true, sharedUserId="private.group", groupIdentities=ids,
             invariantDigest=reads[index].invariantDigest())
     }
-    private fun lines(model: UiModel) = restoreDiagnosticLines(model) {
+    private fun lines(model: UiModel, currentFirmwareKey: String? = null) = restoreDiagnosticLines(model,currentFirmwareKey) {
         UiText.diagnosticReason(RuntimeEnvironment.getApplication(), it)
+    }
+
+    private fun singleRecord(state: TargetState = TargetState.FAILED_ROLLBACK, firmware: String = "${android.os.Build.FINGERPRINT}|build|oneui|37|model|abi") =
+        records.first().copy(state=state, groupIdentities=emptyList(), restoreRequested=true,
+            lastVerifiedTime=1_700_000_000_000, firmware=firmware, sharedUserId=null,
+            error="private.alpha secret-signer 10456 private.group")
+
+    private fun singleRead(record: Entry = singleRecord()) = Snapshot(
+        record.identity, "Private label", listOf(record.identity.packageName), true, true, true, false,
+        768, 512, 0, 4, 4, false, sharedUserId=null, singletonVerified=false,
+        applicationScope=ApplicationScope.ALL
+    )
+
+    private fun verifiedProfile(abiVerified: Boolean = true, fingerprint: String = Build.FINGERPRINT, profileId: String = "fixture-abi") =
+        JSONObject().put("uid",2000).put("selinux","u:r:shell:s0").put("abiVerified",abiVerified)
+            .put("fingerprint",fingerprint).put("oneUi","90000").put("profileId",profileId)
+
+    @Test fun clipboardAndMailDistinguishEmptyExcludedAndUnreadableWithoutFreshReads(){
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create()
+        try{
+            val activity=controller.get()
+            val entry=singleRecord().copy(managementExcluded=true,managementRevision=1)
+            fun copy(m:UiModel):String{
+                MainActivity::class.java.getDeclaredMethod("setModel",UiModel::class.java).apply{isAccessible=true}.invoke(activity,m)
+                MainActivity::class.java.getDeclaredMethod("copyDiagnostics").apply{isAccessible=true}.invoke(activity)
+                val cb=activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val text=cb.primaryClip!!.getItemAt(0).text.toString()
+                assertEquals(text,shadowOf(activity).nextStartedActivity.getStringExtra(Intent.EXTRA_TEXT))
+                assertFalse(text.contains(entry.identity.packageName))
+                return text
+            }
+            assertTrue(copy(UiModel()).contains("Management-excluded apps: 0 (unresolved before uninstall 0)"))
+            val excluded=copy(UiModel(entries=listOf(entry),lastUninstallLeft=1))
+            assertTrue(excluded.contains("Management-excluded apps: 1 (unresolved before uninstall 1)"))
+            assertTrue(excluded.contains("Last restore-before-uninstall result: 1 unresolved"))
+            val unknown=copy(UiModel(entries=emptyList(),journalProblem=true))
+            assertTrue(unknown.contains("Registered apps: unknown"))
+            assertFalse(unknown.contains("Registered apps: 0"))
+            assertTrue(unknown.contains("Restore journal: problem"))
+        }finally{controller.destroy()}
+    }
+
+    @Test fun readableRegistrationSummaryKeepsExistingRegisteredAppsFormat() {
+        val model = UiModel(entries=listOf(records.first(), records.last().copy(state=TargetState.NEEDS_REAPPLY_BOOT)))
+        val report = registrationDiagnosticLines(model)
+        assertTrue(report.contains("Restore journal: readable saved screen snapshot; not a fresh journal or device check"))
+        assertTrue(report.contains("Registered apps: 2 (applied 1, reapply needed 1)"))
+        assertTrue(report.contains("Management-excluded apps: 0 (unresolved before uninstall 0)"))
+        assertTrue(report.contains("Unresolved before uninstall: 2 (current saved snapshot; enabled, not missing; includes excluded)"))
+    }
+
+    @Test fun excludedOnlySummaryCannotBeMistakenForNoSavedApps() {
+        val excluded = singleRecord().copy(managementExcluded=true)
+        val model = UiModel(entries=listOf(excluded), uninstallCheck=1)
+        val report = registrationDiagnosticLines(model)
+        assertTrue(report.contains("Registered apps: 0 (applied 0, reapply needed 0)"))
+        assertTrue(report.contains("Management-excluded apps: 1 (unresolved before uninstall 1)"))
+        assertTrue(report.contains("Unresolved before uninstall: 1 (current saved snapshot; enabled, not missing; includes excluded)"))
+        assertTrue(report.contains("Last restore-before-uninstall result: 1 unresolved (retained result; separate from current saved counts)"))
+        val text = report.joinToString("\n")
+        for (secret in names + listOf("Private label", "secret-signer", "private.group", "10456", excluded.error, excluded.firmware))
+            assertFalse("registration diagnostic leaked $secret", text.contains(secret))
+    }
+
+    @Test fun unresolvedCountsExcludeMissingAndDisabledButKeepLockedAndExcludedRecords() {
+        val entries = listOf(
+            singleRecord(),
+            singleRecord().copy(managementExcluded=true),
+            singleRecord().copy(managementExcluded=true, enabled=false),
+            singleRecord(TargetState.MISSING_TARGET),
+            singleRecord(TargetState.MISSING_TARGET).copy(managementExcluded=true),
+            singleRecord(TargetState.NOT_APPLIED).copy(enabled=false)
+        ).mapIndexed { index, entry -> entry.copy(identity=entry.identity.copy(packageName="private.fixture$index")) }
+        val report = registrationDiagnosticLines(UiModel(entries=entries))
+        assertTrue(report.contains("Management-excluded apps: 3 (unresolved before uninstall 1)"))
+        assertTrue(report.contains("Unresolved before uninstall: 2 (current saved snapshot; enabled, not missing; includes excluded)"))
+        assertTrue(report.contains("Missing targets: 2 (saved records)"))
+    }
+
+    @Test fun readableEmptySnapshotIsZeroButAbsentUninstallResultIsUnavailable() {
+        val report = registrationDiagnosticLines(UiModel())
+        assertTrue(report.contains("Registered apps: 0 (applied 0, reapply needed 0)"))
+        assertTrue(report.contains("Unresolved before uninstall: 0 (current saved snapshot; enabled, not missing; includes excluded)"))
+        assertTrue(report.contains("Missing targets: 0 (saved records)"))
+        assertTrue(report.contains("Last restore-before-uninstall result: unavailable (no retained result)"))
+    }
+
+    @Test fun retainedUninstallResultNeverReplacesTheCurrentSavedCount() {
+        for (lastResult in listOf(0, 4)) {
+            val report = registrationDiagnosticLines(UiModel(entries=listOf(singleRecord()), uninstallCheck=lastResult))
+            assertTrue(report.contains("Unresolved before uninstall: 1 (current saved snapshot; enabled, not missing; includes excluded)"))
+            assertTrue(report.contains("Last restore-before-uninstall result: $lastResult unresolved (retained result; separate from current saved counts)"))
+        }
+    }
+
+    @Test fun journalProblemMakesAllCurrentCountsUnknownAndSuppressesStalePerAppDetails() {
+        for (entries in listOf(emptyList(), listOf(singleRecord().copy(managementExcluded=true), singleRecord()))) {
+            val model = UiModel(entries=entries, journalProblem=true, uninstallCheck=3)
+            assertEquals(listOf(
+                "Restore journal: problem; current saved counts unknown",
+                "Registered apps: unknown (applied unknown, reapply needed unknown)",
+                "Management-excluded apps: unknown (unresolved before uninstall unknown)",
+                "Unresolved before uninstall: unknown (current saved snapshot unavailable)",
+                "Missing targets: unknown (current saved snapshot unavailable)",
+                "Last restore-before-uninstall result: 3 unresolved (retained result; separate from current saved counts)"
+            ), registrationDiagnosticLines(model))
+            assertTrue(restoreDiagnosticLines(model) { error("Stale saved reasons must not be formatted") }.isEmpty())
+        }
+    }
+
+    @Test fun rememberRegionBuildsCurrentFirmwareKeyOnlyFromAValidFullProfile() {
+        val app=RuntimeEnvironment.getApplication()
+        val profile=verifiedProfile()
+        LocalAdbSession.rememberRegion(app,profile)
+        val backendKey=LocalAdbSession.exclusive {
+            LocalAdbBackend(app,profile) { error("No transport expected from verify()") }.verify().key
+        }
+        assertEquals(backendKey,LocalAdbSession.diagnosticFirmwareKey)
+        assertTrue(LocalAdbSession.compatibilityConfirmed)
+
+        val invalidProfiles=listOf(
+            verifiedProfile(fingerprint="wrong-fingerprint"),
+            verifiedProfile(abiVerified=false),
+            verifiedProfile().apply { remove("fingerprint") }
+        )
+        for(profile in invalidProfiles) {
+            LocalAdbSession.rememberRegion(app,profile)
+            assertNull(LocalAdbSession.diagnosticFirmwareKey)
+            assertTrue("compatibilityConfirmed remains sticky for the existing UI indicator",LocalAdbSession.compatibilityConfirmed)
+        }
+    }
+
+    @Test fun singleAppFreshReadReportsOnlyAnonymousMatchingRelations() {
+        val provisional=singleRecord()
+        val read=singleRead(provisional)
+        val entry=provisional.copy(invariantDigest=read.invariantDigest())
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(read),freshPackages=setOf(entry.identity.packageName)),entry.firmware).single()
+        assertTrue(line.contains("restore intent recorded; execution not confirmed"))
+        assertTrue(line.contains("saved error category: unknown"))
+        assertTrue(line.contains("saved operation timestamp: "))
+        assertTrue(line.contains("not an exact failure time; original operation kind unknown"))
+        assertTrue(line.contains("last read: fresh, install identity: matches, saved version/update revision: matches, current vs saved original display state: matches"))
+        assertTrue(line.contains("invariant conditions: matches, sole owner: matches"))
+        assertTrue(line.contains("saved firmware fingerprint: matches (partial); full firmware profile: matches"))
+    }
+
+    @Test fun singleAppFreshReadReportsDifferencesWithoutRawIdentityOrStateValues() {
+        val oldFingerprint="not-${android.os.Build.FINGERPRINT}"
+        val entry=singleRecord(firmware="$oldFingerprint|build|oneui|37|model|abi")
+        val read=singleRead(entry).copy(
+            identity=entry.identity.copy(uid=20000,firstInstallTime=44,signers=listOf("different-signer")),
+            peers=listOf(entry.identity.packageName,"private.beta"), singletonVerified=false,
+            fineGranted=false, fineFlags=512
+        )
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(read),freshPackages=setOf(entry.identity.packageName)),"${android.os.Build.FINGERPRINT}|build|oneui|37|model|abi").single()
+        assertTrue(line.contains("install identity: differs, saved version/update revision: matches, current vs saved original display state: differs"))
+        assertTrue(line.contains("saved version/update revision: matches"))
+        assertTrue(line.contains("invariant conditions: differs, sole owner: differs"))
+        assertTrue(line.contains("saved firmware fingerprint: differs; full firmware profile: differs"))
+        for (secret in names + listOf("Private label", "secret-signer", "different-signer", "private.group", "10456", "20000", "1700000000000", "768", "512", oldFingerprint))
+            assertFalse("diagnostic leaked $secret",line.contains(secret))
+    }
+
+    @Test fun singleAppStaleOrMissingSnapshotKeepsEveryComparisonUnknown() {
+        val entry=singleRecord()
+        val candidate=singleRead(entry).copy(peersAuthoritative=false)
+        for (model in listOf(
+            UiModel(entries=listOf(entry),candidates=listOf(candidate),freshPackages=emptySet()),
+            UiModel(entries=listOf(entry),candidates=emptyList(),freshPackages=setOf(entry.identity.packageName))
+        )) {
+            val line=lines(model).single()
+            assertTrue(line.contains("last read: not fresh; comparisons unknown"))
+            assertFalse(line.contains("install identity: matches"))
+            assertFalse(line.contains("sole owner: matches"))
+            assertTrue(line.contains("full firmware profile: unknown"))
+            assertTrue(lines(model,entry.firmware).single().contains("full firmware profile: matches"))
+        }
+    }
+
+    @Test fun singleAppWithoutSavedInvariantOrFirmwareKeySaysUnknown() {
+        val entry=singleRecord(firmware="legacy").copy(invariantDigest="")
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(singleRead(entry)),freshPackages=setOf(entry.identity.packageName)),"${android.os.Build.FINGERPRINT}|build|oneui|37|model|abi").single()
+        assertTrue(line.contains("invariant conditions: unknown (no saved comparison)"))
+        assertTrue(line.contains("saved firmware fingerprint: unknown"))
+        assertTrue(line.contains("full firmware profile: unknown"))
+    }
+
+    @Test fun sameFingerprintDoesNotHideDifferentFullFirmwareProfile() {
+        val fingerprint=android.os.Build.FINGERPRINT
+        val entry=singleRecord(firmware="$fingerprint|saved-build|oneui|37|model|saved-abi")
+        val current="$fingerprint|current-build|oneui|37|model|current-abi"
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(singleRead(entry)),freshPackages=setOf(entry.identity.packageName)),current).single()
+        assertTrue(line.contains("saved firmware fingerprint: matches (partial); full firmware profile: differs"))
+        assertFalse(line.contains(fingerprint)||line.contains("saved-build")||line.contains("current-build")||line.contains("saved-abi")||line.contains("current-abi"))
+    }
+
+    @Test fun updateRevisionIsReportedSeparatelyFromInstallIdentity() {
+        val entry=singleRecord()
+        val read=singleRead(entry).copy(identity=entry.identity.copy(versionCode=3,lastUpdateTime=40))
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(read),freshPackages=setOf(entry.identity.packageName)),entry.firmware).single()
+        assertTrue(line.contains("install identity: matches, saved version/update revision: differs"))
+    }
+
+    @Test fun savedErrorCategoriesUseOnlyFixedAllowlistedTextAndNeverInferFromState() {
+        val cases=listOf(
+            "원래대로 되돌렸는지 확인하지 못했어요. 안전을 위해 이 앱은 더 바꾸지 않아요." to "rollback verification unconfirmed",
+            "작업이 중간에 끊긴 뒤 상태를 확인하지 못해서, 안전을 위해 이 앱은 더 바꾸지 않아요." to "interrupted operation state unconfirmed",
+            "원래 상태를 확인할 수 없어서, 안전을 위해 이 앱은 바꾸지 않았어요." to "safety gate refusal",
+            "이 앱과 묶인 앱이 바뀌어서 안전을 위해 멈췄어요." to "safety gate refusal",
+            "바꾸기 직전에 앱 상태가 바뀌어서 그대로 두었어요. 상태를 확인한 뒤 다시 시도해 주세요." to "safety gate refusal"
+        )
+        for ((error,category) in cases) {
+            val line=lines(UiModel(entries=listOf(singleRecord(state=TargetState.APPLIED).copy(error=error)))).single()
+            assertTrue(line.contains("saved error category: $category"))
+        }
+        val unsafe="private.alpha secret-signer private.group 10456 internal exception details"
+        val unknown=lines(UiModel(entries=listOf(singleRecord(state=TargetState.FAILED_ROLLBACK).copy(error=unsafe)))).single()
+        assertTrue(unknown.contains("saved error category: unknown"))
+        for (secret in names + listOf("secret-signer", "private.group", "10456", "internal exception details"))
+            assertFalse("diagnostic leaked $secret",unknown.contains(secret))
+    }
+
+    @Test fun singleAppFreshAuthoritativeReadCanReportChangedOwnership() {
+        val entry=singleRecord()
+        val changed=singleRead(entry).copy(peers=listOf(entry.identity.packageName,"private.beta"),singletonVerified=true)
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(changed),freshPackages=setOf(entry.identity.packageName))).single()
+        assertTrue(line.contains("sole owner: differs"))
+        assertFalse(line.contains("private.beta"))
+    }
+
+    @Test fun sharedUidNeedsSingletonVerificationAndInvalidTimesAreUnknown() {
+        val entry=singleRecord().copy(sharedUserId="private.group")
+        val unverified=singleRead(entry).copy(sharedUserId="private.group",singletonVerified=false)
+        val line=lines(UiModel(entries=listOf(entry),candidates=listOf(unverified),freshPackages=setOf(entry.identity.packageName))).single()
+        assertTrue(line.contains("sole owner: unknown (shared owner not verified)"))
+        for (time in listOf(0L,-1L)) {
+            val invalid=lines(UiModel(entries=listOf(entry.copy(lastVerifiedTime=time)),candidates=listOf(unverified),freshPackages=setOf(entry.identity.packageName))).single()
+            assertTrue(invalid.contains("saved operation timestamp: unknown"))
+        }
     }
 
     @Test fun oneBlockedMemberExplainsWhyBothAreSkippedEvenIfTheHealthyOneIsNotInCheckEntries() {
@@ -130,6 +373,33 @@ class RestoreDiagnosticsTest {
             assertFalse(names.any { copied.contains(it) })
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test fun copyDiagnosticsPassesVerifiedFullFirmwareKeyWithoutExportingItsComponents() {
+        val activityController=Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val activity=activityController.get()
+            val profileId="CURRENT_ABI_PROFILE_SECRET"
+            LocalAdbSession.rememberRegion(activity,verifiedProfile(profileId=profileId))
+            val savedBuildId="SAVED_BUILD_ID_SECRET"
+            val savedAbi="SAVED_ABI_PROFILE_SECRET"
+            val savedKey=Firmware(Build.MANUFACTURER,Build.VERSION.SDK_INT,"90000",Build.FINGERPRINT,savedBuildId,Build.MODEL,savedAbi).key
+            val entry=singleRecord().copy(firmware=savedKey)
+            val model=UiModel(gate=Gate.READY,entries=listOf(entry))
+            MainActivity::class.java.getDeclaredMethod("setModel",UiModel::class.java)
+                .apply{isAccessible=true}.invoke(activity,model)
+            MainActivity::class.java.getDeclaredMethod("copyDiagnostics").apply{isAccessible=true}.invoke(activity)
+
+            val clipboard=activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val copied=clipboard.primaryClip!!.getItemAt(0).text.toString()
+            val line=copied.lineSequence().single{it.startsWith("Needs check: single app")}
+            assertTrue(line.contains("saved firmware fingerprint: matches (partial); full firmware profile: differs"))
+            for(raw in listOf(Build.FINGERPRINT,Build.ID,Build.MODEL,savedBuildId,savedAbi,profileId))
+                if(raw.isNotBlank())assertFalse("diagnostic leaked a firmware-key component",line.contains(raw))
+            assertEquals(copied,shadowOf(activity).nextStartedActivity.getStringExtra(Intent.EXTRA_TEXT))
+        } finally {
+            activityController.destroy()
         }
     }
 }

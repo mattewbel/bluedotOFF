@@ -29,6 +29,9 @@ object UpdateCheck {
     private const val MAX_BYTES=1 shl 20
     const val CHANNEL="update"
     private const val NOTIFICATION_ID=4401
+    const val PREVIEW="app.bluedotoff.UPDATE_PREVIEW"
+    // An external intent can only request a preview of our own validated, locally saved tag.
+    fun preview(c:Context):String?=latest(c)?.takeIf{enabled(c)&&UpdatePolicy.newer(it,current())}
     data class Release(val tag:String) { val page get()=PAGE+tag }
     private fun prefs(c:Context)=c.getSharedPreferences("update-check",Context.MODE_PRIVATE)
     fun enabled(c:Context)=prefs(c).getBoolean("enabled",false)
@@ -101,8 +104,8 @@ object UpdateCheck {
         if(!manager.areNotificationsEnabled())return false
         manager.createNotificationChannel(NotificationChannel(CHANNEL,UiText.text(c,"업데이트 알림"),NotificationManager.IMPORTANCE_DEFAULT).apply{description=UiText.text(c,"새 버전이 나왔을 때 한 번만 알려드려요.")})
         if(manager.getNotificationChannel(CHANNEL)?.importance==NotificationManager.IMPORTANCE_NONE)return false
-        val page=PendingIntent.getActivity(c,NOTIFICATION_ID,Intent(Intent.ACTION_VIEW,Uri.parse(release.page)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val text=UiText.text(c,"bluedotOFF ${release.tag}이 나왔어요. 눌러서 GitHub 출시 페이지를 열어요.")
+        val page=PendingIntent.getActivity(c,NOTIFICATION_ID,Intent(c,UpdateGuideActivity::class.java).setAction(PREVIEW),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val text=UiText.text(c,"bluedotOFF ${release.tag}이 나왔어요. 설치 전에 기존 설정을 확인하세요.")
         val notification=Notification.Builder(c,CHANNEL).setSmallIcon(R.drawable.ic_dot).setContentTitle(UiText.text(c,"새 버전이 있어요"))
             .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text)).setContentIntent(page).setAutoCancel(true).build()
         return try{manager.notify(NOTIFICATION_ID,notification);true}catch(_:SecurityException){false}

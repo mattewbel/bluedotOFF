@@ -136,4 +136,21 @@ class WatchEvidenceTest {
         assertTrue(external.contains("external launch")&&external.contains("OTHER"))
         assertFalse(external.contains("sensitive info"))
     }
+
+    @Test fun automaticBlockKeepsLegacyTextAndNeverPrintsUnknownPersistedDetail() {
+        WatchEvidence.blocked(context, "AUTO_RECOVERY_PAUSED")
+        assertTrue(WatchEvidence.report(context).contains("AUTO_RECOVERY_PAUSED"))
+        assertFalse(WatchEvidence.report(context).contains("minimum wait"))
+        WatchEvidence.blocked(context, "AUTO_RECOVERY_PAUSED", WatchRecoveryJob.Block(WatchRecoveryJob.Reason.STORAGE))
+        assertTrue(WatchEvidence.report(context).contains("Automatic start pause: STORAGE"))
+        val prefs = context.getSharedPreferences("watch-evidence", 0)
+        prefs.edit().putString("gateReason", "private data").putString("gateDelay", "unreadable").commit()
+        val report = WatchEvidence.report(context)
+        assertTrue(report.contains("AUTO_RECOVERY_PAUSED"))
+        assertFalse(report.contains("private data"))
+        assertFalse(report.contains("unreadable"))
+        WatchEvidence.blocked(context, "USB_OFF")
+        assertTrue(WatchEvidence.report(context).contains("USB_OFF"))
+        assertFalse(WatchEvidence.report(context).contains("Automatic start pause"))
+    }
 }

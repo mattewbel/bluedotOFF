@@ -5,6 +5,7 @@ import android.os.Looper
 import android.provider.Settings
 import app.bluedotoff.adb.WirelessControls
 import org.junit.Assert.*
+import org.junit.After
 import org.junit.Test
 import org.junit.Before
 import org.junit.runner.RunWith
@@ -33,8 +34,9 @@ class UninstallDebuggingTest {
         assertFalse("A previous test's cleanup must finish first",job.children.any{it.isActive})
         val state=BatchRuntime::class.java.getDeclaredField("mutable").apply{isAccessible=true}.get(BatchRuntime) as kotlinx.coroutines.flow.MutableStateFlow<BatchUiState>
         state.value=BatchUiState()
-        java.io.File(RuntimeEnvironment.getApplication().noBackupFilesDir,"original-bit-journal.json").delete()
+        JournalTestFiles.clear(RuntimeEnvironment.getApplication())
     }
+    @After fun clearJournalReplicas(){JournalTestFiles.clear(RuntimeEnvironment.getApplication())}
     private fun checkCleanup(allBack:Boolean,pendingExpiry:Boolean=false,expectOff:Boolean) {
         val c=RuntimeEnvironment.getApplication()
         c.getSharedPreferences("wireless-management",0).edit().clear().commit()
@@ -87,7 +89,10 @@ class UninstallDebuggingTest {
             if(!knownProblem){
                 val store=MainActivity::class.java.getDeclaredField("store").apply{isAccessible=true}.get(controller.get()) as JournalStore
                 val file=JournalStore::class.java.getDeclaredField("base").apply{isAccessible=true}.get(store) as java.io.File
-                file.writeText("{\"schema\":1,\"payload\":\"[]\",\"checksum\":\"invalid\"}")
+                val corrupt="{\"schema\":3,\"lineage\":\"corrupt\",\"generation\":1,\"installation\":\"corrupt\",\"payload\":\"[]\",\"checksum\":\"invalid\",\"integrity\":\"invalid\"}"
+                file.writeText(corrupt)
+                java.io.File(file.path+".mirror").writeText(corrupt)
+                java.io.File(file.path+".fence").writeText(corrupt)
                 assertTrue("Test fixture must corrupt the Activity's actual journal",runCatching{store.entries()}.isFailure)
             }
             set.invoke(controller.get(),current().copy(entries=emptyList(),journalProblem=knownProblem,busy=false,uninstallCheck=null))
@@ -101,7 +106,10 @@ class UninstallDebuggingTest {
             assertEquals(1,Settings.Global.getInt(c.contentResolver,"adb_wifi_enabled"))
             assertNull("Never approve uninstall without trusted records",current().uninstallCheck)
             assertTrue(current().journalProblem)
-        }finally{controller.pause().stop().destroy()}
+            assertTrue(current().showUninstallReadError)
+            assertTrue(current().uninstallPrecheckBlocked)
+            assertNull(current().lastUninstallLeft)
+        }finally{controller.pause().stop().destroy();JournalTestFiles.clear(c)}
     }
     @Test fun unreadableJournalDoesNotApproveUninstallOrDisableDebugging()=blockedJournal(false)
     @Test fun knownJournalProblemCannotUseTheEmptyModelShortcut()=blockedJournal(true)

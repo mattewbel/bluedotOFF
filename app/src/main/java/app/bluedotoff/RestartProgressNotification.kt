@@ -24,7 +24,7 @@ internal object RestartProgressNotification {
             val title = UiText.text(service, "재적용 중")
             manager.createNotificationChannel(NotificationChannel(CHANNEL, title, NotificationManager.IMPORTANCE_LOW))
             if (manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return
-            val body = UiText.text(service, "휴대폰 재시작 후 등록한 앱을 확인하고, 필요한 앱에 다시 적용해요.")
+            val body = UiText.text(service, "등록한 앱을 확인하고, 필요한 앱에 다시 적용해요.")
             val note = Notification.Builder(service, CHANNEL)
                 .setSmallIcon(R.drawable.ic_dot)
                 .setContentTitle(title)

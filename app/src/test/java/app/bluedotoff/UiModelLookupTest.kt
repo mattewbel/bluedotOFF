@@ -34,4 +34,11 @@ class UiModelLookupTest {
         val chosen=m.copy(approvedGroups=listOf(peers))
         assertTrue(chosen.groupChosen("demo.a"));assertEquals(peers,chosen.selectionGroup("demo.b"));assertFalse(chosen.canPickGroup(a))
     }
+
+    @Test fun shizukuWatchCanUseEitherDebuggingTransportButOtherModesStillRequireUsb(){
+        assertFalse(UiModel(shizuku=true,usbDebugging=false,wirelessDebugging=false).watchDebuggingReady)
+        assertTrue(UiModel(shizuku=true,usbDebugging=false,wirelessDebugging=true).watchDebuggingReady)
+        assertTrue(UiModel(shizuku=true,usbDebugging=true,wirelessDebugging=false).watchDebuggingReady)
+        assertFalse(UiModel(shizuku=false,usbDebugging=false,wirelessDebugging=true).watchDebuggingReady)
+    }
 }

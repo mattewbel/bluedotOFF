@@ -22,6 +22,7 @@ import java.io.File
 object BackgroundWatch {
     /** Shown before the first switch-on, in Settings and in setup step 9. */
     val RISKS=listOf("USB 디버깅을 항상 켜 둬야 해요.","일부 은행·결제 앱이 열리지 않을 수 있어요.","배터리를 조금 더 쓸 수 있어요.","USB·무선 디버깅이 모두 꺼지면 감시가 멈춰요.")
+    fun risks(shizuku:Boolean)=if(shizuku)listOf("USB 또는 무선 디버깅 중 하나는 켜 둬야 해요.")+RISKS.drop(1) else RISKS
     private fun prefs(c:Context)=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
     fun enabled(c:Context)=prefs(c).getBoolean("backgroundWatch",false)
     /** The risk notice was confirmed once (after its 5-second wait); later switch-ons do not ask again. */
@@ -71,7 +72,7 @@ object WatchNotification {
         return when(prefs.getString("watchStopNotified",null)){
             UNCONFIRMED->true
             null->prefs.getBoolean("watchRunning",false)&&(usbOn||
-                app.bluedotoff.adb.WatchClient.usbState(c)==app.bluedotoff.adb.WatchClient.UsbState.UNKNOWN)
+                app.bluedotoff.adb.WatchClient.transportState(c)==app.bluedotoff.adb.WatchClient.UsbState.UNKNOWN)
             else->false
         }
     }
@@ -110,12 +111,16 @@ object WatchNotification {
         BOOT("휴대폰이 다시 시작되어 백그라운드 감시가 멈췄어요."),
         USB_DEBUGGING_OFF("USB 디버깅이 꺼져서 백그라운드 감시가 멈췄어요."),
         USB_STATE_UNKNOWN("USB 디버깅 상태를 확인하지 못해 백그라운드 감시를 멈췄어요."),
-        STOPPED("백그라운드 감시가 멈췄어요.")
+        DEBUGGING_OFF("USB·무선 디버깅이 모두 꺼져서 백그라운드 감시가 멈췄어요."),
+        DEBUGGING_STATE_UNKNOWN("디버깅 연결 상태를 확인하지 못해 백그라운드 감시를 멈췄어요."),
+        STOPPED("백그라운드 감시가 멈췄어요.");
+        val debuggingOff get()=this==USB_DEBUGGING_OFF||this==DEBUGGING_OFF
+        val debuggingUnknown get()=this==USB_STATE_UNKNOWN||this==DEBUGGING_STATE_UNKNOWN
     }
     /** What the user does to start watching again. Automatic management turns wireless debugging on by itself;
      *  without it the user turns it on too. Pairing is not needed again. */
     fun advice(usbOn:Boolean,autoManaged:Boolean,pcOnly:Boolean=false,shizuku:Boolean=false)=when{
-        shizuku&&!usbOn->"USB 디버깅을 다시 켜고, Shizuku가 켜져 있는지 확인한 뒤 bluedotOFF를 열어주세요."
+        shizuku&&!usbOn->"USB 또는 무선 디버깅을 켜고, Shizuku가 켜져 있는지 확인한 뒤 bluedotOFF를 열어주세요."
         shizuku->"다시 켜려면 Shizuku를 켠 뒤 bluedotOFF를 열어주세요."
         pcOnly&&!usbOn->"USB 디버깅을 다시 켜고, PC에서 bluedotOFF 시작 명령을 다시 실행해주세요."
         pcOnly->"다시 켜려면 PC에서 bluedotOFF 시작 명령을 다시 실행해주세요."
@@ -128,7 +133,7 @@ object WatchNotification {
     /** Once per stop: later reports stay quiet until watching runs again ([BackgroundWatch.running]). */
     fun stopped(c:Context,reason:Reason){
         // Query external state before serializing the notification and its delivery record.
-        val usbOff=app.bluedotoff.adb.WatchClient.usbState(c)==app.bluedotoff.adb.WatchClient.UsbState.OFF
+        val usbOff=app.bluedotoff.adb.WatchClient.transportState(c)==app.bluedotoff.adb.WatchClient.UsbState.OFF
         val recoveryEligible=reason==Reason.BOOT&&RestartRecoveryJob.eligible(c)
         synchronized(this){stoppedLocked(c,reason,usbOff,recoveryEligible)}
     }
@@ -147,7 +152,7 @@ object WatchNotification {
         prefs.edit().putString("watchStopNotified",reasonName).putString(EPISODE_DELIVERY,"pending").apply()
         WatchLog.event("state","watchStopNotice reason=${reason.name}")
         val message=UiText.text(c,reason.message)
-        val text=if(reason==Reason.USB_STATE_UNKNOWN)message else message+" "+UiText.text(c,advice(!usbOff,autoManaged(c),app.bluedotoff.adb.PcStart.chosen(c),app.bluedotoff.adb.ShizukuStart.chosen(c)))
+        val text=if(reason.debuggingUnknown)message else message+" "+UiText.text(c,advice(!usbOff,autoManaged(c),app.bluedotoff.adb.PcStart.chosen(c),app.bluedotoff.adb.ShizukuStart.chosen(c)))
         saveStopOutcome(c,reasonName,post(c,"백그라운드 감시가 멈췄어요",text,usbAction=usbOff))
     }
     // Older releases stored the stop reason alone. Preserve their once-per-stop behavior.
@@ -161,7 +166,7 @@ object WatchNotification {
         val prefs=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
         if(prefs.getBoolean("watchUsbBackNotified",false))return
         prefs.edit().putBoolean("watchUsbBackNotified",true).apply()
-        post(c,"USB 디버깅이 켜졌어요",UiText.text(c,if(app.bluedotoff.adb.ShizukuStart.chosen(c))"Shizuku가 켜져 있으면 bluedotOFF를 열 때 백그라운드 감시를 다시 시작해요." else if(app.bluedotoff.adb.PcStart.chosen(c))"PC에서 bluedotOFF 시작 명령을 실행하면 백그라운드 감시를 다시 시작해요." else if(autoManaged(c))"Wi-Fi에 연결된 상태에서 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요." else "Wi-Fi에 연결해 무선 디버깅을 켠 뒤 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요."),usbAction=false)
+        post(c,if(app.bluedotoff.adb.ShizukuStart.chosen(c))"디버깅 연결이 켜졌어요" else "USB 디버깅이 켜졌어요",UiText.text(c,if(app.bluedotoff.adb.ShizukuStart.chosen(c))"Shizuku가 켜져 있으면 bluedotOFF를 열 때 백그라운드 감시를 다시 시작해요." else if(app.bluedotoff.adb.PcStart.chosen(c))"PC에서 bluedotOFF 시작 명령을 실행하면 백그라운드 감시를 다시 시작해요." else if(autoManaged(c))"Wi-Fi에 연결된 상태에서 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요." else "Wi-Fi에 연결해 무선 디버깅을 켠 뒤 bluedotOFF를 열면 백그라운드 감시를 다시 시작해요."),usbAction=false)
     }
     private fun post(c:Context,title:String,text:String,usbAction:Boolean):Delivery{
         return try {
@@ -172,7 +177,7 @@ object WatchNotification {
             manager.createNotificationChannel(NotificationChannel(CHANNEL,UiText.text(c,"백그라운드 감시"),NotificationManager.IMPORTANCE_DEFAULT).apply{description=UiText.text(c,"백그라운드 감시가 멈췄을 때 알려드려요.")})
             val open=PendingIntent.getActivity(c,ID,Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val builder=Notification.Builder(c,CHANNEL).setSmallIcon(R.drawable.ic_dot).setContentTitle(UiText.text(c,title)).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text)).setContentIntent(open).setAutoCancel(true)
-            if(usbAction)builder.addAction(Notification.Action.Builder(null,UiText.text(c,"USB 디버깅 켜기"),
+            if(usbAction)builder.addAction(Notification.Action.Builder(null,UiText.text(c,if(app.bluedotoff.adb.ShizukuStart.chosen(c))"디버깅 설정 열기" else "USB 디버깅 켜기"),
                 PendingIntent.getActivity(c,ID+1,Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)).build())
             manager.notify(ID,builder.build());Delivery.ACCEPTED
         }catch(_:SecurityException){Delivery.FAILED}catch(_:RuntimeException){Delivery.FAILED}

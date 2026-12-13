@@ -126,6 +126,14 @@ class SetupSession internal constructor(private val context:Context,private val 
         error=null;forcePairing=true;verified=false;attempts=0;invalidCode=false;cancelInput();observe();refresh()
     }
     fun openManual(){manual=true;refresh()}
+    /** Leave manual split-screen entry only when notifications and any required local-network permission are available.
+     *  Keep discovery and the current pairing lease; refresh restores the notification route for the same request. */
+    fun returnToNotificationPairing():Boolean{
+        if(closed||!manual||!notifications||(runtime.localNetworkPermissionRequired&&!runtime.broad))return false
+        // A dismissed notification must be posted again even if its token is unchanged.
+        manual=false;invalidCode=false;notifiedToken=-1;refresh()
+        return !manualInput
+    }
     /** "Wi-Fi가 없나요?" -> "PC로 시작" (and back). The wireless pairing state is left as it is. */
     fun choosePcStart(on:Boolean){if(closed)return;runtime.choosePcStart(on);error=null;verified=false;verifiedPort=null;attempts=0;cancelInput();refresh()}
     fun chooseShizuku(on:Boolean){if(closed)return;runtime.chooseShizuku(on);error=null;verified=false;verifiedPort=null;attempts=0;cancelInput();refresh()}

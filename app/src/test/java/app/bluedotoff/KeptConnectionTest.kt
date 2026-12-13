@@ -72,6 +72,15 @@ class KeptConnectionTest {
         context.getSharedPreferences("local-adb",0).edit().putString("pairedGuid","fixture-not-a-key").commit()
         File(context.noBackupFilesDir,"local-adb-identity.enc").writeBytes(byteArrayOf())
     }
+    /** A socket close precedes the held-marker commit. Wait for the whole release before Robolectric
+     * tears down the app and its preference queue, even when the next test runs in the same JVM. */
+    private fun releaseAndWait() {
+        val app=context
+        val done=java.util.concurrent.FutureTask { WirelessWork.releaseIfHidden(app) }
+        Thread(done,"kept-connection-test-release").apply { isDaemon=true;start() }
+        done.get(10,java.util.concurrent.TimeUnit.SECONDS)
+        assertFalse(WirelessWork.held(app))
+    }
     @Test fun manualManagementStillClosesTheIdleConnectionWhenLeaving(){
         cleanup();val w=Wire()
         try{
@@ -82,8 +91,7 @@ class KeptConnectionTest {
             WirelessWork.run(context,true,45678,hold=true){it.verify()}
             assertFalse(WirelessWork.held(context))
             ForegroundState.stopped()
-            WirelessWork.release(context)
-            Thread.sleep(300)
+            releaseAndWait()
             assertEquals("An idle authenticated socket must close on exit even without automatic management consent",1,w.closes)
             assertFalse(LocalAdbSession.holdsConnection)
         }finally{cleanup()}
@@ -93,8 +101,7 @@ class KeptConnectionTest {
         try{
             keep(w)
             context.getSharedPreferences("wireless-management",0).edit().putBoolean("heldOn",true).commit()
-            WirelessWork.release(context)
-            repeat(100){if(w.closes==0)Thread.sleep(10)}
+            releaseAndWait()
             assertEquals(1,w.closes);assertFalse(LocalAdbSession.holdsConnection)
         }finally{cleanup()}
     }

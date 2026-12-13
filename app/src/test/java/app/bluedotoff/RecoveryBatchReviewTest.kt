@@ -56,6 +56,12 @@ class RecoveryBatchReviewTest {
         return try { p.writeNoException();p.block();Base64.encodeToString(p.marshall(),Base64.NO_WRAP) }
         finally { p.recycle() }
     }
+    /** Binder exception replies contain the exception header instead of a success header. */
+    private fun exceptionParcel(error:Exception):String {
+        val p=Parcel.obtain()
+        return try { p.writeException(error);Base64.encodeToString(p.marshall(),Base64.NO_WRAP) }
+        finally { p.recycle() }
+    }
 
     private inner class Helper(private val context:Application,private val targets:List<String>,private val signer:Signature):Binder() {
         val packageReads=mutableMapOf<String,Int>()
@@ -84,7 +90,7 @@ class RecoveryBatchReviewTest {
                     val target=q.getString("package")
                     packageReads[target]=(packageReads[target]?:0)+1
                     method="getPackageInfo";descriptor="android.content.pm.IPackageManager"
-                    if(target in readFailures) bytes=parcel{writeException(IllegalStateException("fixture read failure"))}
+                    if(target in readFailures) bytes=exceptionParcel(IllegalStateException("fixture read failure"))
                     else bytes=parcel{writeTypedObject(packageInfo(target),0)}
                 }
                 "GET_UID_PEERS"->{val index=q.getInt("uid")-uid;require(index in targets.indices);val target=targets[index];method="getPackagesForUid";descriptor="android.content.pm.IPackageManager";bytes=parcel{writeStringArray(arrayOf(target))}}
@@ -285,8 +291,8 @@ class RecoveryBatchReviewTest {
         try {
             val task=LocalAdbSession.exclusive {
                 val submitted=executor.submit {
-                    val job=RestartRecoveryJob();val recover=RestartRecoveryJob::class.java.getDeclaredMethod("recover",Context::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
-                    recover.invoke(job,app,{true})
+                    val job=RestartRecoveryJob();val recover=RestartRecoveryJob::class.java.getDeclaredMethod("recover",Context::class.java,kotlin.jvm.functions.Function1::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+                    recover.invoke(job,app,null,{true})
                 }
                 val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(8)
                 while(!BatchRuntime.state.value.busy&&System.nanoTime()<deadline&&!submitted.isDone)Thread.sleep(10)

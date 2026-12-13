@@ -9,7 +9,7 @@ object LocationRetirementNotice {
         val prefs=context.getSharedPreferences("location-retirement-notices",Context.MODE_PRIVATE)
         val seen=prefs.getStringSet("seen",emptySet()).orEmpty()
         fun key(e:Entry)=BinderBackend.digest(e.identity.toString().toByteArray())
-        val fresh=entries.filter{it.locationRetired&&!it.enabled&&key(it) !in seen}
+        val fresh=entries.filter{it.locationRetired&&!it.enabled&&!it.managementExcluded&&key(it) !in seen}
         if(fresh.isEmpty())return null
         if(!prefs.edit().putStringSet("seen",seen+fresh.map(::key)).commit())return null
         runCatching{ReapplyNotification.clear(context)}

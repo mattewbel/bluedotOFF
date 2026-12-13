@@ -1,6 +1,7 @@
 package app.bluedotoff.adb
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import java.io.File
 import org.json.JSONObject
@@ -123,10 +124,18 @@ object LocalAdbSession {
             }
         }
     }
-    // Also kept for "진단 정보 복사" (One UI version and country only; nothing about the user's apps).
+    // Also kept for "진단 정보 복사" (device-level context only; nothing about the user's apps).
     /** True once a helper confirmed this device's compatibility in this app process (for "진단 정보 복사"). */
     @Volatile var compatibilityConfirmed=false;private set
-    internal fun rememberRegion(context:Context,profile:JSONObject){if(profile.optBoolean("abiVerified"))compatibilityConfirmed=true;context.getSharedPreferences("ui-state",0).edit().putString("deviceOneUi",profile.optString("oneUi")).putString("deviceCountry",profile.optString("country"))
+    /** Last profile verified in this process, for passive comparisons only; never a restore authorization. */
+    @Volatile internal var diagnosticFirmwareKey:String?=null;private set
+    internal fun rememberRegion(context:Context,profile:JSONObject){
+        diagnosticFirmwareKey=runCatching {
+            app.bluedotoff.core.LocalAdbPolicy.validateShell(profile.getInt("uid"),profile.getString("selinux"))
+            app.bluedotoff.core.LocalAdbPolicy.validateProfile(profile.getBoolean("abiVerified"),profile.getString("fingerprint"),Build.FINGERPRINT)
+            app.bluedotoff.core.Firmware(Build.MANUFACTURER,Build.VERSION.SDK_INT,profile.getString("oneUi"),Build.FINGERPRINT,Build.ID,Build.MODEL,profile.getString("profileId")).key
+        }.getOrNull()
+        if(profile.optBoolean("abiVerified"))compatibilityConfirmed=true;context.getSharedPreferences("ui-state",0).edit().putString("deviceOneUi",profile.optString("oneUi")).putString("deviceCountry",profile.optString("country"))
         .putBoolean("firmwareUnverified",!(profile.optBoolean("abiExact",true)&&profile.optBoolean("indicatorAbiVerified",true))).putString("firmwareProfile",profile.optString("profileId")).apply()}
     private fun appendEvent(context:Context,name:String,event:JSONObject){
         val f=File(context.noBackupFilesDir,name)

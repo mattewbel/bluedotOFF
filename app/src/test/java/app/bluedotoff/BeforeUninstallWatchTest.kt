@@ -144,8 +144,26 @@ class BeforeUninstallWatchTest {
             await{(getter.invoke(controller.get()) as UiModel).uninstallCheck!=null}
             assertEquals(2,(getter.invoke(controller.get()) as UiModel).uninstallCheck)
             assertTrue(server.stopped)
+            val report=WatchDiagnostics.report(context)
+            assertTrue(report.contains("Watch turned off for restore before uninstalling"))
+            assertFalse(report.contains("Watch turned off from the background watch switch"))
             assertEquals(2,journal.entries().count{it.enabled})
         }finally{ForegroundState.paused();ForegroundState.stopped();controller.destroy()}
+    }
+    @Test fun manualWatchOffDoesNotLookLikeUninstallOrAnotherStopIfAlreadyOff(){
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val server=Server(context)
+            attach(server)
+            val change=MainActivity::class.java.getDeclaredMethod("backgroundWatchChanged",Boolean::class.javaPrimitiveType).apply{isAccessible=true}
+            change.invoke(controller.get(),false)
+            await{server.stopped}
+            change.invoke(controller.get(),false)
+            assertFalse(BackgroundWatch.enabled(context))
+            val report=WatchDiagnostics.report(context)
+            assertEquals(1,report.lines().count{it.contains("Watch turned off from the background watch switch")})
+            assertFalse(report.contains("Watch turned off for restore before uninstalling"))
+        }finally{controller.destroy()}
     }
     @Test fun verifiedUninstallRestoreCompletionThenStopsWatchingAndAllowsUninstall(){
         val controller=Robolectric.buildActivity(MainActivity::class.java).create()
@@ -162,6 +180,7 @@ class BeforeUninstallWatchTest {
             await{(getter.invoke(controller.get()) as UiModel).uninstallCheck!=null}
             assertEquals(0,(getter.invoke(controller.get()) as UiModel).uninstallCheck)
             assertFalse(BackgroundWatch.enabled(context));assertFalse(WatchClient.connected())
+            assertTrue(WatchDiagnostics.report(context).contains("Watch turned off for restore before uninstalling"))
         }finally{controller.destroy()}
     }
     /** Claude review 2026-10-31: a re-hide that failed in the app gets the watch's 10-minute retry timer. */
@@ -176,6 +195,39 @@ class BeforeUninstallWatchTest {
             batches.value=BatchUiState(101,BatchProgress(1,1,BatchPhase.FINISHED),outcome,hide=true)
             @Suppress("UNCHECKED_CAST") val timers=WatchClient::class.java.getDeclaredField("retryTimers").apply{isAccessible=true}.get(WatchClient) as Set<String>
             await{"test.map" in timers}
+        }finally{controller.destroy()}
+    }
+
+    @Test fun lateExclusionBeforeUninstallKeepsHelperAndConsentForOtherApps(){
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create()
+        val server=Server(context)
+        try{
+            val locked=entry().copy(state=TargetState.FAILED_ROLLBACK)
+            val other=entry().copy(identity=entry().identity.copy(packageName="test.other",uid=12346))
+            val journal=JournalStore(context)
+            assertTrue(journal.commit(locked));assertTrue(journal.commit(other))
+            val stale=journal.entries()
+            assertTrue(journal.changeManagement(listOf(locked),true))
+            val before=journal.entries()
+            attach(server)
+            val controls=WirelessControls(context);controls.setConsent(true)
+            setter.invoke(controller.get(),UiModel(gate=Gate.READY,page=Page.SETTINGS,entries=stale,connected=true,backgroundWatch=true,autoManagement=true,lastUninstallLeft=0))
+            MainActivity::class.java.getDeclaredMethod("beforeUninstall").apply{isAccessible=true}.invoke(controller.get())
+            val m=getter.invoke(controller.get()) as UiModel
+            assertEquals(2,m.uninstallCheck)
+            assertEquals(1,m.excludedBeforeUninstall)
+            assertTrue(m.uninstallPrecheckBlocked)
+            assertNull(m.lastUninstallLeft)
+            for(snapshot in listOf(m,m.copy(uninstallCheck=null))){
+                val lines=registrationDiagnosticLines(snapshot)
+                assertTrue(lines.last().endsWith("blocked before restore, no attempt started"))
+                assertFalse(lines.any{it.startsWith("Last restore-before-uninstall result:")})
+            }
+            assertEquals(1,m.managedRestoreCount)
+            assertTrue(BackgroundWatch.enabled(context));assertTrue(controls.consent)
+            assertFalse(server.stopped);assertFalse(server.restoreSessionWithLiveWatch)
+            assertFalse(WatchDiagnostics.report(context).contains("Watch turned off"))
+            assertEquals(before,journal.entries())
         }finally{controller.destroy()}
     }
 }

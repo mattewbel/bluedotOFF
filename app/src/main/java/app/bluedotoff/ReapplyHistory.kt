@@ -38,6 +38,11 @@ class ReapplyHistoryStore(private val context:Context) {
         }.getOrNull()
     }
     private val file get()=File(context.filesDir,"reapply-history.jsonl")
+    // One batch reuses the latest compacted display rows. Only the exact file bytes can
+    // authorize this shortcut. Another writer, an incomplete line or a failed save invalidates it.
+    private data class Line(val row:ReapplyHistoryItem,val encoded:String)
+    private data class Compacted(val bytes:ByteArray,val sorted:List<Line>)
+    private var compacted:Compacted?=null
     private fun read():List<ReapplyHistoryItem> {
         if(!file.exists()) {
             // Retain this test build's already collected automatic results on the first upgrade.
@@ -53,11 +58,20 @@ class ReapplyHistoryStore(private val context:Context) {
     fun record(result:BatchResult,source:ReapplySource,at:Long=System.currentTimeMillis(),rewrote:Boolean=false) {
         synchronized(lock){runCatching{if(ReapplyStats.counts(source,result.success,rewrote))ReapplyStats.add(context)}
             runCatching {
-            val previous=read()
+            val cache=compacted
+            compacted=null
+            val saved=cache?.takeIf{file.length()==it.bytes.size.toLong()&&file.readBytes().contentEquals(it.bytes)}
+            val previous=if(saved==null)read() else null
             val row=ReapplyHistoryItem(UUID.randomUUID().toString(),result.packageName,result.entry?.label?:result.packageName,at,result.success,source,rewrote)
-            if(previous.size>=MAX_ITEMS||file.length()>256_000) {
-                val retained=(listOf(row)+previous).take(MAX_ITEMS)
-                file.writeText(retained.joinToString("\n",postfix="\n"){encode(it)})
+            if(saved!=null||checkNotNull(previous).size>=MAX_ITEMS||file.length()>256_000) {
+                val old=saved?.sorted?:checkNotNull(previous).map{Line(it,encode(it))}
+                val latest=Line(row,encode(row))
+                val retained=listOf(latest)+old.take(MAX_ITEMS-1)
+                val bytes=retained.joinToString("\n",postfix="\n"){it.encoded}.toByteArray()
+                file.writeBytes(bytes)
+                // Keep the existing tie order and the public 200-row limit, even after a clock change.
+                if(retained.size==MAX_ITEMS&&bytes.size<=256_000&&decode(latest.encoded)==row&&old.none{it.row.id==row.id})
+                    compacted=Compacted(bytes,retained.sortedByDescending{it.row.at})
             }else {
                 // A crash can leave a partial last line. Separate it before appending the next valid result.
                 if(file.length()>0&&java.io.RandomAccessFile(file,"r").use{it.seek(it.length()-1);it.read()!=10})file.appendText("\n")

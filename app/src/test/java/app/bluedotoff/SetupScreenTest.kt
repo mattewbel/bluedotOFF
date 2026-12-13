@@ -150,6 +150,60 @@ class SetupScreenTest {
         fun all(v:View):List<View> = listOf(v)+(if(v is ViewGroup)(0 until v.childCount).flatMap{all(v.getChildAt(it))}else emptyList())
         return all(root)
     }
+    @Test fun shizukuLinkAtWelcomeCanBeCancelledWithoutChangingAnything(){
+        val prefs=context.getSharedPreferences("ui-state",0)
+        prefs.edit().remove("welcomed").commit()
+        BackgroundWatch.set(context,false)
+        shadowOf(context.packageManager).installPackage(android.content.pm.PackageInfo().apply{
+            packageName=ShizukuStart.PACKAGE
+            applicationInfo=android.content.pm.ApplicationInfo().apply{packageName=ShizukuStart.PACKAGE}
+        })
+        runtime.shizukuOffer=true
+        val intent=android.content.Intent(context,LocalAdbSetupActivity::class.java).putExtra("introMethod","shizuku")
+        compose.mainClock.autoAdvance=false
+        controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup().visible()
+        shadowOf(Looper.getMainLooper()).idle();compose.mainClock.advanceTimeBy(150)
+        compose.onNodeWithText("Shizuku로 연결할까요?").assertExists()
+        compose.onNodeWithText("Shizuku로 연결 (5초)").assertIsNotEnabled()
+        compose.onNodeWithText("취소").performClick()
+        assertFalse(BackgroundWatch.enabled(context));assertFalse(runtime.shizuku)
+        compose.waitForIdle()
+        assertTrue(controller!!.get().isFinishing)
+        assertFalse(prefs.getBoolean("welcomed",false))
+    }
+    @Test fun firstPcStartCanProceedOnlyAfterAcceptingTheNotice(){
+        val prefs=context.getSharedPreferences("ui-state",0)
+        prefs.edit().remove("welcomed").commit()
+        BackgroundWatch.set(context,false)
+        runtime.wifiConnected=false;runtime.wireless=false
+        val intent=android.content.Intent(context,LocalAdbSetupActivity::class.java).putExtra("introMethod","pc")
+        compose.mainClock.autoAdvance=false
+        controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup().visible()
+        shadowOf(Looper.getMainLooper()).idle();compose.mainClock.advanceTimeBy(150)
+        assertFalse(prefs.getBoolean("welcomed",false));assertFalse(session.facts.pcStart)
+        compose.mainClock.advanceTimeBy(5100)
+        compose.onNodeWithText("PC로 시작").performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(prefs.getBoolean("welcomed",false));assertTrue(BackgroundWatch.enabled(context))
+        assertTrue(session.facts.pcStart)
+    }
+    @Test fun pcLinkAtWelcomeRequiresConsentBeforeChangingAnything(){
+        val prefs=context.getSharedPreferences("ui-state",0)
+        prefs.edit().remove("welcomed").commit()
+        BackgroundWatch.set(context,false)
+        val intent=android.content.Intent(context,LocalAdbSetupActivity::class.java).putExtra("introMethod","pc")
+        compose.mainClock.autoAdvance=false
+        controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup().visible()
+        shadowOf(Looper.getMainLooper()).idle();compose.mainClock.advanceTimeBy(150)
+        compose.onNodeWithText("Wi-Fi 없이 PC로 시작할까요?").assertExists()
+        compose.onNodeWithText("PC로 시작 (5초)").assertIsNotEnabled()
+        assertFalse(BackgroundWatch.enabled(context));assertFalse(session.facts.pcStart)
+        compose.onNodeWithText("취소").performClick()
+        assertFalse(BackgroundWatch.enabled(context));assertFalse(session.facts.pcStart)
+        compose.waitForIdle()
+        assertTrue(controller!!.get().isFinishing)
+        assertFalse(prefs.getBoolean("welcomed",false))
+    }
     @Test fun developerOffHasOneActionAndBuildNumberGuide(){runtime.developer=false;val views=show("01-developer-off");assertEquals(listOf("휴대전화 정보 열기"),views.filterIsInstance<Button>().map{it.text.toString()});assertTrue(views.filterIsInstance<TextView>().any{it.text.contains("7번")});assertTrue(views.filterIsInstance<EditText>().isEmpty());assertEquals(0,controller!!.get().window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)}
     /** Owner 2026-10-22: the step 3 button also leaves what to tap at the top of the screen; it is gone on return. */
     @Test fun developerStepLeavesANotificationUntilTheUserReturns(){

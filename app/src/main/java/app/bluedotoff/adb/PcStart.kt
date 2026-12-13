@@ -51,7 +51,11 @@ object PcStart {
     private fun prefs(c:Context)=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
     fun chosen(c:Context)=prefs(c).getBoolean("pcStart",false)
     /** Choosing (or leaving) PC start also ends Shizuku mode (Gemini review: a PC choice made during the switch back to the standalone connection). */
-    fun choose(c:Context,on:Boolean){check(prefs(c).edit().putBoolean("pcStart",on).putBoolean("shizukuStart",false).commit())}
+    fun choose(c:Context,on:Boolean){
+        val changed=chosen(c)!=on||ShizukuStart.chosen(c)
+        check(prefs(c).edit().putBoolean("pcStart",on).putBoolean("shizukuStart",false).commit())
+        if(changed)app.bluedotoff.WatchRecoveryJob.cancel(c)
+    }
     fun mac(c:Context)=prefs(c).getBoolean("pcMac",false)
     fun setMac(c:Context,on:Boolean){prefs(c).edit().putBoolean("pcMac",on).apply()}
     /** Writes the start script into the app's own shared-storage folder (adb shell can read it); false if unavailable. */

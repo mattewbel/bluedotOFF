@@ -69,4 +69,36 @@ class WatchDiagnosticsTest {
             .putString("last_work","""{"at":1000,"checked":3,"rewritten":0}""").commit()
         assertTrue(WatchDiagnostics.report(context).contains("3 apps with verification snapshots"))
     }
+
+    @Test fun restartTimingCountsVerifiedResultsAndNeverLeaksUntrustedSavedText(){
+        var now=100L
+        val t=RestartTiming{now}
+        WatchDiagnostics.restartWork(context,t,12,0)
+        assertTrue(WatchDiagnostics.report(context).contains("from batch start (ms): none"))
+        repeat(20){now+=10;t.confirmed()}
+        t.historyMs=17;now+=32
+        WatchDiagnostics.restartWork(context,t,22,21)
+        val text=WatchDiagnostics.report(context)
+        assertTrue(text.contains("verified 21/22 apps, 232 ms including display history 17 ms"))
+        assertTrue(text.contains("first/p50/p95/last from batch start (ms): 10/100/190/200"))
+        context.getSharedPreferences("watch-diagnostics",0).edit().putString("last_restart_batch","untrusted.private").commit()
+        assertFalse(WatchDiagnostics.report(context).contains("untrusted.private"))
+    }
+    @Test fun lastVerificationRetryIsAnonymousSeparateFromOrdinaryWorkAndTyped(){
+        val summary=app.bluedotoff.core.WatchEngine.RetrySummary(1,750L,1,true)
+        WatchDiagnostics.verificationRetry(context,summary)
+        WatchDiagnostics.watchWork(context,2,0)
+        assertTrue(WatchDiagnostics.report(context).contains("waits=1, planned wait (ms)=750, attempts=1, verified=true"))
+        WatchDiagnostics.verificationRetry(context,summary.copy(attempts=0,verified=false))
+        val text=WatchDiagnostics.report(context)
+        assertTrue(text.contains("attempts=0, verified=false"))
+        assertFalse(text.contains("verified=true"))
+        val prefs=context.getSharedPreferences("watch-diagnostics",0)
+        val stored=org.json.JSONObject(prefs.getString("last_verification_retry",null)!!)
+        assertTrue(stored.keys().asSequence().toSet()==setOf("at","waits","plannedMs","attempts","verified"))
+        prefs.edit().putString("last_verification_retry",stored.put("attempts","private.example").toString()).commit()
+        val corrupt=WatchDiagnostics.report(context)
+        assertFalse(corrupt.contains("private.example"))
+        assertTrue(corrupt.contains("2 apps read"))
+    }
 }

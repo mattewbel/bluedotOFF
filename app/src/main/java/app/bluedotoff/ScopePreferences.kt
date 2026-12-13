@@ -16,7 +16,7 @@ class ScopePreferences(context:Context) {
     fun selectInitial(scope:ApplicationScope):Boolean {
         // An update can still have legacy registrations. Let the normal migration
         // preview restore them before reducing the effective admission policy.
-        if(scope.level<current.level&&JournalStore(context).entries().any{it.enabled})
+        if(scope.level<current.level&&JournalStore(context).entries().any{it.enabled&&!it.managementExcluded})
             return prefs.edit().putBoolean("resolved",true).putInt("requested",scope.level).commit()
         return select(scope)
     }

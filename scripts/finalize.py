@@ -21,12 +21,12 @@ for variant,suffix,expected in [('localDebug','','3b3b208f92d3d437acf30c333d9a7b
     assert {e.attrib[android+'name'] for e in manifest.findall('uses-permission')}==permissions
     application=manifest.find('application');assert application.attrib[android+'allowBackup']=='false'
     services={s.attrib[android+'name']:s for s in application.findall('service')}
-    assert set(services)=={'app.bluedotoff.adb.PairingLifetimeService','app.bluedotoff.adb.WirelessReleaseJob','app.bluedotoff.UpdateCheckJob','app.bluedotoff.RestartRecoveryJob','app.bluedotoff.WidgetCheckService'}
+    assert set(services)=={'app.bluedotoff.adb.PairingLifetimeService','app.bluedotoff.adb.WirelessReleaseJob','app.bluedotoff.UpdateCheckJob','app.bluedotoff.RestartRecoveryJob','app.bluedotoff.WatchRecoveryJob','app.bluedotoff.WatchSafetyNetJob','app.bluedotoff.WidgetCheckService'}
     # Widget refresh without the watch: not exported (only the app's own widget tap starts it), short foreground service.
     check=services['app.bluedotoff.WidgetCheckService'];assert check.attrib[android+'exported']=='false' and check.attrib[android+'foregroundServiceType']=='shortService' and not check.findall('intent-filter')
     pairing=services['app.bluedotoff.adb.PairingLifetimeService']
     assert pairing.attrib[android+'exported']=='false' and pairing.attrib[android+'foregroundServiceType']=='shortService' and pairing.attrib[android+'stopWithTask']=='true'
-    for name in ['app.bluedotoff.adb.WirelessReleaseJob','app.bluedotoff.UpdateCheckJob','app.bluedotoff.RestartRecoveryJob']:
+    for name in ['app.bluedotoff.adb.WirelessReleaseJob','app.bluedotoff.UpdateCheckJob','app.bluedotoff.RestartRecoveryJob','app.bluedotoff.WatchRecoveryJob','app.bluedotoff.WatchSafetyNetJob']:
         assert services[name].attrib[android+'exported']=='false' and services[name].attrib[android+'permission']=='android.permission.BIND_JOB_SERVICE'
     # 1.3.6 (issue #10): Shizuku appears only as its API permission, its binder provider (+ its V3 marker) and the package query.
     assert sorted(e.tag+':'+e.attrib.get(android+'name','') for e in manifest.iter() if 'shizuku' in str(e.attrib).lower())==['meta-data:moe.shizuku.client.V3_SUPPORT','package:moe.shizuku.privileged.api','provider:rikka.shizuku.ShizukuProvider','uses-permission:moe.shizuku.manager.permission.API_V23']
@@ -70,7 +70,12 @@ for p in source:
     if p.name in {"MinimalPrivilegedHelper.kt","WirelessControls.kt","ShizukuStart.kt"}:continue
     text=p.read_text(encoding='utf-8-sig');assert not re.search(r'Runtime\.getRuntime|ProcessBuilder|bindUserService\(|grantRuntimePermission\(|revokeRuntimePermission\(|setSystemProperty\(|Settings\.(?:Global|Secure|System)\.put|setLocationEnabled\(|import (?:rikka|moe)\.shizuku',text),p
 opens=[p.name for p in source for _ in re.finditer(r'openConnection\(|Socket\(|HttpClient|OkHttp|WebView',p.read_text(encoding='utf-8-sig'))]
-assert opens==['UpdateCheck.kt'],opens
+assert sorted(opens)==['UpdateCheck.kt','WatchOwnerLock.kt'],opens
+# Special build: exactly one abstract local socket for exclusion; no accepted connection or payload channel.
+owner_lock=(root/'app/src/main/java/app/bluedotoff/adb/WatchOwnerLock.kt').read_text(encoding='utf-8')
+assert owner_lock.count('LocalServerSocket(')==1 and 'LocalServerSocket("app.bluedotoff.watch.owner.u0")' in owner_lock
+assert 'OsConstants.FD_CLOEXEC' in owner_lock and 'OsConstants.F_SETFD' in owner_lock
+assert not re.search(r'\.accept\(|getInputStream\(|getOutputStream\(|\.connect\(|java\.net\.|android\.net\.LocalSocket\(',owner_lock)
 update=(root/'app/src/main/java/app/bluedotoff/UpdateCheck.kt').read_text(encoding='utf-8')
 assert 'const val API="https://api.github.com/repos/mattewbel/bluedotOFF/releases/latest"' in update and update.count('openConnection(')==1 and 'java.net.URL(API)' in update
 native=(root/'app/src/main/cpp/native_adb.cpp').read_text();assert 'addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK)' in native and native.count('int r=connect(')==1
@@ -104,7 +109,7 @@ assert [p.name for p in source if re.search(r'import (?:rikka|moe)\.shizuku|rikk
 # Provenance: which source the audited APKs came from, and whether it had uncommitted changes.
 git=lambda *a:subprocess.run(['git',*a],cwd=root,capture_output=True,text=True,check=True).stdout.strip()
 result['source']={'commit':git('rev-parse','HEAD'),'uncommittedChanges':bool(git('status','--porcelain','--','.'))}
-result['mergedPermissions']=sorted(permissions);result['staticAudit']='fixed-loopback ADB + one opt-in GitHub release check, typed allowlist, single narrow FINE setter; pattern/manifest/dex checks, not a formal proof'
+result['mergedPermissions']=sorted(permissions);result['staticAudit']='fixed-loopback ADB + one opt-in GitHub release check + one non-accepting abstract owner lock, typed allowlist, single narrow FINE setter; pattern/manifest/dex checks, not a formal proof'
 (art/f"build-audit-{result['version']}.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
 # Published next to the release APK so anyone (or any analysis tool) can confirm a file is the official build.
 rel=result['apks']['release'];sig=':'.join(rel['signerSha256'][i:i+2] for i in range(0,64,2)).upper()

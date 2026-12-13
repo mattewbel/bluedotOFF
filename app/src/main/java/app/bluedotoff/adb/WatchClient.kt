@@ -22,7 +22,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** One app process, one operation owner shared with Local ADB. The privileged daemon never owns journal data. */
 /** B-3: a live helper that stopped answering a read or control call within its deadline. */
-class UnresponsiveHelperException:java.io.IOException(WatchClient.UNRESPONSIVE)
+class UnresponsiveHelperException(message:String=WatchClient.UNRESPONSIVE):java.io.IOException(message)
 
 object WatchClient {
     internal class Connection(val binder:IBinder,val profile:JSONObject,val death:IBinder.DeathRecipient,val sameHelper:Boolean) {
@@ -66,6 +66,7 @@ object WatchClient {
     }).also{retryPolicy=it}
     // A verified foreground hide or restore also ends the preceding run of failures.
     internal fun clearCompletedRetry(c:Context,pkg:String) {
+        CurrentReadRecovery.complete(c,listOf(pkg))
         runCatching { retry(c).succeeded(pkg) }.onFailure { WatchLog.event("state","retryCleanupFailed") }
     }
     private val retryTimers=HashSet<String>()
@@ -92,9 +93,32 @@ object WatchClient {
     }
     internal fun usbState(c:Context)=UsbState.read{Settings.Global.getInt(c.contentResolver,Settings.Global.ADB_ENABLED,-1)}
     fun usbEnabled(c:Context)=usbState(c)==UsbState.ON
+    internal fun wirelessDebuggingState(c:Context)=UsbState.read{Settings.Global.getInt(c.contentResolver,"adb_wifi_enabled",-1)}
+    fun wirelessDebuggingEnabled(c:Context)=wirelessDebuggingState(c)==UsbState.ON
+    /** A known ON wins; absent evidence never authorizes work. Ordinary routes still require USB. */
+    internal fun combineDebugging(usb:UsbState,wireless:UsbState,shizuku:Boolean):UsbState=when {
+        !shizuku->usb
+        usb==UsbState.ON||wireless==UsbState.ON->UsbState.ON
+        usb==UsbState.OFF&&wireless==UsbState.OFF->UsbState.OFF
+        else->UsbState.UNKNOWN
+    }
+    internal fun transportState(c:Context):UsbState {
+        val usb=usbState(c)
+        if(!ShizukuStart.chosen(c)||usb==UsbState.ON)return usb
+        return combineDebugging(usb,wirelessDebuggingState(c),true)
+    }
+    fun transportEnabled(c:Context)=transportState(c)==UsbState.ON
+    internal fun transportStopReason(c:Context,state:UsbState=transportState(c))=when {
+        !ShizukuStart.chosen(c)->state.stopReason
+        state==UsbState.OFF->WatchNotification.Reason.DEBUGGING_OFF
+        state==UsbState.UNKNOWN->WatchNotification.Reason.DEBUGGING_STATE_UNKNOWN
+        else->WatchNotification.Reason.STOPPED
+    }
+    private fun debuggingBlock(c:Context,state:UsbState)=
+        (if(ShizukuStart.chosen(c))"DEBUGGING" else "USB")+(if(state==UsbState.OFF)"_OFF" else "_UNREADABLE")
     /** A failed settings read can recover silently. Only the waiting foreground visit samples it. */
     internal suspend fun awaitReadableUsb(c:Context,stillWanted:()->Boolean):Boolean {
-        val reads=usbChanges.map{usbState(c)}
+        val reads=usbChanges.map{transportState(c)}
         var interval=1_250L
         while(stillWanted()){
             val state=withTimeoutOrNull(interval){reads.first{it!=UsbState.UNKNOWN}}
@@ -103,26 +127,26 @@ object WatchClient {
         }
         return false
     }
-    fun available(c:Context)=BackgroundWatch.enabled(c)&&usbEnabled(c)&&current?.binder?.isBinderAlive==true
+    fun available(c:Context)=BackgroundWatch.enabled(c)&&!ShizukuStart.accessBlocked(c)&&transportEnabled(c)&&current?.binder?.isBinderAlive==true
     // Retain only an already authenticated owner while a settings read is unavailable. No work is authorized.
     private fun deferUsbRecheck(c:Context,binder:IBinder):Boolean=synchronized(queueLock){
         val owner=current?.takeIf{it.binder==binder&&binder.isBinderAlive}?:return false
-        if(!BackgroundWatch.enabled(c)||owner.usbOffSeen||owner.usbRecheckExpired)return false
-        val usb=usbState(c)
-        if(usb==UsbState.OFF){owner.usbOffSeen=true;return false}
+        if(!BackgroundWatch.enabled(c)||ShizukuStart.accessBlocked(c)||owner.usbOffSeen||owner.usbRecheckExpired)return false
+        val usb=transportState(c)
+        if(usb==UsbState.OFF){owner.usbOffSeen=true;WatchRecoveryJob.cancel(c);return false}
         if(usb==UsbState.UNKNOWN&&owner.unreadableUsbReported.compareAndSet(false,true))
-            WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_UNKNOWN)
+            if(!ShizukuStart.chosen(c))WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_UNKNOWN)
         if(owner.usbRecheck!=null)return true
         val check=object:Runnable{
             override fun run(){
                 synchronized(queueLock){
                     if(current!==owner||owner.usbRecheck!==this)return
                     owner.usbRecheck=null
-                    val usb=usbState(c)
-                    if(usb==UsbState.ON&&BackgroundWatch.enabled(c))resumeDeferred(c)
+                    val usb=transportState(c)
+                    if(usb==UsbState.ON&&BackgroundWatch.enabled(c)&&!ShizukuStart.accessBlocked(c))resumeDeferred(c)
                     else {
                         owner.usbRecheckExpired=true
-                        stop(c,usb.stopReason)
+                        stop(c,transportStopReason(c,usb))
                     }
                 }
                 LifecycleEvents.changed()
@@ -141,17 +165,17 @@ object WatchClient {
         owner.usbRecheck=null
     }
     private fun permitsContact(c:Context,binder:IBinder,onUnownedUsbUnknown:(()->Unit)?=null):Boolean=synchronized(queueLock){
-        if(!BackgroundWatch.enabled(c))return false
-        val usb=usbState(c)
+        if(!BackgroundWatch.enabled(c)||ShizukuStart.accessBlocked(c))return false
+        val usb=transportState(c)
         val owner=current
         if(owner==null&&usb==UsbState.UNKNOWN)onUnownedUsbUnknown?.invoke()
         if(owner!=null&&owner.binder==binder){
             if(usb==UsbState.UNKNOWN){
-                if(owner.unreadableUsbReported.compareAndSet(false,true))WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_UNKNOWN)
+                if(owner.unreadableUsbReported.compareAndSet(false,true))if(!ShizukuStart.chosen(c))WatchDiagnostics.record(c,WatchDiagnostics.Event.USB_UNKNOWN)
             }else {
                 owner.unreadableUsbReported.set(false)
                 owner.usbOffSeen=usb==UsbState.OFF
-                if(usb==UsbState.OFF)clearUsbRecheck(owner)
+                if(usb==UsbState.OFF){clearUsbRecheck(owner);WatchRecoveryJob.cancel(c)}
                 owner.usbRecheckExpired=false
             }
         }
@@ -214,11 +238,11 @@ object WatchClient {
             registerObservers(c)
             synchronized(queueLock){
                 val prefs=c.getSharedPreferences("ui-state",0)
-                val usb=usbState(c)
+                val usb=transportState(c)
                 if(BackgroundWatch.enabled(c)&&usb!=UsbState.ON&&(prefs.getBoolean("watchRunning",false)||WatchNotification.unconfirmed(c))&&
                     (current!=null||usb==UsbState.OFF)){
                     clearReportWait()
-                    recordAvailability(c,usb.stopReason)
+                    recordAvailability(c,transportStopReason(c,usb))
                 }
             }
             initialized=true
@@ -231,10 +255,12 @@ object WatchClient {
             override fun onChange(selfChange:Boolean){
                 usbChanges.value++
                 runCatching{state(c)}
-                if(!BackgroundWatch.enabled(c))return
-                val usb=usbState(c)
-                if(usb!=UsbState.ON)stop(c,usb.stopReason)
-                else if(!BatchRuntime.state.value.busy)resumeDeferred(c)
+                synchronized(queueLock){
+                    if(!BackgroundWatch.enabled(c))return
+                    val usb=transportState(c)
+                    if(usb!=UsbState.ON)stop(c,transportStopReason(c,usb))
+                    else if(!BatchRuntime.state.value.busy)resumeDeferred(c)
+                }
             }
         }
         try{
@@ -283,6 +309,7 @@ object WatchClient {
                     return false
                 }
                 eventReceipts=WatchReceipts()
+                previous?.let{CurrentReadRecovery.cancelOwner(it)}
                 current=Connection(binder,profile,death,sameHelper)
                 WatchPowerEvidence.beginSession(c)
                 if(!sameHelper) WatchEvidence.attached(c,profile.optString("startAttempt"),profile.optBoolean("externalStart"))
@@ -293,12 +320,17 @@ object WatchClient {
                 if(!owns(c,binder))return false
             }
             owner=checkNotNull(current)
+            // A mode change may cancel the schedule while retaining this same authenticated helper.
+            if (profile.optString("ownerLock") == "abstract-v1") runCatching { WatchSafetyNetJob.attached(c) }
+                .onFailure { WatchLog.event("state", "safetyNetScheduleUnavailable") }
             val repair=ui.contains("watchStopNotified")||ui.contains("watchUsbBackNotified")
             if(newConnection||repair||!ui.getBoolean("watchRunning",false)){
                 if(!sameHelper||contactDelayed||repair)
                     WatchDiagnostics.record(c,if(sameHelper)WatchDiagnostics.Event.ATTACH_SAME else WatchDiagnostics.Event.ATTACH_NEW)
                 clearReportWait()
                 BackgroundWatch.running(c)
+                UpdateRecheck.cancel(c)
+                WatchRecoveryJob.attached(c)
                 WatchLog.event("state","watchRunning=true sameHelper=$sameHelper pid=${profile.getInt("pid")} packageEvents=${profile.optBoolean("packageEvents")} permissionEvents=${profile.optBoolean("permissionEvents")}")
                 attaching.countDown()
             }else if(!owner.needsInitialTargets&&owner.retryOnContact.isEmpty())return true
@@ -337,10 +369,10 @@ object WatchClient {
                 synchronized(queueLock){
                     if(reportCheck!==this)return
                     if(!BackgroundWatch.enabled(c)||available(c)){clearReportWait();return}
-                    val usb=usbState(c)
+                    val usb=transportState(c)
                     if(usb==UsbState.OFF){
                         clearReportWait()
-                        recordAvailability(c,usb.stopReason)
+                        recordAvailability(c,transportStopReason(c,usb))
                     }else if(!contactDelayed){
                         contactDelayed=true
                         WatchDiagnostics.record(c,WatchDiagnostics.Event.CONTACT_DELAYED)
@@ -367,11 +399,12 @@ object WatchClient {
 
     private fun lost(c:Context){
         synchronized(queueLock){
-            val usb=usbState(c)
+            val usb=transportState(c)
             when{
                 !BackgroundWatch.enabled(c)->clearReportWait()
+                ShizukuStart.accessBlocked(c)->{clearReportWait();recordAvailability(c,WatchNotification.Reason.STOPPED)}
                 usb==UsbState.UNKNOWN&&current==null->awaitReport(c)
-                usb!=UsbState.ON->{clearReportWait();recordAvailability(c,usb.stopReason)}
+                usb!=UsbState.ON->{clearReportWait();recordAvailability(c,transportStopReason(c,usb))}
                 available(c)->recordAvailability(c)
                 else->awaitReport(c)
             }
@@ -386,11 +419,16 @@ object WatchClient {
                 WatchEvidence.died(c,owner.profile.optString("watchId"),owner.profile.optString("startAttempt"))
                 WatchPowerEvidence.died(c)
                 clearUsbRecheck(owner)
+                CurrentReadRecovery.cancelOwner(owner)
             }
             current=null
             clearReportWait()
             WatchDiagnostics.record(c,WatchDiagnostics.Event.BINDER_DIED)
-            recordAvailability(c)
+            // The helper can report death before the main-thread USB observer runs. Preserve an OFF
+            // actually seen here even if USB comes back before the later scheduling eligibility read.
+            val deathUsb = transportState(c)
+            recordAvailability(c, transportStopReason(c,deathUsb))
+            if (deathUsb == UsbState.OFF) WatchRecoveryJob.cancel(c) else WatchRecoveryJob.died(c)
         }
         LifecycleEvents.changed()
     }
@@ -410,20 +448,25 @@ object WatchClient {
     /** A delayed broadcast can arrive after the current installation's authenticated helper. */
     private fun lifecycleNotice(c:Context,reason:WatchNotification.Reason) {
         clearReportWait()
+        val usb=transportState(c)
         if(connected()&&BackgroundWatch.enabled(c)){
-            val usb=usbState(c)
             if(usb!=UsbState.OFF){
                 if(reason==WatchNotification.Reason.BOOT)WatchDiagnostics.record(c,WatchDiagnostics.Event.BOOT)
-                if(usb==UsbState.UNKNOWN)stop(c,usb.stopReason)
+                if(usb==UsbState.UNKNOWN)stop(c,transportStopReason(c,usb))
                 else if(reason!=WatchNotification.Reason.BOOT)BackgroundWatch.running(c)
                 return
             }
+        }
+        if(usb==UsbState.OFF){
+            WatchRecoveryJob.cancel(c)
+            if(connected()&&BackgroundWatch.enabled(c))stop(c,transportStopReason(c,usb))
         }
         WatchNotification.stopped(c,reason)
     }
 
     internal fun watchDisabled(c:Context)=synchronized(queueLock){
         if(!BackgroundWatch.enabled(c)){
+            WatchRecoveryJob.cancel(c)
             current?.let(::clearUsbRecheck)
             clearReportWait()
             WatchNotification.clearDisabled(c)
@@ -431,23 +474,33 @@ object WatchClient {
     }
 
     /** Caller holds queueLock so a late failure cannot overwrite a verified attachment. */
-    private fun recordAvailability(c:Context,reason:WatchNotification.Reason=usbState(c).stopReason){
+    private fun recordAvailability(c:Context,reason:WatchNotification.Reason=transportStopReason(c)){
+        if(reason.debuggingOff)WatchRecoveryJob.cancel(c)
         if(available(c))BackgroundWatch.running(c) else {
-            if(reason==WatchNotification.Reason.USB_STATE_UNKNOWN&&current?.let{deferUsbRecheck(c,it.binder)}==true)return
+            if(reason.debuggingUnknown&&current?.let{deferUsbRecheck(c,it.binder)}==true)return
             runCatching{state(c)}
             WatchNotification.stopped(c,reason)
         }
     }
     internal fun config(c:Context)=JSONArray(JournalStore(c).entries().filter(WatchPolicy::eligible).map{e->JSONObject().put("package",e.identity.packageName).put("uid",e.identity.uid)})
+    /** The journal is authoritative even if the optional event-filter refresh fails. No new connection or writes. */
+    internal fun refreshManagedTargets(c:Context) {
+        check(LocalAdbSession.busy)
+        val owner=current?:return
+        if(available(c))runCatching{timedRpc(c,owner,WatchProtocol.CONFIGURE,JSONObject().put("targets",config(c)),10_000)}
+    }
     const val UNRESPONSIVE="백그라운드 감시가 응답하지 않아요. 휴대폰을 다시 시작한 뒤 Wi-Fi에 연결된 상태에서 bluedotOFF를 열거나, PC에서 시작 명령을 다시 실행해주세요."
+    const val UNRESPONSIVE_SHIZUKU="백그라운드 감시가 응답하지 않아요. 휴대폰을 다시 시작한 뒤 Shizuku가 켜져 있는지 확인해주세요."
+    /** Shizuku mode needs neither Wi-Fi nor a PC: its restart guidance names Shizuku instead. */
+    fun unresponsive(c:Context?)=if(c!=null&&ShizukuStart.chosen(c))UNRESPONSIVE_SHIZUKU else UNRESPONSIVE
     private val rpcThreads=java.util.concurrent.Executors.newCachedThreadPool()
     /** B-3: a helper that is alive but silent must not hold the app's session forever. Reads and control calls get a
      *  deadline; a permission write never does (it is never retried elsewhere, so a late answer cannot write twice).
      *  The stuck call stays on its own thread; the caller gets a clear error instead of waiting. */
-    private fun timedRpc(connection:Connection,code:Int,request:JSONObject,ms:Long):JSONObject {
+    private fun timedRpc(c:Context,connection:Connection,code:Int,request:JSONObject,ms:Long):JSONObject {
         val call=rpcThreads.submit<JSONObject>{rpc(connection,code,request)}
         return try{call.get(ms,java.util.concurrent.TimeUnit.MILLISECONDS)}
-        catch(_:java.util.concurrent.TimeoutException){WatchLog.event("state","helperUnresponsive code=$code op=${request.optString("op")}");throw UnresponsiveHelperException()}
+        catch(_:java.util.concurrent.TimeoutException){WatchLog.event("state","helperUnresponsive code=$code op=${request.optString("op")}");throw UnresponsiveHelperException(unresponsive(c))}
         catch(e:java.util.concurrent.ExecutionException){throw e.cause?:e}
     }
     private fun isRead(request:JSONObject)=request.optString("op").let{it.startsWith("GET_")||it in setOf("PROFILE","HEALTH")}
@@ -466,8 +519,8 @@ object WatchClient {
             check(current===connection&&available(c)&&LocalAdbSession.busy)
             return try{block(LocalAdbBackend(c,connection.profile){request->
                 check(current===connection&&connection.binder.isBinderAlive)
-                try{if(isRead(request))timedRpc(connection,WatchProtocol.REQUEST,request,30_000) else rpc(connection,WatchProtocol.REQUEST,request)}catch(e:SecurityException){throw HelperOperationRejectedException()}
-            })}finally{if(current===connection&&available(c))runCatching{timedRpc(connection,WatchProtocol.CONFIGURE,JSONObject().put("targets",config(c)),10_000)} }
+                try{if(isRead(request))timedRpc(c,connection,WatchProtocol.REQUEST,request,30_000) else rpc(connection,WatchProtocol.REQUEST,request)}catch(e:SecurityException){throw HelperOperationRejectedException()}
+            })}finally{if(current===connection&&available(c))runCatching{timedRpc(c,connection,WatchProtocol.CONFIGURE,JSONObject().put("targets",config(c)),10_000)} }
         }
     }
     internal fun <T> exclusive(c:Context,block:(Session)->T):T=LocalAdbSession.exclusive {
@@ -476,18 +529,29 @@ object WatchClient {
         block(Session(c,connection))
     }
     /** Start only during a visible app visit, through the existing authenticated wireless path. Never turn USB ON. */
-    /** [afterRestart]: [RestartRecoveryJob] may start the watch without a visible screen (R-1); everything else needs one. */
+    /** [afterRestart]: the opted-in restart/death jobs may start without a visible screen. */
     internal fun ensureStarted(c:Context,userAction:Boolean=false,afterRestart:Boolean=false,
-                      onWait:((StartWait)->Unit)?=null,stillWanted:()->Boolean={true}):Boolean {
+                      onWait:((StartWait)->Unit)?=null,onBlocked:((WatchRecoveryJob.Block)->Unit)?=null,
+                      stillWanted:()->Boolean={true}):Boolean {
         if(!stillWanted())return false
         if(!BackgroundWatch.enabled(c))return false
         try{initialize(c)}catch(e:Exception){initFailed(c);return available(c)}
         if(available(c))return true
-        val usb=usbState(c)
+        val usb=transportState(c)
         if(usb!=UsbState.ON){
             if(usb==UsbState.UNKNOWN)onWait?.invoke(StartWait.UsbRead)
-            WatchEvidence.blocked(c,if(usb==UsbState.OFF)"USB_OFF" else "USB_UNREADABLE")
+            WatchEvidence.blocked(c,debuggingBlock(c,usb))
             lost(c);return false
+        }
+        if (afterRestart) {
+            // Avoid a cold 90-second wait when the persisted budget already forbids another automatic try.
+            WatchRecoveryJob.automaticBlock(c, record=false)?.let { block ->
+                WatchEvidence.blocked(c,"AUTO_RECOVERY_PAUSED",block)
+                onBlocked?.invoke(block)
+                return available(c)
+            }
+            if (!WatchSafetyNetJob.awaitContact(c, stillWanted)) return available(c)
+            if (available(c)) return true
         }
         val finished=synchronized(queueLock){
             val now=SystemClock.elapsedRealtime()
@@ -508,18 +572,27 @@ object WatchClient {
         var withdrawal:String?=null
         var refusedBeforeLease=false
         fun wanted():Boolean{
-            withdrawal=if(!stillWanted()||!BackgroundWatch.enabled(c))"VISIT_ENDED" else when(usbState(c)){
+            withdrawal=if(!stillWanted()||!BackgroundWatch.enabled(c))"VISIT_ENDED" else when(transportState(c)){
                 UsbState.ON->null
-                UsbState.OFF->"USB_OFF"
-                UsbState.UNKNOWN->"USB_UNREADABLE"
+                UsbState.OFF->debuggingBlock(c,UsbState.OFF)
+                UsbState.UNKNOWN->debuggingBlock(c,UsbState.UNKNOWN)
             }
             return withdrawal==null
         }
         fun withdrawn():Boolean {
             synchronized(queueLock){lastStart=0}
-            WatchEvidence.hostFailure(c,attempt.toString(),checkNotNull(withdrawal))
-            if(withdrawal=="USB_UNREADABLE")onWait?.invoke(StartWait.UsbRead)
+            WatchEvidence.hostFailure(c,attempt.toString(),withdrawal?:"VISIT_ENDED")
+            if(withdrawal=="USB_UNREADABLE"||withdrawal=="DEBUGGING_UNREADABLE")onWait?.invoke(StartWait.UsbRead)
             return available(c)
+        }
+        fun automaticAllowed():Boolean {
+            if(!afterRestart)return true
+            val block=WatchRecoveryJob.automaticBlock(c, record=true)?:return true
+            // A refused background attempt must not impose a new cooldown on a Home visit.
+            synchronized(queueLock){lastStart=0}
+            WatchEvidence.blocked(c,"AUTO_RECOVERY_PAUSED",block)
+            onBlocked?.invoke(block)
+            return false
         }
         try{
             if(attaching.await(500,TimeUnit.MILLISECONDS)&&available(c))return true
@@ -529,14 +602,24 @@ object WatchClient {
             if(ShizukuStart.chosen(c)){
                 // Shizuku mode (1.3.6, issue #10): only Shizuku starts the helper, no Wi-Fi or wireless debugging; when
                 // Shizuku is off the screens say so, there is no wireless fallback (owner 2026-11-29).
+                if(!wanted())return withdrawn()
                 val shizuku=ShizukuStart.state(c)
                 if(shizuku!=ShizukuStart.State.READY){
                     WatchEvidence.blocked(c,"SHIZUKU_${shizuku.name}")
                     WatchLog.event("state","watchStartBlocked shizuku=$shizuku");synchronized(queueLock){lastStart=0};lost(c);return available(c)
                 }
+                if(!wanted())return withdrawn()
+                if(!ShizukuStart.chosen(c)){withdrawal="VISIT_ENDED";return withdrawn()}
+                if(!automaticAllowed())return false
                 stage="RESIDENT_LAUNCH"
                 WatchEvidence.entered(c,attempt.toString(),stage)
-                val started=ShizukuStart.launch(c)
+                val started=ShizukuStart.launch(c){
+                    (wanted()&&ShizukuStart.chosen(c)&&ShizukuStart.state(c)==ShizukuStart.State.READY).also{if(!it){
+                        withdrawal=withdrawal?:if(ShizukuStart.chosen(c))"SHIZUKU_UNAVAILABLE" else "VISIT_ENDED"
+                        refusedBeforeLease=true
+                    }}
+                }
+                if(!started&&refusedBeforeLease)return withdrawn()
                 WatchLog.event("state","shizukuLaunch ok=$started")
                 check(started){"Shizuku start failed"}
                 stage="HANDSHAKE_WAIT"
@@ -552,6 +635,8 @@ object WatchClient {
                 WatchEvidence.blocked(c,if(screenEligible)"WIFI_DISCONNECTED" else "SCREEN_NOT_ACTIVE")
                 WatchLog.event("state","watchStartBlocked foreground=${ForegroundState.active} wifiConnected=${WifiConnection.connected(c)}");synchronized(queueLock){lastStart=0};lost(c);return available(c)
             }
+            if(!wanted())return withdrawn()
+            if(!automaticAllowed())return false
             WatchEvidence.entered(c,attempt.toString(),stage)
             var launched=false
             WirelessWork.run(c,true,hold=false,forceWireless=true,noScreen=afterRestart,stillWanted={
@@ -606,7 +691,10 @@ object WatchClient {
     /** Drain a started operation, then discard the queue only if the stop is still required. */
     fun stop(c:Context,reason:WatchNotification.Reason=WatchNotification.Reason.STOPPED){
         val (owner,contactAtStop)=synchronized(queueLock){
-            if(reason==WatchNotification.Reason.USB_STATE_UNKNOWN&&current?.let{deferUsbRecheck(c,it.binder)}==true)return
+            // OFF callers hold queueLock from their observation through this enqueue, so a
+            // replacement cannot attach between that observation and durable cancellation.
+            if(reason.debuggingOff)WatchRecoveryJob.cancel(c)
+            if(reason.debuggingUnknown&&current?.let{deferUsbRecheck(c,it.binder)}==true)return
             current to current?.confirmedContacts
         }
         worker.execute{stopCurrent(c,reason,onlyIfDisabled=true,expectedOwner=owner,contactAtStop=contactAtStop)}
@@ -615,9 +703,9 @@ object WatchClient {
     private fun stopCurrent(c:Context,reason:WatchNotification.Reason,onlyIfDisabled:Boolean,expectedOwner:Connection?=null,contactAtStop:Long?=null)=LocalAdbSession.exclusive {
         val (previous,receipts)=synchronized(queueLock){
             if(onlyIfDisabled&&current!==expectedOwner)return@exclusive
-            if(onlyIfDisabled&&BackgroundWatch.enabled(c)){
-                val usb=usbState(c)
-                if(expectedOwner==null&&usb==UsbState.UNKNOWN&&reason==WatchNotification.Reason.USB_STATE_UNKNOWN){
+            val usb=transportState(c)
+            if(onlyIfDisabled&&BackgroundWatch.enabled(c)&&!ShizukuStart.accessBlocked(c)){
+                if(expectedOwner==null&&usb==UsbState.UNKNOWN&&reason.debuggingUnknown){
                     awaitReport(c)
                     return@exclusive
                 }
@@ -626,26 +714,30 @@ object WatchClient {
                     return@exclusive
                 }
                 // A confirmed contact may have ended the outage that queued this stop.
-                val recoveredSinceOff=reason==WatchNotification.Reason.USB_DEBUGGING_OFF&&expectedOwner?.confirmedContacts!=contactAtStop
-                if(usb==UsbState.UNKNOWN&&(reason==WatchNotification.Reason.USB_STATE_UNKNOWN||recoveredSinceOff)&&
+                val recoveredSinceOff=reason.debuggingOff&&expectedOwner?.confirmedContacts!=contactAtStop
+                if(usb==UsbState.UNKNOWN&&(reason.debuggingUnknown||recoveredSinceOff)&&
                     expectedOwner!=null&&deferUsbRecheck(c,expectedOwner.binder))return@exclusive
             }
+            // Commit the observed OFF before a slow STOP RPC can outlive it. Owner/grace checks above
+            // still prevent an old queued stop from cancelling a verified replacement.
+            if(reason.debuggingOff||usb==UsbState.OFF)WatchRecoveryJob.cancel(c)
             pending.clear();deferred.clear()
-            val old=current;old?.let(::clearUsbRecheck);current=null;clearReportWait();old to eventReceipts
+            val old=current;old?.let{clearUsbRecheck(it);CurrentReadRecovery.cancelOwner(it)};current=null;clearReportWait();old to eventReceipts
         }
         if(previous!=null){
             WatchEvidence.stopRequested(c,previous.profile.optString("watchId"),reason,previous.profile.optString("startAttempt"))
-            runCatching{timedRpc(previous,WatchProtocol.STOP,JSONObject(),10_000)}
+            runCatching{timedRpc(c,previous,WatchProtocol.STOP,JSONObject(),10_000)}
             runCatching{previous.binder.unlinkToDeath(previous.death,0)}
         }
         synchronized(queueLock){
             if(eventReceipts!==receipts)return@synchronized
-            val now=if(reason==WatchNotification.Reason.USB_DEBUGGING_OFF||reason==WatchNotification.Reason.USB_STATE_UNKNOWN)usbState(c).stopReason else reason
+            val now=if(reason.debuggingOff||reason.debuggingUnknown)transportStopReason(c) else reason
             recordAvailability(c,now)
         }
     }
     internal fun usbMayBeBack(c:Context)=synchronized(queueLock){
-        if(reportCheck==null&&!WatchNotification.unconfirmed(c)&&usbEnabled(c)&&BackgroundWatch.enabled(c)&&!available(c))WatchNotification.usbBack(c)
+        if(transportState(c)==UsbState.OFF)WatchRecoveryJob.cancel(c)
+        if(reportCheck==null&&!WatchNotification.unconfirmed(c)&&!ShizukuStart.accessBlocked(c)&&transportEnabled(c)&&BackgroundWatch.enabled(c)&&!available(c))WatchNotification.usbBack(c)
     }
     /** Receiver/provider merely enqueue names. No Binder thread holds a client lock while calling back into the helper. */
     /** First change signal of the current queue (elapsedRealtime), for the B-4 timing line. */
@@ -705,7 +797,7 @@ object WatchClient {
                     }
                     inFlight=names
                     if(names.isEmpty())break
-                    if(!availableForQueued(c,names)){runCatching{ReapplyNotification.watchFinished(c,names)};break}
+                    if(!availableForQueued(c,names)){CurrentReadRecovery.end(names);runCatching{ReapplyNotification.watchFinished(c,names)};break}
                     admissionOwner=receipts
                     withoutRevision=names-revisions.keys
                     exclusive(c){session->
@@ -717,6 +809,8 @@ object WatchClient {
                             val handled=mutableSetOf<String>()
                             val errors=mutableSetOf<String>()
                             val settled=mutableSetOf<String>()
+                            val readOwner=current
+                            val endedReadFailures=mutableSetOf<String>()
                             val needsTimer=mutableSetOf<String>()
                             try {
                                 val readyAt=SystemClock.elapsedRealtime();val firstRead=HashMap<String,Long>();val rewrote=HashSet<String>()
@@ -724,8 +818,9 @@ object WatchClient {
                                 val wall=System.currentTimeMillis()
                                 val confirmedWrites=HashSet<String>()
                                 val entries=JournalStore(c).entries()
+                                CurrentReadRecovery.reconcile(c,entries)
                                 val retrying=entries.filter(WatchPolicy::retrying).associateBy{it.identity.packageName}
-                                val allowed=names.filter{p->cooldown.allowed(p,started)&&retrying[p]?.let{retry(c).allowed(it,wall,synchronized(queueLock){settledNow.remove(p)})}!=false}.toSet()
+                                val allowed=names.filter{p->cooldown.allowed(p,started)&&retrying[p]?.let{retry(c).allowed(it,wall,synchronized(queueLock){settledNow.remove(p)})}!=false&&CurrentReadRecovery.admit(p)}.toSet()
                                 if(revisions.isNotEmpty()){
                                     // A restored/incomplete group has no unit. Journal-owned retries keep
                                     // their existing timer and budget instead of running on each heartbeat.
@@ -740,6 +835,11 @@ object WatchClient {
                                         retry(c).succeeded(entry.identity.packageName)
                                 }
                                 WatchEngine(active,JournalStore(c),System::currentTimeMillis,{BootSession.current(c)},observe={phase,s,wrote->if(wrote)rewrote+=s.identity.packageName;active.recordVerification(phase,s,wrote)},
+                                    onVerificationRetry={summary->
+                                        WatchDiagnostics.verificationRetry(c,summary)
+                                        WatchLog.event("verificationRetry","waits="+summary.waits+" plannedMs="+summary.plannedMs+
+                                            " attempts="+summary.attempts+" verified="+summary.verified)
+                                    },
                                     onSkip={pkgs,reason->
                                         if(reason==WatchEngine.INTERRUPTED)settled+=pkgs else {
                                             handled+=pkgs
@@ -749,12 +849,29 @@ object WatchClient {
                                     },
                                     beforeAttempt={entries->entries.filter(WatchPolicy::retrying).forEach{retry(c).tried(it.identity.packageName,System.currentTimeMillis())}},
                                     onReread={pkgs,matched->WatchLog.event("reread","pkg=${pkgs.joinToString(",")} matched=$matched")},
-                                    onRead={pkgs->pkgs.forEach{firstRead.putIfAbsent(it,SystemClock.elapsedRealtime())}})
+                                    onRead={pkgs->CurrentReadRecovery.complete(c,pkgs);pkgs.forEach{firstRead.putIfAbsent(it,SystemClock.elapsedRealtime())}},
+                                    onReadUnavailable={unit,error->
+                                        val owner=readOwner
+                                        if(!CurrentReadIssue.retryable(error)){CurrentReadRecovery.end(unit.map{it.identity.packageName});false}
+                                        else {
+                                            val waiting=owner!=null&&CurrentReadRecovery.defer(c,owner,unit,error,
+                                                isCurrent={current===owner&&owner.binder.isBinderAlive&&available(c)},
+                                                signal={signal(c,it)},finished={runCatching{ReapplyNotification.watchFinished(c,it)}})
+                                            if(!waiting){
+                                                val failedNames=unit.map{it.identity.packageName}
+                                                CurrentReadRecovery.end(failedNames)
+                                                if(owner!=null&&current===owner&&owner.binder.isBinderAlive&&available(c)&&
+                                                    CurrentReadRecovery.unconfirmedNames(c).containsAll(failedNames))endedReadFailures+=failedNames
+                                            }
+                                            waiting
+                                        }
+                                    })
                                     .reapply(allowed,{availableForQueued(c,names)&&!BatchRuntime.state.value.busy},
                                         {_->},
                                         {result->val doneAt=SystemClock.elapsedRealtime();cooldown.result(result.packageName,doneAt,result.success)
                                             if(result.entry?.let(WatchPolicy::retrying)==true)needsTimer+=result.packageName
                                             else if(result.entry!=null)handled+=result.packageName
+                                            else if(result.packageName in endedReadFailures)handled+=result.packageName
                                             else if(available(c)&&!BatchRuntime.state.value.busy)errors+=result.packageName
                                             if(result.success&&result.packageName in rewrote){
                                                 confirmedWrites+=result.packageName
@@ -764,7 +881,7 @@ object WatchClient {
                                             }
                                             if(result.success){retry(c).succeeded(result.packageName);StatusWidget.watchConfirmed(c)}
                                             synchronized(queueLock){if(result.success)checked+=result.packageName else checked-=result.packageName}
-                                            WatchLog.event("timing","pkg=${result.packageName} ok=${result.success} toWorker=${workerAt-signalAt}ms lockWait=${lockAt-workerAt}ms connect=${readyAt-lockAt}ms checks=${doneAt-(firstRead[result.packageName]?:readyAt)}ms total=${doneAt-signalAt}ms")
+                                            WatchLog.event("timing","pkg=${result.packageName} ok=${result.success} toWorker=${workerAt-signalAt}ms lockWait=${lockAt-workerAt}ms connect=${readyAt-lockAt}ms checks=${doneAt-(firstRead[result.packageName]?:readyAt)}ms total=${doneAt-signalAt}ms verifiedWrite=${result.success&&result.packageName in rewrote}")
                                             ReapplyHistoryStore(c).record(result,ReapplySource.BACKGROUND,rewrote=result.packageName in rewrote)})
                                 if(firstRead.isNotEmpty())WatchDiagnostics.watchWork(c,firstRead.size,confirmedWrites.size)
                                 // Every app of this round, not only those with a result: the watch passes over some without one
@@ -773,12 +890,12 @@ object WatchClient {
                                 val again=JournalStore(c).entries().filter{WatchPolicy.retrying(it)&&it.identity.packageName in settled}.map{it.identity.packageName}.toSet()
                                 if(again.isNotEmpty())synchronized(queueLock){pending+=again;settledNow+=again}
                                 handled+=settled-again
-                                runCatching{ReapplyNotification.watchFinished(c,names-again)}
+                                runCatching{ReapplyNotification.watchFinished(c,names-again-CurrentReadRecovery.pendingNames())}
                                 retryLater(c,names-again)
                                 handled+=needsTimer-again
                                 // The engine can stop after one target fails without throwing to this scope.
                                 // Replay only eligible, unstarted work without a helper-owned revision.
-                                val unfinished=WatchPolicy.units(entries,allowed).flatten().map{it.identity.packageName}.toSet()-revisions.keys-handled-errors-needsTimer-settled
+                                val unfinished=WatchPolicy.units(entries,allowed).flatten().map{it.identity.packageName}.toSet()-revisions.keys-handled-errors-needsTimer-settled-CurrentReadRecovery.pendingNames()
                                 synchronized(queueLock){
                                     if(receipts===eventReceipts)current?.retryOnContact?.addAll(unfinished)
                                 }
@@ -794,15 +911,21 @@ object WatchClient {
                             }
                         }
                     }
+                    CurrentReadRecovery.resumePending(names)
                     LifecycleEvents.changed()
                 }
             }catch(e:Exception){
+                // One unit or session failure must not spend another unit's pending read-only retry.
+                CurrentReadRecovery.resumePending(inFlight)
                 val awaitingContact=synchronized(queueLock){
                     val owner=current
                     if(admissionOwner!==eventReceipts||owner==null||!owner.binder.isBinderAlive||!BackgroundWatch.enabled(c))false
                     else{
                         owner.retryOnContact.addAll(withoutRevision)
-                        !owner.usbOffSeen&&usbState(c)!=UsbState.OFF
+                        !owner.usbOffSeen&&transportState(c).let { usb ->
+                            if(usb==UsbState.OFF)WatchRecoveryJob.cancel(c)
+                            usb!=UsbState.OFF
+                        }
                     }
                 }
                 availableForQueued(c,inFlight);workFailures++;WatchLog.event("state","watchWorkFailed=${e.javaClass.simpleName}")
@@ -814,13 +937,13 @@ object WatchClient {
         return true
     }
     private fun availableForQueued(c:Context,names:Set<String>):Boolean=synchronized(queueLock){
-        if(!BackgroundWatch.enabled(c)||!connected())return false
-        val usb=usbState(c)
+        if(!BackgroundWatch.enabled(c)||ShizukuStart.accessBlocked(c)||!connected())return false
+        val usb=transportState(c)
         if(usb==UsbState.ON)return true
-        if(usb==UsbState.OFF)current?.usbOffSeen=true
+        if(usb==UsbState.OFF){current?.usbOffSeen=true;WatchRecoveryJob.cancel(c)}
         deferred+=names
         if(usb==UsbState.UNKNOWN&&current?.let{deferUsbRecheck(c,it.binder)}!=true)
-            stop(c,WatchNotification.Reason.USB_STATE_UNKNOWN)
+            stop(c,transportStopReason(c,UsbState.UNKNOWN))
         false
     }
     /** A hide that failed safely is tried again later even without a new event (owner 2026-10-31). A killed app process

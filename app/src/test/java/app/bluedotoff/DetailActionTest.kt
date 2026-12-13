@@ -6,8 +6,11 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.isDialog
 import app.bluedotoff.core.*
 import org.junit.After
 import org.junit.Before
@@ -72,6 +75,46 @@ class DetailActionTest {
         showDetail(entry(TargetState.APPLIED,enabled=true,settlingVerified=true),fineFlags=0x80301)
         compose.onNodeWithText("재적용 필요").assertExists()
         compose.onNodeWithText("bluedotOFF 재적용").assertIsEnabled()
+    }
+    @Test fun lockedRecordCanBeExcludedOfflineOnlyAfterConfirmation(){
+        var excluded=""
+        val e=entry(TargetState.FAILED_ROLLBACK,enabled=true,settlingVerified=false)
+        val snapshot=Snapshot(e.identity,e.label,listOf(e.identity.packageName),true,true,true,false,0x80201,0x301,0,4,4,false)
+        val model=UiModel(gate=Gate.READY,page=Page.DETAIL,entries=listOf(e),candidates=listOf(snapshot),selected=e.identity.packageName)
+        controller.get().setContent{BlueDotApp(model,{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},excludeManagement={excluded=it})}
+        compose.waitForIdle()
+        compose.onNodeWithText("관리에서 제외").assertIsEnabled().performClick()
+        compose.onNodeWithText("권한은 바뀌지 않고 원래 기록과 잠금은 보관돼요. 복원이 완료된 것으로 확인되는 건 아니에요.",substring=true).assertExists()
+        org.junit.Assert.assertEquals("",excluded)
+        compose.onNodeWithText("제외").performClick()
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(e.identity.packageName,excluded)
+    }
+
+    @Test fun excludedDetailOffersResumeAndSuppressesApplyRestore(){
+        val e=entry(TargetState.NEEDS_REVIEW,enabled=true,settlingVerified=false).copy(managementExcluded=true,managementRevision=1,restoreRequested=true)
+        val model=UiModel(gate=Gate.READY,page=Page.DETAIL,entries=listOf(e),selected=e.identity.packageName)
+        controller.get().setContent{BlueDotApp(model,{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},resumeManagement={})}
+        compose.waitForIdle()
+        compose.onNodeWithText("관리에서 제외됨").assertExists()
+        compose.onNodeWithText("다시 관리").assertIsEnabled()
+        compose.onNodeWithText("복원을 완료하지 못했어요. 이 앱의 자동 재적용은 중지했어요.").assertDoesNotExist()
+        compose.onNodeWithText("bluedotOFF 재적용").assertDoesNotExist()
+        compose.onNodeWithText("원래 표시 상태로 복원").assertDoesNotExist()
+    }
+
+    @Test fun excludedListShowsResumeLabelAndConfirmsOfflineResume(){
+        var resumed=""
+        val e=entry(TargetState.SHARED_UID_CHANGED,enabled=true,settlingVerified=false).copy(managementExcluded=true,managementRevision=1)
+        val model=UiModel(gate=Gate.READY,page=Page.EXCLUDED,entries=listOf(e))
+        controller.get().setContent{BlueDotApp(model,{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},resumeManagement={resumed=it})}
+        compose.waitForIdle()
+        compose.onNodeWithText("다시 관리").assertIsEnabled().performClick()
+        compose.onNodeWithText("원래 기록을 보관하고 현재 상태를 다시 확인해요. 이 버튼 자체는 권한을 바꾸지 않아요.",substring=true).assertExists()
+        org.junit.Assert.assertEquals("",resumed)
+        compose.onNode(hasText("다시 관리") and hasAnyAncestor(isDialog())).performClick()
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(e.identity.packageName,resumed)
     }
     private fun showDetail(e:Entry,fineFlags:Int=0x80201){
         val snapshot=Snapshot(e.identity,e.label,listOf(e.identity.packageName),true,true,true,false,fineFlags,0x301,0,4,4,false)

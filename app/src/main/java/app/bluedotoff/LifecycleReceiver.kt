@@ -23,7 +23,11 @@ class LifecycleReceiver : BroadcastReceiver() {
         if (action == Intent.ACTION_PACKAGE_REMOVED && intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
         // A restart always stops background watching; it is started again from the app (wireless debugging).
         if (action == Intent.ACTION_BOOT_COMPLETED) { app.bluedotoff.adb.WatchClient.bootCompleted(context) }
-        if(action==Intent.ACTION_MY_PACKAGE_REPLACED){app.bluedotoff.adb.WatchClient.packageReplaced(context);return}
+        if(action==Intent.ACTION_MY_PACKAGE_REPLACED){
+            app.bluedotoff.adb.WatchClient.packageReplaced(context)
+            RestartRecoveryJob.packageReplaced(context)
+            return
+        }
         val pending = goAsync()
         executor.execute {
             try {
@@ -31,16 +35,18 @@ class LifecycleReceiver : BroadcastReceiver() {
                 val target = intent.data?.schemeSpecificPart
                 val previous=store.entries()
                 val currentBoot=if(action==Intent.ACTION_BOOT_COMPLETED)BootSession.current(context) else ""
-                val relevant = previous.filter { it.enabled && (if(action == Intent.ACTION_BOOT_COMPLETED)BootEvents.fromBroadcast(it,currentBoot)!=it else it.identity.packageName == target) }
+                val relevant = previous.filter { it.enabled && !it.managementExcluded && (if(action == Intent.ACTION_BOOT_COMPLETED)BootEvents.fromBroadcast(it,currentBoot)!=it else it.identity.packageName == target) }
                 if (relevant.isEmpty()) return@execute
                 check(store.transform { e -> when {
-                    !e.enabled || e.state in listOf(TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW) -> e
+                    !e.enabled || e.managementExcluded || e.state in listOf(TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW) -> e
                     action == Intent.ACTION_BOOT_COMPLETED -> BootEvents.fromBroadcast(e,currentBoot)
                     e.identity.packageName != target -> e
                     action in listOf(Intent.ACTION_PACKAGE_REMOVED,Intent.ACTION_PACKAGE_FULLY_REMOVED) -> e.copy(state = TargetState.MISSING_TARGET)
                     e.state==TargetState.FAILED_SAFE && !e.retryHide -> Reconcile.observedUpdate(e,LocalEntryEvents.installedIdentity(context.packageManager,e))
                     else -> Reconcile.update(e)
                 } })
+                if(action==Intent.ACTION_BOOT_COMPLETED)runCatching{BootFollowUp.arm(context,currentBoot,previous)}
+                    .onFailure{WatchLog.event("state","restartRecovery followUpArmFailed="+it.javaClass.simpleName)}
                 val changed=store.entries().filter{e->e.enabled&&e.state in listOf(TargetState.NEEDS_REAPPLY_BOOT,TargetState.NEEDS_REAPPLY_UPDATE)&&previous.firstOrNull{it.identity==e.identity}?.state!=e.state}
                 LifecycleEvents.changed()
                 if (changed.isNotEmpty() && action !in listOf(Intent.ACTION_PACKAGE_REMOVED,Intent.ACTION_PACKAGE_FULLY_REMOVED)) {
@@ -65,17 +71,17 @@ object ReapplyNotification {
     private fun noticePrefs(c:Context)=c.getSharedPreferences("reapply-notices",Context.MODE_PRIVATE)
     private fun digest(value:String)=java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString(""){"%02x".format(it.toInt() and 255)}
     /** Keep one token per unresolved episode, not per retry. A resolved or replaced install starts a new episode. */
-    private fun episodes(c:Context,entries:List<Entry>):Set<String>? {
+    private fun episodes(c:Context,entries:List<Entry>,maintained:List<Entry> = entries):Set<String>? {
         val prefs=noticePrefs(c)
         val old=prefs.all.filterKeys{it.startsWith("issue:")}.mapValues{it.value as String}
-        val current=entries.associate{e->val i=e.identity;val key="issue:"+digest(listOf(i.packageName,i.userId,i.uid,i.signers,i.firstInstallTime).joinToString("|"));key to (old[key]?:java.util.UUID.randomUUID().toString())}
+        val current=maintained.associate{e->val i=e.identity;val key="issue:"+digest(listOf(i.packageName,i.userId,i.uid,i.signers,i.firstInstallTime).joinToString("|"));key to (old[key]?:java.util.UUID.randomUUID().toString())}
         val dismissed=prefs.getStringSet("dismissed",emptySet()).orEmpty()
         val retained=dismissed.intersect(current.values.toSet())
         if(old!=current||dismissed!=retained){
             val edit=prefs.edit();(old.keys-current.keys).forEach{edit.remove(it)};current.forEach{(k,v)->edit.putString(k,v)}
             if(!edit.putStringSet("dismissed",retained).commit())return null
         }
-        return current.values.toSet()
+        return entries.map{e->val i=e.identity;current.getValue("issue:"+digest(listOf(i.packageName,i.userId,i.uid,i.signers,i.firstInstallTime).joinToString("|")))}.toSet()
     }
     @Synchronized fun dismiss(c:Context,issues:Set<String>){
         val prefs=noticePrefs(c)
@@ -88,11 +94,19 @@ object ReapplyNotification {
         val shown=active?.notification?.extras?.getStringArray("issues")?.toSet()
         if(shown!=null&&shown.all{it in dismissed})manager.cancel(ID)
     }
-    private fun remaining(context:Context)=UiModel(entries=JournalStore(context).entries()).let{it.reapplyEntries+it.checkEntries}
+    private fun remaining(context:Context):Pair<List<Entry>,List<Entry>> {
+        val all=JournalStore(context).entries()
+        val pending=CurrentReadRecovery.pendingNames()
+        val unconfirmed=CurrentReadRecovery.unconfirmedNames(context)
+        val model=UiModel(entries=all)
+        val maintained=(model.reapplyEntries+model.checkEntries+all.filter{it.enabled&&!it.managementExcluded&&it.identity.packageName in (unconfirmed+pending)})
+            .distinctBy{it.identity.packageName}
+        return maintained.filterNot{it.identity.packageName in pending} to maintained
+    }
     /** Keep one reminder, including unresolved failures when another app succeeds. Remove legacy per-app notices too. */
     @Synchronized fun clear(context: Context) {
-        val entries=remaining(context)
-        if(episodes(context,entries)==null)return
+        val (entries,maintained)=remaining(context)
+        if(episodes(context,entries,maintained)==null)return
         val manager = context.getSystemService(NotificationManager::class.java)
         val notices=manager.activeNotifications.filter{it.notification.channelId==CHANNEL}
         if(entries.isEmpty())notices.forEach{manager.cancel(it.tag,it.id)}
@@ -100,21 +114,22 @@ object ReapplyNotification {
     }
     /** Report remaining work after watch processing or interruption; success alone never revives a dismissed reminder. */
     @Synchronized fun watchFinished(context:Context,packages:Collection<String>) {
-        val unresolved=remaining(context)
+        val unresolved=remaining(context).first
         if(unresolved.any{it.identity.packageName in packages})show(context,unresolved.first(),checkInApp=true)
         else clear(context)
     }
     /** [checkInApp]: some apps still need attention after processing, interruption or a partial success. */
     @Synchronized fun show(context: Context, target: Entry?, checkInApp: Boolean = false) {
-        val entries=remaining(context)
+        val (entries,maintained)=remaining(context)
         TestLog.write("notice checkInApp=$checkInApp target=${target?.identity?.packageName} "+entries.joinToString(" | "){"${it.identity.packageName} state=${it.state} retry=${it.retryHide} settled=${it.settlingVerified} error=${it.error}"})
-        val issues=episodes(context,entries)?:return
+        val issues=episodes(context,entries,maintained)?:return
         val manager = context.getSystemService(NotificationManager::class.java)
         // Only our reapply channel is consolidated; pairing and stopped-watch notices are independent.
         manager.activeNotifications.filter{it.notification.channelId==CHANNEL&&it.id!=ID}.forEach{manager.cancel(it.tag,it.id)}
         if(entries.isEmpty()){manager.cancel(ID);return}
         if(issues.all{it in noticePrefs(context).getStringSet("dismissed",emptySet()).orEmpty()}){manager.cancel(ID);return}
-        if(ForegroundState.active)return
+        // Do not post a new foreground reminder, but keep an existing summary's remaining count accurate.
+        if(ForegroundState.active&&manager.activeNotifications.none{it.id==ID&&it.notification.channelId==CHANNEL})return
         if(!context.getSharedPreferences("ui-state",Context.MODE_PRIVATE).getBoolean("reapplyNotify",true))return
         if (android.os.Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         if(!manager.areNotificationsEnabled())return

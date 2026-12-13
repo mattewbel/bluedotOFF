@@ -71,8 +71,21 @@ class UpdateCheckTest {
         assertFalse(UpdateCheckJob.runOnce(context))
         val posted=shadowOf(context.getSystemService(NotificationManager::class.java)).allNotifications.single()
         val intent=shadowOf(posted.contentIntent).savedIntent
-        assertEquals(Intent.ACTION_VIEW,intent.action)
-        assertEquals("https://github.com/mattewbel/bluedotOFF/releases/tag/99.0.0",intent.dataString)
+        assertEquals(UpdateCheck.PREVIEW,intent.action)
+        assertEquals(UpdateGuideActivity::class.java.name,intent.component?.className)
+        assertNull(intent.dataString)
+        assertEquals("99.0.0",UpdateCheck.preview(context))
+        assertEquals("https://github.com/mattewbel/bluedotOFF/releases/tag/99.0.0",UpdateCheck.Release(UpdateCheck.preview(context)!!).page)
+        UpdateCheck.set(context,false)
+        assertNull(UpdateCheck.preview(context))
+    }
+    @Test fun notificationPreviewIsPrivateAndDoesNotTrustIntentTags(){
+        val component=android.content.ComponentName(context,UpdateGuideActivity::class.java)
+        assertFalse(context.packageManager.getActivityInfo(component,0).exported)
+        val intent=Intent(UpdateCheck.PREVIEW).setComponent(component).putExtra("tag","99.0.0")
+        val activity=org.robolectric.Robolectric.buildActivity(UpdateGuideActivity::class.java,intent).setup()
+        try{assertTrue(activity.get().isFinishing);assertNull(shadowOf(context).nextStartedActivity)}
+        finally{activity.pause().stop().destroy()}
     }
     @Test fun turningOffStopsTheBackgroundJob(){
         UpdateCheck.set(context,true);prefs.edit().putBoolean("enabled",false).commit()

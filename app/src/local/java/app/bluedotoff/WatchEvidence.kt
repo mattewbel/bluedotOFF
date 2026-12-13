@@ -18,7 +18,7 @@ internal object WatchEvidence {
     private val errorKinds = setOf("SECURITY", "REMOTE", "REFLECTION", "IO", "STATE", "OTHER")
     private val exitReasons = WatchExitReason.entries.map { it.name }.toSet()
     private val gates = setOf("USB_OFF", "USB_UNREADABLE", "WIFI_DISCONNECTED", "SCREEN_NOT_ACTIVE",
-        "SHIZUKU_MISSING", "SHIZUKU_OFF", "SHIZUKU_ROOT", "SHIZUKU_NOT_ALLOWED")
+        "SHIZUKU_MISSING", "SHIZUKU_OFF", "SHIZUKU_ROOT", "SHIZUKU_NOT_ALLOWED", "AUTO_RECOVERY_PAUSED")
     private const val LIMIT = 12
 
     private fun prefs(c: Context) = c.getSharedPreferences("watch-evidence", Context.MODE_PRIVATE)
@@ -79,13 +79,17 @@ internal object WatchEvidence {
         it.link(attempt)
     }
 
-    fun blocked(c: Context, gate: String) {
+    @Synchronized fun blocked(c: Context, gate: String, block: WatchRecoveryJob.Block? = null) {
         if (gate !in gates) return
         runCatching {
             val prefs=prefs(c)
             val now=System.currentTimeMillis()
-            if (prefs.getString("gate",null)!=gate || now-prefs.getLong("gateAt",0) !in 0L..59_999L)
-                prefs.edit().putString("gate", gate).putLong("gateAt", now).apply()
+            val reason=block?.reason?.name
+            val delay=block?.untilElapsed?.let { (it-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0) }
+            if (prefs.getString("gate",null)!=gate || prefs.getString("gateReason",null)!=reason ||
+                now-prefs.getLong("gateAt",0) !in 0L..59_999L)
+                prefs.edit().putString("gate",gate).putLong("gateAt",now).putString("gateReason",reason)
+                    .putLong("gateDelay",delay?:-1L).apply()
         }
     }
 
@@ -120,7 +124,18 @@ internal object WatchEvidence {
             }
             prefs(c).getString("gate", null)?.takeIf { it in gates }?.let {
                 appendLine("Last start blocked before launch: ${Instant.ofEpochMilli(prefs(c).getLong("gateAt", 0))} | $it")
+                if (it=="AUTO_RECOVERY_PAUSED") runCatching {
+                    val p=prefs(c)
+                    val reason=WatchRecoveryJob.Reason.entries.firstOrNull { r->r.name==p.getString("gateReason",null) }
+                    val delay=p.getLong("gateDelay",-1)
+                    if (reason!=null) {
+                        append("Automatic start pause: ").append(reason.name)
+                        if (delay in 0L..86_400_000L) append(" | minimum wait at decision: ").append(delay).append(" ms")
+                        appendLine()
+                    }
+                }
             }
+            UpdateRecheck.report(c)?.let { appendLine(it) }
         }.trimEnd()
     }.getOrDefault("Detailed watch evidence unavailable.")
 }

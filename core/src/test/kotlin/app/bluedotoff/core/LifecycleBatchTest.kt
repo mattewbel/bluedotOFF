@@ -26,6 +26,33 @@ class LifecycleBatchTest {
     @Test fun updateWithOtherPermissionFlagsNeedsReapplyStillNoWrite(){val e=seed();writes.clear();val s=data.getValue("test.app");data["test.app"]=s.copy(identity=s.identity.copy(versionCode=2),fineFlags=s.fineFlags or 0x10);assertEquals(TargetState.NEEDS_REAPPLY_UPDATE,current(e).state);assertTrue(writes.isEmpty())}
     @Test fun reinstallDifferentUidInactive(){val e=seed();val s=data.getValue("test.app");data["test.app"]=s.copy(identity=s.identity.copy(uid=11000,firstInstallTime=2));assertEquals(TargetState.INACTIVE_INSTALL,current(e).state)}
     @Test fun signerChangeInactive(){val e=seed();val s=data.getValue("test.app");data["test.app"]=s.copy(identity=s.identity.copy(signers=listOf("different")));assertEquals(TargetState.INACTIVE_INSTALL,current(e).state)}
+    @Test fun retiredInstallationOnNewFirmwareKeepsNewRegistrationThroughRefresh(){
+        for((original,nextOriginal) in listOf(0 to 256,256 to 0)) {
+            val pkg="reinstalled.$original";val saved=seed(pkg,original).copy(firmware="previous-firmware",error="saved evidence")
+            entries[pkg]=saved
+            val fresh=data.getValue(pkg).let{it.copy(identity=it.identity.copy(uid=12000+original,firstInstallTime=2000),fineFlags=0x200 or nextOriginal)}
+            data[pkg]=fresh;writes.clear()
+            try { engine.userHide(pkg);fail("The old installation must first be retired") } catch(_:SafetyException) {}
+            val retired=entries.getValue(pkg)
+            assertEquals(TargetState.INACTIVE_INSTALL,retired.state);assertFalse(retired.enabled);assertEquals(original,retired.originalBit);assertTrue(writes.isEmpty())
+            val refreshed=current(retired)
+            assertEquals(retired,refreshed);entries[pkg]=refreshed
+            val registered=engine.userHide(pkg)
+            assertEquals(TargetState.APPLIED,registered.state);assertTrue(registered.settlingVerified)
+            assertEquals(fresh.identity,registered.identity);assertEquals(nextOriginal,registered.originalBit);assertEquals(fw.key,registered.firmware)
+            val restored=engine.userRestore(pkg)
+            assertEquals(TargetState.NOT_APPLIED,restored.state);assertEquals(nextOriginal,data.getValue(pkg).bit)
+            assertEquals(if(nextOriginal==0)emptyList<Pair<String,Int>>() else listOf(pkg to 0,pkg to 256),writes)
+        }
+    }
+    @Test fun retiredInstallationStillBecomesMissingWhenAbsent(){
+        val e=seed().copy(enabled=false,state=TargetState.INACTIVE_INSTALL,firmware="previous-firmware")
+        data.clear();assertEquals(e.copy(state=TargetState.MISSING_TARGET),current(e))
+    }
+    @Test fun inactiveStateDoesNotSuppressFirmwareCheckForTheSameInstallation(){
+        val e=seed().copy(enabled=false,state=TargetState.INACTIVE_INSTALL,firmware="previous-firmware")
+        assertEquals(e.copy(state=TargetState.NEEDS_RECHECK_FIRMWARE),current(e))
+    }
     @Test fun missingPackageRetainsOriginal(){val e=seed();data.clear();assertEquals(TargetState.MISSING_TARGET,current(e).state);assertEquals(256,current(e).originalBit)}
     @Test fun alreadyOffAfterUpdateNoSetterButSettled(){val e=seed();val s=data.getValue("test.app");data["test.app"]=s.copy(identity=s.identity.copy(versionCode=2,lastUpdateTime=2));entries["test.app"]=Reconcile.update(e);writes.clear();val applied=engine.userHide("test.app");assertEquals(TargetState.APPLIED,applied.state);assertTrue(applied.settlingVerified);assertEquals(256,applied.originalBit);assertTrue(writes.isEmpty())}
     @Test fun onAfterUpdateExplicitReapplyWritesOnlyBit(){val e=seed();val s=data.getValue("test.app");data["test.app"]=s.copy(identity=s.identity.copy(versionCode=2,lastUpdateTime=2),fineFlags=0x300);entries["test.app"]=Reconcile.update(e);writes.clear();assertEquals(TargetState.APPLIED,engine.userHide("test.app").state);assertEquals(listOf("test.app" to 0),writes);assertEquals(0x200,data.getValue("test.app").fineFlags)}

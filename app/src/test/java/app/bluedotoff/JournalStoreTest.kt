@@ -17,22 +17,23 @@ class JournalStoreTest {
     private val context get()=RuntimeEnvironment.getApplication()
     private val file get()=File(context.noBackupFilesDir,"original-bit-journal.json")
     private val entry=Entry(Identity("test.location",0,10792,listOf("cert"),1,1,1),"Test",256,true,TargetState.PENDING_HIDE,2,"fp","boot",false)
-    @Before fun clean(){file.delete();File(file.path+".bak").delete();File(file.path+".new").delete()}
+    @Before fun clean(){JournalTestFiles.clear(context)}
     /** The store reuses its last parsed list; a changed file stamp must force a real parse that yields the same entries. */
-    /** Same size and timestamp but different bytes (e.g. a damaged checksum) must still be rejected, not served from cache. */
+    /** Same size and timestamp damage must be detected and repaired from the latest verified replica, not served from cache. */
     @Test fun corruptionWithTheSameStampIsNotServedFromCache(){
         val store=JournalStore(context);assertTrue(store.commit(entry));store.entries()
         val text=file.readText();val stamp=file.lastModified()
         val i=text.indexOf("\"checksum\":\"")+12;val flipped=text.substring(0,i)+(if(text[i]=='a')'b' else 'a')+text.substring(i+1)
         file.writeText(flipped);file.setLastModified(stamp);assertEquals(text.length,file.readText().length)
-        try{JournalStore(context).entries();fail("A damaged journal must not be served from cache")}catch(_:IllegalStateException){}
+        assertEquals(listOf(entry),JournalStore(context).entries());assertEquals(text,file.readText())
+        assertTrue(context.noBackupFilesDir.listFiles()!!.any{it.name.contains(".evidence-")&&it.readText()==flipped})
     }
     /** An unfinished "표시 켜기" must still read as one after the app restarts (value before OFF, state PENDING_SHOW). */
     @Test fun pendingShowSurvivesARestart(){
         val show=entry.copy(originalBit=0,state=TargetState.PENDING_SHOW)
         assertTrue(JournalStore(context).commit(show))
-        // Different stored bytes (a trailing space; the checksum covers only the payload) force a real parse, as after a restart.
-        file.appendText(" ")
+        // Loss of the main file forces a validated replica read and complete-record recovery.
+        JournalTestFiles.forceReplicaRead(context)
         val reread=JournalStore(context).entries()
         assertEquals(TargetState.PENDING_SHOW,reread.single().state);assertEquals(0,reread.single().originalBit);assertTrue(reread.single().enabled)
     }
@@ -55,7 +56,7 @@ class JournalStoreTest {
     @Test fun oldManualHoldLearnsOneRevisionWithoutLosingItsRestoreEvidence() {
         val store=JournalStore(context)
         val record=entry.copy(state=TargetState.FAILED_SAFE,error="manual",invariantDigest="original")
-        assertTrue(store.commit(record))
+        assertTrue(Legacy103JournalStore(context).commit(record))
         val root=org.json.JSONObject(file.readText())
         val rows=org.json.JSONArray(root.getString("payload"))
         rows.getJSONObject(0).remove("holdUpdateKnown")
@@ -68,16 +69,16 @@ class JournalStoreTest {
         val latest=old.identity.copy(versionCode=4,lastUpdateTime=100)
         assertEquals(old,Reconcile.observedUpdate(old,latest.copy(firstInstallTime=200)))
         assertTrue(store.transform { Reconcile.observedUpdate(it,latest) })
-        file.appendText(" ") // Fresh checksum-verified read, bypassing the byte cache.
+        JournalTestFiles.forceReplicaRead(context) // Recover from the verified replica, bypassing the current file cache.
         val held=store.entries().single()
         assertEquals(record.copy(identity=latest),held)
         assertEquals(held,Reconcile.observedUpdate(held,latest))
         assertTrue(Reconcile.observedUpdate(held,latest.copy(lastUpdateTime=101)).needsReapply)
     }
     @Test fun singletonNamespaceAndReviewStatePersist(){val e=entry.copy(sharedUserId="test.shared",state=TargetState.NEEDS_REVIEW);assertTrue(JournalStore(context).commit(e));assertEquals(e,JournalStore(context).entries().single())}
-    @Test fun test4JournalWithoutNamespaceRetainsOriginalAndIdentity(){JournalStore(context).commit(entry);val root=org.json.JSONObject(file.readText());val payload=org.json.JSONArray(root.getString("payload"));payload.getJSONObject(0).remove("sharedUserId");val text=payload.toString();file.writeText(root.put("payload",text).put("checksum",BinderBackend.digest(text.toByteArray())).toString());assertEquals(entry,JournalStore(context).entries().single())}
+    @Test fun test4JournalWithoutNamespaceRetainsOriginalAndIdentity(){Legacy103JournalStore(context).commit(entry);val root=org.json.JSONObject(file.readText());val payload=org.json.JSONArray(root.getString("payload"));payload.getJSONObject(0).remove("sharedUserId");val text=payload.toString();file.writeText(root.put("payload",text).put("checksum",BinderBackend.digest(text.toByteArray())).toString());assertEquals(entry,JournalStore(context).entries().single())}
     @Test fun metadataSnapshotIsNotAStoredRestoreValue(){JournalStore(context).commit(entry);assertTrue(file.readText().contains("originalBit"));assertFalse(file.readText().contains("fineFlags"));assertFalse(file.readText().contains("coarseFlags"))}
-    @Test fun corruptedJournalNeverLooksLikeEmptyFreshRegistration(){JournalStore(context).commit(entry);file.writeText("{\"schema\":1,\"payload\":\"[]\",\"checksum\":\"invalid\"}");try{JournalStore(context).entries();fail("Corruption must stop writes")}catch(_:Exception){};assertFalse(JournalStore(context).commit(entry))}
+    @Test fun corruptedJournalNeverLooksLikeEmptyFreshRegistration(){JournalStore(context).commit(entry);file.writeText("{\"schema\":1,\"payload\":\"[]\",\"checksum\":\"invalid\"}");File(file.path+".mirror").delete();try{JournalStore(context).entries();fail("Corruption must stop writes")}catch(_:Exception){};assertFalse(JournalStore(context).commit(entry))}
     @Test fun bootMarkerIsDurableWithoutNotificationPermission(){JournalStore(context).commit(entry.copy(state=TargetState.APPLIED));assertTrue(JournalStore(context).transform(Reconcile::boot));assertEquals(TargetState.NEEDS_REAPPLY_BOOT,JournalStore(context).entries().single().state);ReapplyNotification.show(context,null);assertEquals(256,JournalStore(context).entries().single().originalBit)}
     @Test fun updateMarkerPreservesOriginalInstallIdentity(){JournalStore(context).commit(entry);JournalStore(context).transform(Reconcile::update);val result=JournalStore(context).entries().single();assertEquals(entry.identity,result.identity);assertEquals(256,result.originalBit)}
     @Test fun repeatedCommitsPublishTheLatestVerifiedState(){val store=JournalStore(context);listOf(TargetState.PENDING_HIDE,TargetState.APPLIED,TargetState.PENDING_RESTORE,TargetState.NOT_APPLIED).forEach{state->assertTrue(store.commit(entry.copy(state=state)));assertEquals(state,JournalStore(context).entries().single().state)}}
@@ -94,11 +95,31 @@ class JournalStoreTest {
     }
     @Test fun restoreIntentSurvivesReloadAndExcludesOpenAndRestartAutomaticTargets(){
         val requested=entry.copy(state=TargetState.NEEDS_REAPPLY_UPDATE,restoreRequested=true,retryHide=false)
-        assertTrue(JournalStore(context).commit(requested));file.appendText(" ")
+        assertTrue(JournalStore(context).commit(requested));JournalTestFiles.forceReplicaRead(context)
         val read=JournalStore(context).entries().single()
         assertEquals(requested,read)
         assertFalse(WatchPolicy.eligible(read))
         assertTrue(UiModel(entries=listOf(read)).reapplyTargetPackages.isEmpty())
         assertEquals(1,UiModel(entries=listOf(read)).otherCheckCount)
+    }
+
+    @Test fun exactHashAndEscapedPayloadSurviveProtectedWritesAndColdRead(){
+        for(bytes in listOf(byteArrayOf(),ByteArray(256){it.toByte()},"복원".toByteArray())){
+            val expected=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt() and 255)}
+            assertEquals(expected,BinderBackend.digest(bytes))
+        }
+        val store=JournalStore(context)
+        assertTrue(store.commit(entry))
+        val updated=entry.copy(label="지도 \"앱\" / \\ \n🌙",error="\t<테스트>",restoreRequested=true)
+        assertTrue(store.commit(updated))
+        val raw=file.readBytes()
+        val doc=org.json.JSONObject(String(raw))
+        assertEquals(3,doc.getInt("schema"))
+        assertEquals(2L,doc.getLong("generation"))
+        assertEquals(BinderBackend.digest(doc.getString("payload").toByteArray()),doc.getString("checksum"))
+        assertArrayEquals(raw,File(file.path+".mirror").readBytes())
+        assertEquals(BinderBackend.digest(raw),org.json.JSONObject(org.json.JSONObject(File(file.path+".fence").readText()).getString("payload")).getString("snapshot"))
+        JournalTestFiles.forceReplicaRead(context)
+        assertEquals(listOf(updated),JournalStore(context).entries())
     }
 }

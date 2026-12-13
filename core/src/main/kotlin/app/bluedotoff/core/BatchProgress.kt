@@ -16,7 +16,7 @@ object BatchWindow {
 }
 
 /** Count reflects attempted targets; success is published only after durable final verification. */
-data class HideWindowOutcome(val results:List<BatchResult>,val started:Int,val stopped:Boolean,val reason:String="") {
+data class HideWindowOutcome(val results:List<BatchResult>,val started:Int,val stopped:Boolean,val reason:String="",val infrastructureFailure:Boolean=false) {
     companion object {
         // Targets waiting for their 500 ms / 1500 ms checks at once (was 4). Every target still gets all three checks.
         const val MAX_IN_FLIGHT=12

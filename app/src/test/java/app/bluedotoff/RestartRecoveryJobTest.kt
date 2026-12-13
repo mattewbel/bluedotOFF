@@ -52,7 +52,7 @@ class RestartRecoveryJobTest {
         assertTrue(WatchClient.attach(c,server,p,c.applicationInfo.sourceDir,BuildConfig.VERSION_CODE.toLong()))
     }
     private fun service()=Robolectric.buildService(RestartRecoveryJob::class.java).create().get()
-    private fun recover(canStart:()->Boolean)=RestartRecoveryJob::class.java.declaredMethods.single{it.name=="recover"}.apply{isAccessible=true}.invoke(service(),c,canStart) as Boolean
+    private fun recover(canStart:()->Boolean)=RestartRecoveryJob::class.java.declaredMethods.single{it.name=="recover"}.apply{isAccessible=true}.invoke(service(),c,null,canStart) as Boolean
     @After fun clean(){BackgroundWatch.set(c,false);WatchClient.stopNow(c);ForegroundState.stopped()}
 
     @Test fun waitsForAnyWifiIncludingMeteredAndUnderAVpn(){
@@ -78,6 +78,43 @@ class RestartRecoveryJobTest {
             assertEquals(state.name,1,RestartRecoveryJob.left(listOf(done,record("demo.failed",state))))
         assertEquals(0,RestartRecoveryJob.left(listOf(done,record("demo.restored",TargetState.NOT_APPLIED,enabled=false),record("demo.gone",TargetState.MISSING_TARGET))))
     }
+    @Test fun foregroundDeferralsKeepTicketAndRetryBudgetEvenOnTheLastTry(){
+        eligible()
+        Settings.Global.putInt(c.contentResolver,Settings.Global.BOOT_COUNT,2)
+        val p=c.getSharedPreferences("ui-state",0)
+        val state=c.getSharedPreferences("restart-follow-up",0)
+        state.edit().clear().commit()
+        BootFollowUp.arm(c,"count:2",listOf(pending(TargetState.APPLIED)))
+        val ticket=checkNotNull(BootFollowUp.active(c))
+        p.edit().putInt("restartRecoveryTries",2).commit()
+        ForegroundState.started()
+        try {
+            repeat(3){
+                val job=service()
+                val shadow=org.robolectric.shadow.api.Shadow.extract<ShadowJobService>(job)
+                val params=jobParams()
+                params.extras.putString("recoveryBoot",ticket.boot)
+                params.extras.putLong("recoveryStart",ticket.start)
+                assertTrue(job.onStartJob(params))
+                val end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while(!shadow.isJobFinished&&System.nanoTime()<end)Thread.sleep(10)
+                assertTrue(shadow.isJobFinished)
+                assertTrue(shadow.isRescheduleNeeded)
+                assertEquals(2,p.getInt("restartRecoveryTries",-1))
+                assertEquals(ticket,BootFollowUp.active(c))
+            }
+            val stale=jobParams()
+            stale.extras.putString("recoveryBoot",ticket.boot)
+            stale.extras.putLong("recoveryStart",ticket.start)
+            BootFollowUp.cancel(c,ticket)
+            assertFalse(service().onStartJob(stale))
+        } finally {
+            ForegroundState.stopped()
+            state.edit().clear().commit()
+            p.edit().remove("restartRecoveryTries").commit()
+        }
+    }
+
     private fun jobParams(): JobParameters {
         val constructor=JobParameters::class.java.declaredConstructors.filter{!it.parameterTypes.contains(Parcel::class.java)}.maxBy{it.parameterCount}.apply{isAccessible=true}
         val args=constructor.parameterTypes.map{type->when(type){
@@ -127,7 +164,7 @@ class RestartRecoveryJobTest {
         assertTrue(note.flags and Notification.FLAG_ONGOING_EVENT != 0)
         assertTrue(note.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
         assertEquals(UiText.text(c, "재적용 중"), note.extras.getCharSequence(Notification.EXTRA_TITLE))
-        assertEquals(UiText.text(c, "휴대폰 재시작 후 등록한 앱을 확인하고, 필요한 앱에 다시 적용해요."),
+        assertEquals(UiText.text(c, "등록한 앱을 확인하고, 필요한 앱에 다시 적용해요."),
             note.extras.getCharSequence(Notification.EXTRA_TEXT))
     }
 
@@ -149,6 +186,120 @@ class RestartRecoveryJobTest {
         val last=WatchClient::class.java.getDeclaredField("lastStart").apply{isAccessible=true};last.setLong(WatchClient,-1000L)
         assertTrue(recover{false})
         assertEquals(-1000L,last.getLong(WatchClient))
+    }
+
+    private fun replacedBroadcast(){
+        val receiver=LifecycleReceiver()
+        c.registerReceiver(receiver,IntentFilter(Intent.ACTION_MY_PACKAGE_REPLACED),android.content.Context.RECEIVER_NOT_EXPORTED)
+        try{c.sendBroadcast(Intent(Intent.ACTION_MY_PACKAGE_REPLACED).setPackage(c.packageName));shadowOf(Looper.getMainLooper()).idle()}
+        finally{c.unregisterReceiver(receiver)}
+    }
+    @Test fun anUpdateWithoutOldSafetyOrDeathRecordsSchedulesRecoveryWithoutOpeningTheApp(){
+        eligible();ForegroundState.stopped()
+        assertNull(WatchSafetyNetJob.arm(c));assertNull(WatchRecoveryJob.episode(c));assertFalse(WatchClient.available(c))
+        replacedBroadcast()
+        val scheduler=c.getSystemService(JobScheduler::class.java)
+        val job=requireNotNull(scheduler.getPendingJob(RestartRecoveryJob.ID))
+        assertTrue(job.requiredNetwork!!.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+        assertNull(WatchSafetyNetJob.arm(c));assertNull(WatchRecoveryJob.episode(c))
+        assertFalse(WatchClient.available(c)) // A scheduler admission is not a claimed helper start.
+    }
+    @Test fun repeatedUpdateBroadcastPreservesPendingJobAndBothAttemptHistories(){
+        eligible()
+        val prefs=c.getSharedPreferences("ui-state",0);prefs.edit().putInt("restartRecoveryTries",2).commit()
+        val history=c.getSharedPreferences("watch-recovery",0)
+        history.edit().putString("historyBoot",BootSession.current(c)).putString("starts","10,20").putString("safetyStarts","10").commit()
+        val before=history.all.toMap()
+        replacedBroadcast()
+        val scheduler=c.getSystemService(JobScheduler::class.java);val job=scheduler.getPendingJob(RestartRecoveryJob.ID)
+        assertNotNull(job);replacedBroadcast()
+        assertSame(job,scheduler.getPendingJob(RestartRecoveryJob.ID))
+        assertEquals(2,prefs.getInt("restartRecoveryTries",-1));assertEquals(before,history.all)
+    }
+    @Test fun updateAdmissionRespectsDisabledOptionsManualPcAndUnknownTransport(){
+        val scheduler=c.getSystemService(JobScheduler::class.java);val prefs=c.getSharedPreferences("ui-state",0)
+        val gates=listOf<()->Unit>(
+            {BackgroundWatch.set(c,false)}, {prefs.edit().putBoolean("autoReapply",false).commit()},
+            {prefs.edit().putBoolean("pcStart",true).commit()}, {WirelessControls(c).setConsent(false)},
+            {shadowOf(c).denyPermissions(WirelessControls.PERMISSION)},
+            {Settings.Global.putInt(c.contentResolver,Settings.Global.ADB_ENABLED,0)},
+            {Settings.Global.putString(c.contentResolver,Settings.Global.ADB_ENABLED,"unreadable")})
+        gates.forEachIndexed { index,gate ->
+            scheduler.cancel(RestartRecoveryJob.ID);prefs.edit().putBoolean("autoReapply",true).putBoolean("pcStart",false).commit();eligible()
+            gate();replacedBroadcast()
+            assertNull("gate $index",scheduler.getPendingJob(RestartRecoveryJob.ID))
+        }
+    }
+    @Test fun lateUpdateBroadcastDoesNotRestartAnAlreadyAuthenticatedNewHelper(){
+        eligible();val server=Server();attach(server)
+        assertTrue(WatchClient.available(c));replacedBroadcast()
+        assertNull(c.getSystemService(JobScheduler::class.java).getPendingJob(RestartRecoveryJob.ID))
+        assertTrue(WatchClient.available(c))
+    }
+    @Test fun updateAdmissionPreservesAnExistingPeriodicReservation(){
+        eligible();Settings.Global.putInt(c.contentResolver,Settings.Global.BOOT_COUNT,2)
+        val arm=c.getSharedPreferences("watch-safety-net",0)
+        arm.edit().putString("token","previous-verified-owner").putString("boot",BootSession.current(c)).putString("mode","wireless").commit()
+        WatchSafetyNetJob.resume(c)
+        val before=arm.all.toMap();val scheduler=c.getSystemService(JobScheduler::class.java)
+        val periodic=scheduler.getPendingJob(WatchSafetyNetJob.ID)
+        replacedBroadcast()
+        assertNotNull(scheduler.getPendingJob(RestartRecoveryJob.ID));assertSame(periodic,scheduler.getPendingJob(WatchSafetyNetJob.ID))
+        assertEquals(before,arm.all)
+    }
+    @Test fun disablingAutomaticReapplyAfterUpdateAdmissionPreventsJobStart(){
+        eligible();replacedBroadcast()
+        assertNotNull(c.getSystemService(JobScheduler::class.java).getPendingJob(RestartRecoveryJob.ID))
+        c.getSharedPreferences("ui-state",0).edit().putBoolean("autoReapply",false).commit()
+        val last=WatchClient::class.java.getDeclaredField("lastStart").apply{isAccessible=true};val previous=last.getLong(WatchClient)
+        assertFalse(service().onStartJob(jobParams()));assertEquals(previous,last.getLong(WatchClient))
+    }
+    @Test fun switchingToManualPcAfterUpdateAdmissionPreventsJobStart(){
+        eligible();replacedBroadcast()
+        assertNotNull(c.getSystemService(JobScheduler::class.java).getPendingJob(RestartRecoveryJob.ID))
+        c.getSharedPreferences("ui-state",0).edit().putBoolean("pcStart",true).commit()
+        val last=WatchClient::class.java.getDeclaredField("lastStart").apply{isAccessible=true};val previous=last.getLong(WatchClient)
+        assertFalse(RestartRecoveryJob.eligible(c));assertFalse(service().onStartJob(jobParams()))
+        assertEquals(previous,last.getLong(WatchClient))
+    }
+    @Test fun unreadableJournalOnTheLastRetryFinishesTheJobWithoutCrashingItsWorker(){
+        eligible();ForegroundState.stopped();val server=Server();attach(server)
+        val cm=c.getSystemService(android.net.ConnectivityManager::class.java);val network=requireNotNull(cm.activeNetwork)
+        val caps=NetworkCapabilities()
+        NetworkCapabilities::class.java.getMethod("addTransportType",Int::class.javaPrimitiveType).invoke(caps,NetworkCapabilities.TRANSPORT_WIFI)
+        NetworkCapabilities::class.java.getMethod("addCapability",Int::class.javaPrimitiveType).invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+        shadowOf(cm).setNetworkCapabilities(network,caps)
+        shadowOf(cm).setLinkProperties(network,android.net.LinkProperties().apply{interfaceName="wlan0"})
+        assertTrue(WifiConnection.connected(c)) // Without Wi-Fi the attempt is deliberately not consumed.
+        JournalTestFiles.clear(c)
+        val file=java.io.File(c.noBackupFilesDir,"original-bit-journal.json");file.writeText("unreadable journal")
+        c.getSharedPreferences("ui-state",0).edit().putInt("restartRecoveryTries",2).commit()
+        val service=service();val job=org.robolectric.shadow.api.Shadow.extract<ShadowJobService>(service)
+        try{
+            assertTrue(service.onStartJob(jobParams()))
+            val until=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while(!job.isJobFinished&&System.nanoTime()<until)Thread.sleep(10)
+            assertTrue("journal failure must still finish the final scheduled attempt",job.isJobFinished)
+            assertFalse(job.isRescheduleNeeded)
+            assertEquals("unreadable journal",file.readText())
+            val runs=RestartRecoveryJob::class.java.getDeclaredField("runs").apply{isAccessible=true}.get(service) as Set<*>
+            assertTrue(runs.isEmpty())
+        }finally{JournalTestFiles.clear(c)}
+    }
+    @Test fun unexpectedFinishFailureStillReleasesTheRunAndFinishesWithoutAnotherRetry(){
+        eligible();ForegroundState.stopped();attach(Server());JournalTestFiles.clear(c)
+        c.getSharedPreferences("ui-state",0).edit().putString("restartRecoveryTries","wrong stored type").commit()
+        val service=service();val job=org.robolectric.shadow.api.Shadow.extract<ShadowJobService>(service)
+        try{
+            assertTrue(service.onStartJob(jobParams()))
+            val until=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while(!job.isJobFinished&&System.nanoTime()<until)Thread.sleep(10)
+            assertTrue(job.isJobFinished);assertFalse(job.isRescheduleNeeded)
+            val runs=RestartRecoveryJob::class.java.getDeclaredField("runs").apply{isAccessible=true}.get(service) as Set<*>
+            assertTrue(runs.isEmpty())
+            assertTrue(org.robolectric.shadows.ShadowLog.getLogsForTag("bluedotOFF").any{it.msg.contains("finishFailed=ClassCastException")})
+            assertTrue(JournalStore(c).entries().isEmpty())
+        }finally{c.getSharedPreferences("ui-state",0).edit().remove("restartRecoveryTries").commit();JournalTestFiles.clear(c)}
     }
     /** Only unconfirmed writes after a new boot (e.g. power lost mid-write): kept as they are, and the user is told. */
     @Test fun unconfirmedWritesOnlyOnANewBootStayAndNotifyTheUser(){

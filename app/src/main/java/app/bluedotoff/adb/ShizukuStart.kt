@@ -22,20 +22,36 @@ object ShizukuStart {
     const val PACKAGE="moe.shizuku.privileged.api"
     private const val REQUEST=0x5a1
     enum class State { MISSING, OFF, ROOT, NOT_ALLOWED, READY }
+    // Only an explicit denial or a freshly received root server blocks an existing owner.
+    // Binder absence alone is not a withdrawal; the resident helper has its own authenticated lifetime.
+    @Volatile private var denied=false
+    private val accessLock=Any()
+    private var grantedOnBinder=false // Shizuku's API caches GRANTED until a fresh bindApplication.
+    internal fun accessBlocked(c:Context)=chosen(c)&&denied
     private fun prefs(c:Context)=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
     fun installed(c:Context)=runCatching{c.packageManager.getPackageInfo(PACKAGE,0);true}.getOrDefault(false)
     fun chosen(c:Context)=prefs(c).getBoolean("shizukuStart",false)
     /** The first setup asks once (also when Shizuku is only installed, owner 2026-11-29); Settings can switch later. */
     fun offered(c:Context)=prefs(c).getBoolean("shizukuOffered",false)
     /** On: Shizuku mode (PC start too). Off (also "no" to the offer): the standalone wireless mode. */
-    fun choose(c:Context,on:Boolean){check(prefs(c).edit().putBoolean("shizukuStart",on).putBoolean("pcStart",on).putBoolean("shizukuOffered",true).commit())}
-    fun state(c:Context):State {
+    fun choose(c:Context,on:Boolean){
+        val changed=chosen(c)!=on||PcStart.chosen(c)!=on
+        check(prefs(c).edit().putBoolean("shizukuStart",on).putBoolean("pcStart",on).putBoolean("shizukuOffered",true).commit())
+        if(changed)app.bluedotoff.WatchRecoveryJob.cancel(c)
+    }
+    fun state(c:Context):State=synchronized(accessLock){readState(c)}
+    private fun readState(c:Context):State {
         // Server 12+: the start service must end with this app (daemon(false), Codex review); older Shizuku reads as off.
         if(!runCatching{Shizuku.pingBinder()&&!Shizuku.isPreV11()&&Shizuku.getVersion()>=12}.getOrDefault(false))return if(installed(c))State.OFF else State.MISSING
         // Root Shizuku is refused: the start script runs only as shell (2000), and root is not what the user allowed.
         val uid=runCatching{Shizuku.getUid()}.getOrElse{return State.OFF}
         if(uid!=2000)return State.ROOT
-        return if(runCatching{Shizuku.checkSelfPermission()==PackageManager.PERMISSION_GRANTED}.getOrDefault(false))State.READY else State.NOT_ALLOWED
+        if(denied&&grantedOnBinder)return State.NOT_ALLOWED
+        val permission=runCatching{Shizuku.checkSelfPermission()}.getOrElse{return State.OFF}
+        return if(permission==PackageManager.PERMISSION_GRANTED) {
+            // A previously never-granted binder performs a fresh remote check: allow a grant in the manager.
+            grantedOnBinder=true;denied=false;State.READY
+        } else State.NOT_ALLOWED
     }
     /** Shizuku's own permission dialog; after "deny and don't ask again" only Shizuku's app list can allow it. */
     fun request(c:Context){
@@ -45,9 +61,10 @@ object ShizukuStart {
     fun open(c:Context)=runCatching{c.startActivity(checkNotNull(c.packageManager.getLaunchIntentForPackage(PACKAGE)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}.isSuccess
     /** Runs the start script as shell through the official UserService ([ShizukuStartService]); true once the script
      *  exited normally (the helper then contacts the app). Waits up to 30 s in all, so never on the main thread. */
-    fun launch(c:Context):Boolean {
+    fun launch(c:Context,stillWanted:()->Boolean={true}):Boolean {
         check(Looper.myLooper()!=Looper.getMainLooper())
         check(state(c)==State.READY)
+        if(!stillWanted())return false
         val args=Shizuku.UserServiceArgs(ComponentName(c.packageName,ShizukuStartService::class.java.name))
             .daemon(false).processNameSuffix("shizuku").version(app.bluedotoff.BuildConfig.VERSION_CODE).debuggable(false)
             // Its own record per start: a bind that timed out cannot leave a cached connection for the next start (Gemini review).
@@ -59,11 +76,14 @@ object ShizukuStart {
         }
         Shizuku.bindUserService(args,connection)
         try{
-            val service=bound.poll(15,TimeUnit.SECONDS)?:return false.also{WatchLog.event("state","shizukuLaunch bindTimeout")}
+            val service=bound.poll(15,TimeUnit.SECONDS)
+            if(!stillWanted())return false
+            if(service==null)return false.also{WatchLog.event("state","shizukuLaunch bindTimeout")}
             // A service that never answers must not hold the watch start (Codex review): removing it below ends the call.
             val call=java.util.concurrent.FutureTask{
+                if(!stillWanted())return@FutureTask false
                 val data=Parcel.obtain();val reply=Parcel.obtain()
-                try{service.transact(ShizukuStartService.START,data,reply,0);reply.readInt()==0}finally{data.recycle();reply.recycle()}
+                try{service.transact(ShizukuStartService.START,data,reply,0)&&reply.dataAvail()>=4&&reply.readInt()==0}finally{data.recycle();reply.recycle()}
             }
             Thread(call,"shizuku-start").start()
             return runCatching{call.get(15,TimeUnit.SECONDS)}.onFailure{WatchLog.event("state","shizukuLaunch callFailed=${it.javaClass.simpleName}")}.getOrDefault(false)
@@ -72,16 +92,30 @@ object ShizukuStart {
     /** Shizuku contacts the app when its server starts (also after a restart): in Shizuku mode, start the restart
      *  recovery, which starts the watch through Shizuku and re-hides what the restart unhid. */
     fun observe(c:Context)=runCatching{
+        Shizuku.addRequestPermissionResultListener { request,result ->
+            if(request==REQUEST)permissionResult(c,result==PackageManager.PERMISSION_GRANTED)
+        }
         Shizuku.addBinderReceivedListenerSticky{
+            // bindApplication supplies the new server's permission state before this callback.
+            val state=synchronized(accessLock){denied=false;grantedOnBinder=false;readState(c)}
+            if(state==State.ROOT||state==State.NOT_ALLOWED)permissionResult(c,false)
             if(!chosen(c))return@addBinderReceivedListenerSticky
-            val ready=state(c)==State.READY
+            val ready=state==State.READY
             WatchLog.event("state","shizukuBinder ready=$ready")
             if(!ready||app.bluedotoff.ForegroundState.active||WatchClient.available(c))return@addBinderReceivedListenerSticky
             // Shizuku also contacts a revived app process: keep the count of the running recovery (Codex review).
             if(app.bluedotoff.RestartRecoveryJob.eligible(c))app.bluedotoff.RestartRecoveryJob.schedule(c,resetTries=false)
             // "앱을 열 때 자동 재적용" off: no re-hide, but the watch itself still starts again (Codex review).
-            else if(app.bluedotoff.BackgroundWatch.enabled(c)&&WatchClient.usbEnabled(c))Thread{runCatching{WatchClient.ensureStarted(c,afterRestart=true)}}.start()
+            else if(app.bluedotoff.BackgroundWatch.enabled(c)&&WatchClient.transportEnabled(c))Thread{runCatching{WatchClient.ensureStarted(c,afterRestart=true)}}.start()
         }
+    }
+    internal fun permissionResult(c:Context,granted:Boolean) {
+        synchronized(accessLock){denied=!granted;if(granted)grantedOnBinder=true}
+        if(!granted&&chosen(c)) {
+            app.bluedotoff.WatchRecoveryJob.cancel(c)
+            WatchClient.stop(c)
+        }
+        app.bluedotoff.LifecycleEvents.changed()
     }
 }
 

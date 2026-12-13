@@ -40,11 +40,11 @@ class ScopeDialogsTest {
         var chosen:ApplicationScope?=null
         dialog=ScopeDialogs.choose(controller.get(),ApplicationScope.GROUPS,tint=0f){chosen=it}
         // 1.1.4: no risk level is shown; each scope only says what it includes.
-        compose.onNodeWithText("일반 적용에 공유 앱과 핵심 시스템 앱을 더해요.",substring=true).assertIsDisplayed()
+        compose.onNodeWithText("공유 앱과 핵심 시스템 앱도 목록에 보여줘요.",substring=true).assertIsDisplayed()
         compose.onNodeWithText("위험도",substring=true).assertDoesNotExist()
         compose.onNodeWithText("3단계").assertDoesNotExist()
         compose.onAllNodesWithText("일반 적용").onFirst().performClick()
-        compose.onNodeWithText("위치 설정을 따로 쓰는 앱만 선택해요.",substring=true).assertIsDisplayed()
+        compose.onNodeWithText("날씨나 지도처럼 표시를 따로 바꿀 수 있는 앱을 보여줘요.",substring=true).assertIsDisplayed()
         compose.onNodeWithText("위험도",substring=true).assertDoesNotExist()
         compose.onNodeWithText("다음").assertIsDisplayed();Assert.assertNull(chosen)
         screenshot("84-scope-choice-ko")
@@ -76,12 +76,12 @@ class ScopeDialogsTest {
         dialog=ScopeDialogs.choose(controller.get(),ApplicationScope.GROUPS,tint=0f){}
         compose.onNodeWithText("다음").assertIsDisplayed();screenshot("84-scope-choice-wide")
     }
-    /** First setup: one explicit "이 범위로 시작" picks the scope (nothing is chosen before the tap). */
+    /** First setup: one explicit "이 범위로 계속" picks the scope (nothing is chosen before the tap). */
     @Test fun firstSetupScopeIsChosenWithOneExplicitTap(){
         var chosen:ApplicationScope?=null
         dialog=ScopeDialogs.choose(controller.get(),ApplicationScope.NORMAL,firstSetup=true,tint=0f){chosen=it}
         Assert.assertNull(chosen)
-        compose.onNodeWithText("이 범위로 시작").assertIsDisplayed().performClick();Assert.assertEquals(ApplicationScope.NORMAL,chosen)
+        compose.onNodeWithText("이 범위로 계속").assertIsDisplayed().performClick();Assert.assertEquals(ApplicationScope.NORMAL,chosen)
     }
     // Native Robolectric drawing can leave a resized Dialog layout pending.
     // Check deferred-load interactions with the legacy renderer; the other

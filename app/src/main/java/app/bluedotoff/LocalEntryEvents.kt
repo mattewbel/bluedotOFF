@@ -16,7 +16,12 @@ object LocalEntryEvents {
         return Identity(pkg,entry.identity.userId,uid,signers,info.firstInstallTime,info.longVersionCode,info.lastUpdateTime)
     }
     fun read(e:Entry,fingerprint:String,boot:String,localIdentity:()->Identity?):Entry {
-        if(!e.enabled || e.state in listOf(TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW,TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE,TargetState.PENDING_SHOW,TargetState.MISSING_TARGET))return e
+        if(e.managementRevision>0&&!e.managementExcluded&&e.groupIdentities.isEmpty()&&
+            e.state !in setOf(TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE,TargetState.PENDING_SHOW)) {
+            val installed=localIdentity()
+            if(installed!=null&&!e.identity.sameInstall(installed))return e.copy(state=TargetState.INACTIVE_INSTALL,enabled=false)
+        }
+        if(!e.enabled || e.managementExcluded || e.state in listOf(TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW,TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE,TargetState.PENDING_SHOW,TargetState.MISSING_TARGET))return e
         // Package metadata cannot overturn a backend permission rejection; the next full read can.
         if(e.state==TargetState.UNSUPPORTED_STATE){
             val identity=localIdentity()?:return e

@@ -20,7 +20,7 @@ android {
     compileSdk = 37
     compileSdkMinor = 0
     ndkVersion = "27.2.12479018"
-    defaultConfig { applicationId = "app.bluedotoff"; minSdk = 30; targetSdk = 37; versionCode = 85; versionName = "1.3.6" }
+    defaultConfig { applicationId = "app.bluedotoff"; minSdk = 30; targetSdk = 37; versionCode = 113; versionName = "1.4.0" }
     flavorDimensions += "transport"
     productFlavors {
         create("local") { dimension = "transport" }

@@ -6,6 +6,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import app.bluedotoff.core.WatchPolicy
 import app.bluedotoff.adb.WatchClient
 import app.bluedotoff.adb.WirelessControls
 import java.util.concurrent.CountDownLatch
@@ -21,15 +22,50 @@ class RestartRecoveryJob:JobService() {
     companion object {
         const val ID=0x7b08
         private const val MAX_TRIES=3
-        fun eligible(c:Context)=BackgroundWatch.enabled(c)&&WatchClient.usbEnabled(c)&&(app.bluedotoff.adb.ShizukuStart.chosen(c)||WirelessControls(c).let{it.consent&&it.granted})&&
+        fun eligible(c:Context)=WatchRecoveryJob.mode(c)!=null&&BackgroundWatch.enabled(c)&&!app.bluedotoff.adb.ShizukuStart.accessBlocked(c)&&WatchClient.transportEnabled(c)&&(app.bluedotoff.adb.ShizukuStart.chosen(c)||WirelessControls(c).let{it.consent&&it.granted})&&
             c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).getBoolean("autoReapply",true)
-        fun schedule(c:Context,resetTries:Boolean=true)=runCatching{
-            if(resetTries)c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit().putInt("restartRecoveryTries",0).apply()
+        /** The OS update broadcast is a restart trigger even when the older build had no safety reservation.
+         * Never invent a helper-death episode, reset budgets or replace a pending recovery. */
+        internal fun packageReplaced(c:Context)=runCatching {
+            if(WatchRecoveryJob.mode(c)==null || !eligible(c) || WatchClient.available(c))return@runCatching
+            val update=UpdateRecheck.key(c)
+            if(update!=null&&UpdateRecheck.pending(c,update))return@runCatching
+            if(update!=null)UpdateRecheck.noteReplacement(c,update)
+            val submitted=schedule(c,resetTries=false,update=update,onlyIfMissing=true)
+            if(!submitted.getOrDefault(false))UpdateRecheck.forgetReplacement(c,update)
+            submitted.getOrThrow()
+        }
+        // Serialize the pending-job check with every in-process submission of this ID.
+        @Synchronized fun schedule(c:Context,resetTries:Boolean=true,update:String?=null,onlyIfMissing:Boolean=false)=runCatching{
             val scheduler=c.getSystemService(JobScheduler::class.java)
-            fun job(expedited:Boolean)=JobInfo.Builder(ID,ComponentName(c,RestartRecoveryJob::class.java)).apply{if(!app.bluedotoff.adb.ShizukuStart.chosen(c))setRequiredNetwork(wifi)}
+            // A sticky READY callback must not preempt a pending or running current update.
+            // Do not take the UpdateRecheck monitor from this lock (deliver holds it).
+            if(!onlyIfMissing && !resetTries && update==null){
+                val old=scheduler.getPendingJob(ID)?.extras?.getString(UpdateRecheck.KEY)
+                if(old!=null && old==UpdateRecheck.key(c))return@runCatching true
+            }
+            if(onlyIfMissing){
+                val pending=scheduler.getPendingJob(ID)
+                val old=pending?.extras?.getString(UpdateRecheck.KEY)
+                // An older update job cannot recover the new installation. Keep unrelated jobs intact.
+                if(pending!=null && (old==null || update==null || old==update))return@runCatching true
+            }
+            if(resetTries)c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit().putInt("restartRecoveryTries",0).apply()
+            val ticket=BootFollowUp.active(c)
+            fun job(expedited:Boolean)=JobInfo.Builder(ID,ComponentName(c,RestartRecoveryJob::class.java)).apply{
+                if(!app.bluedotoff.adb.ShizukuStart.chosen(c))setRequiredNetwork(wifi)
+                if(ticket!=null||update!=null)setExtras(android.os.PersistableBundle().apply{
+                    if(ticket!=null){
+                        putString("recoveryBoot",ticket.boot)
+                        putLong("recoveryStart",ticket.start)
+                    }
+                    if(update!=null)putString(UpdateRecheck.KEY,update)
+                })
+            }
                 .apply{if(expedited&&android.os.Build.VERSION.SDK_INT>=31)setExpedited(true)}.build()
             // Expedited: runs ahead of other apps' boot jobs (Fold7 reboot 8 waited 4 min in the queue); a regular job if refused.
-            if(runCatching{scheduler.schedule(job(true))}.getOrDefault(JobScheduler.RESULT_FAILURE)!=JobScheduler.RESULT_SUCCESS)scheduler.schedule(job(false))
+            runCatching{scheduler.schedule(job(true))}.getOrDefault(JobScheduler.RESULT_FAILURE)==JobScheduler.RESULT_SUCCESS ||
+                scheduler.schedule(job(false))==JobScheduler.RESULT_SUCCESS
         }
         /** Any Wi-Fi, metered or not; a VPN on top of Wi-Fi (e.g. a DNS filter, as on the owner's Fold7) has no NOT_VPN. */
         internal val wifi get()=android.net.NetworkRequest.Builder().addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
@@ -41,6 +77,13 @@ class RestartRecoveryJob:JobService() {
         /** What Home counts as open: apps still to re-apply plus registered apps that need the user's check (writes an
          *  interrupted run left unconfirmed, safe failures, locks). Only the first are re-applied here (Codex review). */
         internal fun left(entries:List<app.bluedotoff.core.Entry>)=UiModel(entries=entries).let{it.reapplyCount+it.otherCheckCount}
+        /** A timed-out/interrupted wait is not completion. Close subsequent admission checks;
+         * a unit that already passed its check keeps the existing safety/settling path. */
+        internal fun awaitBatch(done:CountDownLatch,permit:java.util.concurrent.atomic.AtomicBoolean,timeoutMillis:Long=9*60_000L):Boolean {
+            var completed=false
+            try{completed=done.await(timeoutMillis,TimeUnit.MILLISECONDS);return completed}
+            finally{if(!completed)permit.set(false)}
+        }
     }
     // One stop token per run: the system may stop a run and start the next one on the same service object (Fold7,
     // 2026-10-19). Start and stop arrive as separate JobParameters objects (Codex review), so the stop goes to the run
@@ -49,76 +92,189 @@ class RestartRecoveryJob:JobService() {
     @Volatile private var current:java.util.concurrent.atomic.AtomicBoolean?=null
     override fun onStartJob(params:JobParameters):Boolean {
         val c=applicationContext
+        if(params.jobId==UpdateRecheck.ID){
+            runCatching { UpdateRecheck.deliver(c,params.extras) }
+                .onFailure { WatchLog.event("state","updateRecheck handoffFailed") }
+            return false
+        }
+        val update=params.extras?.getString(UpdateRecheck.KEY)
+        if(update!=null && update!=UpdateRecheck.key(c))return false
         // A recovery ended by a turned-off setting leaves the next one all its tries too (Codex review).
         if(!eligible(c)){c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit().putInt("restartRecoveryTries",0).apply();return false}
+        val ticket=BootFollowUp.active(c)
+        val extras=params.extras
+        if(extras?.containsKey("recoveryBoot")==true){
+            // Wi-Fi may arrive hours later. Expiry suppresses the extra scan, not ordinary recovery.
+            val scheduled=BootFollowUp.active(c,fresh=false)?:return false
+            if(extras.getString("recoveryBoot")!=scheduled.boot||extras.getLong("recoveryStart")!=scheduled.start)return false
+        }
         if (!ForegroundState.active) RestartProgressNotification.show(this, params)
         val stop=java.util.concurrent.atomic.AtomicBoolean().also{runs+=it;current=it}
         Thread{
-            val retry=runCatching{recover(c){!stop.get()}}.getOrDefault(true)
+            var again=false
+            try {
+            // A visible activity owns the connection. Yield without consuming one of the boot attempts.
+            val yielded=java.util.concurrent.atomic.AtomicBoolean(ticket!=null&&ForegroundState.active)
+            var waitUntil:Long?=null
+            val retry=yielded.get()||runCatching{recover(c,{ block -> waitUntil=block.untilElapsed }){
+                if(ticket!=null&&ForegroundState.active)yielded.set(true)
+                !stop.get()&&!yielded.get()&&(ticket==null||BootFollowUp.active(c,fresh=false)==ticket)
+            }}.onFailure{if(!stop.get()&&!yielded.get())WatchLog.event("state","restartRecovery failure="+it.javaClass.simpleName)}
+                .getOrDefault(true)
             val prefs=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
             // A stopped run or a moment without Wi-Fi is not a failed try; Shizuku mode needs no Wi-Fi, so every run counts there
             // (Gemini review: an uncounted Shizuku run would retry forever). Shizuku starting later schedules a fresh run.
-            val tries=prefs.getInt("restartRecoveryTries",0)+(if(countsAsTry(stop.get(),app.bluedotoff.adb.ShizukuStart.chosen(c),WifiConnection.connected(c)))1 else 0)
-            val again=retry&&tries<MAX_TRIES&&eligible(c)
+            val deferred=ticket!=null&&(yielded.get()||ForegroundState.active||runs.size>1)
+            // A time-based refusal made before launch is not a failed connection. Preserve the
+            // original retry count during a single update wait. Other recovery routes are unchanged.
+            val until=waitUntil
+            // The replacement broadcast can arrive after an ordinary job starts.
+            // Check for a matching replacement only after recovery; never use it to permit a start.
+            val related=update ?: if(!stop.get())UpdateRecheck.sharedReplacement(c) else null
+            val paused=related!=null && retry && until!=null
+            if(related!=null && retry && until!=null && !stop.get()){
+                when(UpdateRecheck.defer(c,related,until){stop.get()}){
+                    UpdateRecheck.Result.WAITING -> {
+                        WatchLog.event("state","restartRecovery updateRecheckPending")
+                        return@Thread
+                    }
+                    UpdateRecheck.Result.RETRY_SCHEDULE -> {
+                        again=eligible(c)
+                        WatchLog.event("state","restartRecovery updateScheduleRefused")
+                        return@Thread
+                    }
+                    UpdateRecheck.Result.DONE -> Unit
+                }
+            }
+            val counted=if(paused)false else if(ticket!=null)!stop.get()&&!deferred else
+                countsAsTry(stop.get(),app.bluedotoff.adb.ShizukuStart.chosen(c),WifiConnection.connected(c))
+            val tries=prefs.getInt("restartRecoveryTries",0)+if(counted)1 else 0
+            again=!paused&&(retry||deferred)&&tries<MAX_TRIES&&eligible(c)&&(ticket==null||ticket==BootFollowUp.active(c,fresh=deferred))
             // A stopped run writes nothing: a newer run may already have cleared the count (Codex review).
             if(!stop.get())prefs.edit().putInt("restartRecoveryTries",storedTries(false,again,tries)).apply()
+            if(!again&&!stop.get()&&runs.size==1)UpdateRecheck.forgetReplacement(c,related)
+            if(!again&&!stop.get()&&ticket!=null)BootFollowUp.cancel(c,ticket)
+            // A bounded startup failure still leaves the existing unresolved-work reminder.
+            if(retry&&!again&&!stop.get()&&eligible(c))runCatching {
+                if(left(JournalStore(c).entries())>0)ReapplyNotification.show(c,null,checkInApp=true)
+            }.onFailure{WatchLog.event("state","restartRecovery finalJournalReadFailed=${it.javaClass.simpleName}")}
             WatchLog.event("state","restartRecovery retry=$retry tries=$tries")
-            runs.remove(stop)
-            if(!stop.get())jobFinished(params,again)
+            } catch(error:Exception) {
+                again=false
+                runCatching{WatchLog.event("state","restartRecovery finishFailed=${error.javaClass.simpleName}")}
+            } finally {
+                runs.remove(stop)
+                if(!stop.get())jobFinished(params,again)
+            }
         }.start()
         return true
     }
     override fun onStopJob(params:JobParameters):Boolean {
+        if(params.jobId==UpdateRecheck.ID)return false
         current?.set(true)
         WatchLog.event("state","restartRecovery systemStop reason=${if(android.os.Build.VERSION.SDK_INT>=31)params.stopReason else -1}")
         return true
     }
     /** False when done (or when an open screen does the same work itself); true to try again later. */
-    private fun recover(c:Context,notStopped:()->Boolean):Boolean {
+    private fun recover(c:Context,onBlocked:((WatchRecoveryJob.Block)->Unit)?,notStopped:()->Boolean):Boolean {
         // Settings turned off during a run (e.g. "앱을 열 때 자동 재적용") stop it before the next app, like a system stop (Codex R3).
-        val canStart={notStopped()&&eligible(c)}
-        if(ForegroundState.active)return false
+        val deadline=android.os.SystemClock.elapsedRealtime()+9*60_000L
+        val canStart={notStopped()&&android.os.SystemClock.elapsedRealtime()<deadline&&eligible(c)}
+        val ticket=BootFollowUp.active(c)
+        if(ForegroundState.active)return ticket!=null
         // The system starts this run while the stopped one is still starting the watch; let that finish (Fold7, 2026-10-19).
         val othersUntil=android.os.SystemClock.elapsedRealtime()+60_000
         while(runs.size>1&&canStart()&&android.os.SystemClock.elapsedRealtime()<othersUntil)Thread.sleep(200)
-        if(!canStart())return true
-        if(!WatchClient.ensureStarted(c,afterRestart=true))return true
+        if(!canStart()||runs.size>1)return true
+        var blocked:WatchRecoveryJob.Block?=null
+        if(!WatchClient.ensureStarted(c,afterRestart=true,onBlocked={blocked=it},stillWanted=canStart)){
+            // An owner can attach during admission. A later batch failure is never a quota wait.
+            blocked?.let{onBlocked?.invoke(it)}
+            return true
+        }
         if(!canStart())return true // Stopped while the watch started: the next run re-applies.
         WatchLog.event("state","restartRecovery watchAvailable=true")
-        // A stopped earlier run may still finish the apps it started; wait for it, then continue with what is left (Fold7, 2026-10-19).
-        val waitUntil=android.os.SystemClock.elapsedRealtime()+9*60_000
-        while(BatchRuntime.state.value.busy){
-            if(!canStart()||android.os.SystemClock.elapsedRealtime()>waitUntil)return true
-            Thread.sleep(500)
+        val store=JournalStore(c)
+        val wanted={canStart()&&!ForegroundState.active}
+        fun idle():Boolean {
+            while(BatchRuntime.state.value.busy){
+                if(!wanted()||android.os.SystemClock.elapsedRealtime()>=deadline)return false
+                Thread.sleep(100)
+            }
+            return wanted()
         }
-        val entries=JournalStore(c).entries()
-        val model=UiModel(entries=entries)
-        val targets=model.reapplyTargetPackages
-        if(targets.isEmpty()){
-            val unresolved=left(entries)
-            WatchLog.event("state","restartRecovery targets=0 left=$unresolved")
-            // Only unconfirmed writes (e.g. power lost mid-write): never re-written here, but the user is told (Codex review).
-            if(unresolved>0&&canStart())ReapplyNotification.show(c,null,checkInApp=true)
+        var unsupported=false
+        var scanSafe=true
+        fun execute(plan:RestartBatch.Plan):BatchOutcome? {
+            // Failure to acquire, complete or clean up this lease must never open another here.
+            scanSafe=false
+            if(!idle())return null
+            val done=CountDownLatch(1)
+            val permit=java.util.concurrent.atomic.AtomicBoolean(true)
+            var completed:BatchOutcome?=null
+            val targets=plan.names
+            val started=BatchRuntime.start(targets.size,hide=true,auto=true){report->
+                try {
+                    BatchPipeline.run(c,targets,plan.groups,hide=true,show=false,auto=true,beforeUninstall=false,
+                        reapplying=emptySet(),autoSource=ReapplySource.RESTART,canStart={permit.get()&&wanted()},
+                        background=true,report=report,expectedInstalls=plan.rows.mapValues{it.value.identity},pinned=plan.rows)
+                        .also{completed=it}
+                }finally{done.countDown()}
+            }
+            if(!started||!awaitBatch(done,permit,(deadline-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)))return null
+            val outcome=completed?:return null
+            unsupported=outcome.unsupportedFirmware
+            scanSafe=!unsupported&&!outcome.interruptedByException&&outcome.cleanupWarning.isBlank()&&
+                outcome.attemptedCount>0&&outcome.results.take(outcome.attemptedCount).none(RestartBatch::uncertain)
+            val successes=outcome.results.count{it.success}
+            val failed=outcome.results.take(outcome.attemptedCount).firstOrNull{!it.handled}
+            WatchLog.event("state","restartRecovery targets="+targets.size+" succeeded="+successes+" left="+left(outcome.entries)+
+                " attempted="+outcome.attemptedCount+" state="+failed?.entry?.state+" phase="+failed?.entry?.lastFailure?.phase+
+                " exception="+outcome.interruptedByException+" cleanup="+outcome.cleanupWarning.isNotBlank())
+            if(successes>0)ReapplyNotification.clear(c)
+            LifecycleEvents.changed()
+            return outcome
+        }
+        // Start the helper straight away, but don't settle a new boot against an early, stale OFF.
+        if(ticket!=null&&!BootFollowUp.waitUntil(ticket,BootFollowUp.SETTLE,wanted))return true
+        if(!idle())return ticket!=null||!ForegroundState.active
+        val first=RestartBatch.plan(store.entries())
+        // A cluster of persistent preflight failures must not head every OS retry.
+        val tries=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).getInt("restartRecoveryTries",0)
+        val initial=RestartBatch.rotate(first,tries)
+        var retry=RestartBatch.drain(initial,store::entries,wanted,::execute)
+        if(unsupported) {
+            WatchLog.event("state","restartRecovery unsupportedFirmware")
+            if(wanted())ReapplyNotification.show(c,null,checkInApp=true)
             return false
         }
-        val groups=entries.map{it.groupIdentities.map{p->p.packageName}}.filter{it.isNotEmpty()}.distinct()
-        val expectedInstalls=entries.filter{it.enabled&&it.identity.userId==0}.associate{it.identity.packageName to it.identity}
-        val groupMap=groups.flatMap{g->g.map{it to g}}.toMap()
-        val done=CountDownLatch(1)
-        var succeeded=emptySet<String>()
-        val started=BatchRuntime.start(targets.size,hide=true,auto=true){report->
-            try{BatchPipeline.run(c,targets,groupMap,hide=true,show=false,auto=true,beforeUninstall=false,reapplying=emptySet(),autoSource=ReapplySource.RESTART,
-                canStart=canStart,background=true,report=report,expectedInstalls=expectedInstalls).also{o->succeeded=o.results.filter{it.success}.map{it.packageName}.toSet()}}
-            finally{done.countDown()}
+        // Even if independent preflight failures exhausted this pass, check late returns.
+        if(scanSafe&&ticket!=null&&wanted()) {
+            if(!BootFollowUp.waitUntil(ticket,BootFollowUp.VERIFY,wanted)||!idle())return true
+            val scan=WatchClient.exclusive(c){session->session.run{backend->
+                BootFollowUp.scan(store,backend,ticket.boot){wanted()&&!BatchRuntime.state.value.busy}
+            }}
+            if(scan.interrupted)return true
+            WatchLog.event("state","restartRecovery lateReturned="+scan.returned.size+" unreadable="+scan.unreadable+" changed="+scan.changed.size)
+            if(scan.changed.isNotEmpty()&&wanted())WatchClient.signal(c,scan.changed)
+            if(scan.returned.isNotEmpty()){
+                val rows=store.entries()
+                retry=RestartBatch.drain(RestartBatch.plan(rows,scan.returned),store::entries,wanted,::execute)||retry
+                if(RestartBatch.outstanding(store.entries(),scan.returned.keys))retry=true
+            }
+            retry=retry||scan.unreadable>0||scan.changed.isNotEmpty()
         }
-        if(!started)return false // A screen batch is already running.
-        done.await(9,TimeUnit.MINUTES)
-        val remaining=left(JournalStore(c).entries())
-        WatchLog.event("state","restartRecovery targets=${targets.size} succeeded=${succeeded.size} left=$remaining")
-        if(succeeded.isNotEmpty())ReapplyNotification.clear(c)
-        // A stopped run leaves the rest to the next run, which tells the user if anything is still left (Fold7 reboot 7).
-        if(remaining>0&&canStart())ReapplyNotification.show(c,null,checkInApp=true)
-        LifecycleEvents.changed()
-        return false
+        val entries=store.entries()
+        val remaining=left(entries)
+        if(initial.rows.isEmpty())WatchLog.event("state","restartRecovery targets=0 left="+remaining)
+        if(wanted()){
+            // FAILED_SAFE retries keep their own delay and daily budget, including after host death.
+            entries.filter(WatchPolicy::retrying).map{it.identity.packageName}.toSet().takeIf{it.isNotEmpty()}?.let{WatchClient.signal(c,it)}
+            if(remaining>0)ReapplyNotification.show(c,null,checkInApp=true)
+        }
+        // Include unchanged eligible preflight failures, even if the very last app failed.
+        // This is evaluated after the late scan, independently from the in-run stop latch.
+        if(wanted()&&RestartBatch.outstanding(entries,initial.rows.keys))retry=true
+        return if(ticket!=null)retry||!wanted() else retry&&!ForegroundState.active
     }
 }

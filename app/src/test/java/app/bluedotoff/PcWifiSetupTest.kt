@@ -2,12 +2,21 @@ package app.bluedotoff
 
 import android.app.Application
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
+import android.os.Binder
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.provider.Settings
 import app.bluedotoff.adb.*
 import app.bluedotoff.core.ApplicationScope
 import app.bluedotoff.core.SetupFlow
 import app.bluedotoff.core.SetupStage
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -18,6 +27,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[34],application=Application::class)
@@ -25,6 +35,117 @@ import org.robolectric.annotation.LooperMode
 class PcWifiSetupTest {
     private val c get()=RuntimeEnvironment.getApplication()
     @After fun closeSession(){SetupSession.current()?.close()}
+
+    private class RoutingWatchBinder:Binder(){
+        val operations=mutableListOf<String>()
+        init{attachInterface(null,WatchProtocol.DESCRIPTOR)}
+        override fun onTransact(code:Int,data:Parcel,reply:Parcel?,flags:Int):Boolean{
+            if(code==IBinder.INTERFACE_TRANSACTION)return super.onTransact(code,data,reply,flags)
+            val response=checkNotNull(reply)
+            data.enforceInterface(WatchProtocol.DESCRIPTOR)
+            val request=JSONObject(data.readString().orEmpty())
+            val operation=request.optString("op")
+            operations+=operation
+            response.writeNoException()
+            response.writeString(JSONObject().put("granted",true).toString())
+            return true
+        }
+    }
+
+    /** A live authenticated helper makes the resident route genuinely available to WirelessWork. */
+    private fun withLiveRoutingFixture(block:(RoutingWatchBinder)->Unit){
+        val app=c
+        val oldUsb=Settings.Global.getInt(app.contentResolver,Settings.Global.ADB_ENABLED,0)
+        val oldWireless=Settings.Global.getInt(app.contentResolver,"adb_wifi_enabled",0)
+        val oldDeveloper=Settings.Global.getInt(app.contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)
+        val oldSource=app.applicationInfo.sourceDir
+        val localPrefs=app.getSharedPreferences("local-adb",0)
+        val oldGuid=localPrefs.getString("pairedGuid",null)
+        val identityFile=File(app.noBackupFilesDir,"local-adb-identity.enc")
+        val createdDummyIdentity=!identityFile.exists()
+        try{
+            assertTrue("Robolectric fixture must not reuse any saved ADB identity",createdDummyIdentity)
+            LocalAdbSession.closeHeld()
+            ShizukuStart.choose(app,false)
+            PcStart.choose(app,false)
+            app.applicationInfo.sourceDir="/data/app/fixture/base.apk"
+            Settings.Global.putInt(app.contentResolver,Settings.Global.ADB_ENABLED,1)
+            Settings.Global.putInt(app.contentResolver,"adb_wifi_enabled",1)
+            Settings.Global.putInt(app.contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,1)
+            shadowOf(app).denyPermissions(WirelessControls.PERMISSION)
+            ForegroundState.started()
+            BackgroundWatch.set(app,true)
+            shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+            val cm=app.getSystemService(ConnectivityManager::class.java)
+            val network=checkNotNull(cm.activeNetwork)
+            val caps=NetworkCapabilities()
+            NetworkCapabilities::class.java.getMethod("addTransportType",Int::class.javaPrimitiveType).invoke(caps,NetworkCapabilities.TRANSPORT_WIFI)
+            NetworkCapabilities::class.java.getMethod("addCapability",Int::class.javaPrimitiveType).invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            shadowOf(cm).setNetworkCapabilities(network,caps)
+            shadowOf(cm).setLinkProperties(network,LinkProperties().apply{interfaceName="wlan0"})
+            assertTrue("fixture must satisfy the real Wi-Fi setup gate",WifiConnection.connected(app))
+
+            localPrefs.edit().putString("pairedGuid","synthetic-routing-fixture").commit()
+            identityFile.parentFile?.mkdirs()
+            identityFile.writeBytes(byteArrayOf(0))
+            val binder=RoutingWatchBinder()
+            val profile=JSONObject().put("pid",123).put("uid",2000).put("selinux","u:r:shell:s0")
+                .put("abiVerified",true).put("historyAbiVerified",true).put("indicatorAbiVerified",true)
+                .put("fingerprint",Build.FINGERPRINT).put("oneUi","90000").put("profileId","routing-fixture")
+                .put("watchProtocol",1).put("watchId","routing-fixture")
+                .put("appUpdatedAt",app.packageManager.getPackageInfo(app.packageName,0).lastUpdateTime)
+            assertTrue("fixture helper must be accepted as the live watch owner",
+                WatchClient.attach(app,binder,profile,app.applicationInfo.sourceDir,BuildConfig.VERSION_CODE.toLong()))
+            assertTrue(WatchClient.available(app))
+            block(binder)
+        }finally{
+            runCatching{WatchClient.stopNow(app)}
+            runCatching{LocalAdbSession.closeHeld()}
+            BackgroundWatch.set(app,false)
+            ForegroundState.stopped()
+            ShizukuStart.choose(app,false)
+            PcStart.choose(app,false)
+            WirelessControls(app).setConsent(false)
+            if(oldGuid==null)localPrefs.edit().remove("pairedGuid").commit() else localPrefs.edit().putString("pairedGuid",oldGuid).commit()
+            if(createdDummyIdentity)identityFile.delete()
+            Settings.Global.putInt(app.contentResolver,Settings.Global.ADB_ENABLED,oldUsb)
+            Settings.Global.putInt(app.contentResolver,"adb_wifi_enabled",oldWireless)
+            Settings.Global.putInt(app.contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,oldDeveloper)
+            app.applicationInfo.sourceDir=oldSource
+        }
+    }
+
+    private fun invokeRealManagementRoute(wirelessSetup:Boolean,shizukuSelected:Boolean,binder:RoutingWatchBinder){
+        if(shizukuSelected)ShizukuStart.choose(c,true)
+        assertFalse("permission begins ungranted",WirelessControls(c).granted)
+        val runtime=AndroidSetupRuntime(c,wirelessSetup)
+        assertTrue("fixture must pass every real enableManagement precondition",
+            ForegroundState.active&&runtime.developer&&runtime.wifiConnected&&runtime.paired&&runtime.wireless&&!runtime.busy)
+        assertFalse("setup must permit the standalone route even while Shizuku is selected",runtime.pcStart)
+        val error=runCatching{runtime.enableManagement(45678)}.exceptionOrNull()
+        assertNotNull("the synthetic encrypted pairing identity intentionally cannot open a local ADB session",error)
+        assertTrue("setup must not issue a self-grant request through the resident helper",binder.operations.none{it=="GRANT_SELF_WIRELESS_PERMISSION"})
+        assertTrue("the existing helper remains live after routing",WatchClient.available(c))
+        assertFalse("failed setup returns its consent",WirelessControls(c).consent)
+    }
+
+    @Test fun managementSwitchFromLiveShizukuHelperForcesWirelessSetupRoute(){
+        withLiveRoutingFixture{binder->invokeRealManagementRoute(wirelessSetup=true,shizukuSelected=true,binder)}
+    }
+
+    @Test fun managementSetupWithLiveWirelessHelperAlsoForcesStandaloneRoute(){
+        withLiveRoutingFixture{binder->invokeRealManagementRoute(wirelessSetup=false,shizukuSelected=false,binder)}
+    }
+
+    /** Demonstrates that this same live Binder fixture records the old unforced resident route's real self-grant call. */
+    @Test fun liveResidentRouteWouldRecordTheSelfGrantWhenWirelessIsNotForced(){
+        withLiveRoutingFixture{binder->
+            WirelessControls(c).setConsent(true)
+            WirelessWork.run(c,true,45678,standalone=true){backend->backend.grantSelfAutomaticPermission()}
+            assertTrue("the unforced route actually sent the resident grant operation",binder.operations.contains("GRANT_SELF_WIRELESS_PERMISSION"))
+        }
+    }
+
     @Test fun openingWirelessSetupDoesNotDiscardTheWorkingPcChoice(){
         val c=RuntimeEnvironment.getApplication()
         PcStart.choose(c,true)
@@ -108,6 +229,42 @@ class PcWifiSetupTest {
             assertTrue(SetupSession.current()!!.facts.pcStart)
             assertTrue(PcStart.chosen(c))
         }finally{controller.pause().stop().destroy()}
+    }
+    /** 1.3.7 review (Gemini, Codex): backing out of Settings' switch to Shizuku returns to PC start with its watch on. */
+    /** 1.3.7 review (Gemini): in Shizuku mode, "백그라운드 감시 켜기" and then backing out keeps Shizuku mode, and a
+     *  back-out note left by an older switch cannot send the user to PC start. */
+    @Test fun turningTheWatchOnInShizukuModeIsNotANewChoice(){
+        val prefs=c.getSharedPreferences("ui-state",0)
+        ShizukuStart.choose(c,true);prefs.edit().putBoolean("shizukuFromPc",true).commit()
+        val controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,Intent(c,LocalAdbSetupActivity::class.java)).setup()
+        try{
+            LocalAdbSetupActivity::class.java.getDeclaredMethod("chooseShizuku").apply{isAccessible=true}.invoke(controller.get())
+            assertTrue(BackgroundWatch.enabled(c))
+            assertFalse(controller.get().intent.hasExtra("app.bluedotoff.PC_CHOSEN_HERE"))
+            LocalAdbSetupActivity::class.java.getDeclaredMethod("stopShizuku").apply{isAccessible=true}.invoke(controller.get())
+            assertTrue("The mode stays until a wireless setup passes; an older switch's note is not read",ShizukuStart.chosen(c))
+            assertTrue(shadowOf(controller.get()).nextStartedActivity.getBooleanExtra(LocalAdbSetupActivity.WIRELESS_SETUP,false))
+        }finally{controller.pause().stop().destroy();BackgroundWatch.set(c,false);prefs.edit().clear().commit()}
+    }
+    @Test fun backingOutOfTheShizukuSwitchKeepsThePcWatch()=verifyShizukuBackOut(fromPc=true,watchOn=true)
+    @Test fun backingOutOfTheShizukuSwitchKeepsAPcWatchTheUserTurnedOff()=verifyShizukuBackOut(fromPc=true,watchOn=false)
+    @Test fun backingOutOfTheShizukuSwitchFromDirectTurnsItsWatchOffAgain()=verifyShizukuBackOut(fromPc=false,watchOn=false)
+    private fun verifyShizukuBackOut(fromPc:Boolean,watchOn:Boolean){
+        val prefs=c.getSharedPreferences("ui-state",0)
+        if(fromPc){PcStart.choose(c,true);prefs.edit().putBoolean("pcStartWatchOn",true).commit()}
+        BackgroundWatch.set(c,watchOn)
+        LocalAdbSetupActivity.beginShizukuSwitch(c)
+        assertTrue(BackgroundWatch.enabled(c));assertTrue(prefs.getBoolean("pcStartWatchOn",false))
+        val intent=Intent(c,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.SHIZUKU_SWITCH,true)
+        val controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup()
+        try{
+            LocalAdbSetupActivity::class.java.getDeclaredMethod("stopShizuku").apply{isAccessible=true}.invoke(controller.get())
+            assertFalse(ShizukuStart.chosen(c))
+            assertEquals(fromPc,PcStart.chosen(c))
+            assertEquals("The watch is back as it was before the switch",watchOn,BackgroundWatch.enabled(c))
+            assertEquals("PC start keeps its own note",fromPc,prefs.getBoolean("pcStartWatchOn",false))
+            assertFalse(prefs.contains("shizukuFromPc")||prefs.contains("shizukuWatchWasOff")||prefs.contains("shizukuNoteWas"))
+        }finally{controller.pause().stop().destroy();BackgroundWatch.set(c,false);prefs.edit().clear().commit()}
     }
     @Test fun failedWirelessVerificationKeepsThePcChoiceAndWatch(){
         PcStart.choose(c,true)

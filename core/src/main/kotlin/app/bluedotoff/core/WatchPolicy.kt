@@ -3,13 +3,13 @@ package app.bluedotoff.core
 /** Opt-in background work may only revisit verified, still-registered hides. Never enroll a new app. */
 object WatchPolicy {
     private val states=setOf(TargetState.APPLIED,TargetState.NEEDS_REAPPLY_POLICY,TargetState.NEEDS_REAPPLY_UPDATE)
-    fun eligible(e:Entry)=e.enabled&&!e.restoreRequested&&(e.settlingVerified&&e.state in states||retrying(e)||interrupted(e))
+    fun eligible(e:Entry)=e.enabled&&!e.managementExcluded&&!e.restoreRequested&&(e.settlingVerified&&e.state in states||retrying(e)||interrupted(e))
     /** A single app's hide that never finished: Android ended the idle app process during the watch's checks (Toss, Fold7
      *  2026-11-12; it stayed "직접 확인할 앱" until bluedotOFF was opened). The watch settles it with the same read-only
      *  rules as opening the app ([Reconcile.read]) and never writes on it in that pass. Groups wait for the app (B-1). */
-    fun interrupted(e:Entry)=e.enabled&&!e.restoreRequested&&e.state==TargetState.PENDING_HIDE&&e.groupIdentities.isEmpty()
+    fun interrupted(e:Entry)=e.enabled&&!e.managementExcluded&&!e.restoreRequested&&e.state==TargetState.PENDING_HIDE&&e.groupIdentities.isEmpty()
     /** A hide that failed safely, tried again within [WatchRetry]'s limits. */
-    fun retrying(e:Entry)=e.enabled&&!e.restoreRequested&&e.state==TargetState.FAILED_SAFE&&e.retryHide
+    fun retrying(e:Entry)=e.enabled&&!e.managementExcluded&&!e.restoreRequested&&e.state==TargetState.FAILED_SAFE&&e.retryHide
     fun units(entries:List<Entry>,packages:Set<String>):List<List<Entry>> {
         val byName=entries.associateBy{it.identity.packageName}
         return entries.filter{eligible(it)&&(it.identity.packageName in packages||it.groupIdentities.any{id->id.packageName in packages})}

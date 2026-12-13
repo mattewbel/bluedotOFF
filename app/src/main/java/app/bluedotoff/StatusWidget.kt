@@ -132,7 +132,7 @@ object StatusWidget {
     fun state(c:Context,watching:Boolean=WatchClient.available(c)):State{
         val model=UiModel(entries=JournalStore(c).entries())
         val checkedAt=maxOf(c.getSharedPreferences("ui-state",0).getLong("lastCheckedAt",0L),prefs(c).getLong("checkedAt",0L),prefs(c).getLong("watchAt",0L))
-        return State(watching,checkedAt,model.lastVerifiedAppliedCount,model.reapplyCount,model.otherCheckCount,refreshing,!watching&&WidgetCheckService.eligible(c),notice(c),!watching&&BackgroundWatch.enabled(c)&&WatchNotification.awaitingContact(c,WatchClient.usbEnabled(c)),completed(android.os.SystemClock.elapsedRealtime()))
+        return State(watching,checkedAt,model.lastVerifiedAppliedCount,model.reapplyCount,model.otherCheckCount,refreshing,!watching&&WidgetCheckService.eligible(c),notice(c),!watching&&BackgroundWatch.enabled(c)&&WatchNotification.awaitingContact(c,WatchClient.transportEnabled(c)),completed(android.os.SystemClock.elapsedRealtime()))
     }
     /** Wireless debugging seen off settles the cleanup notice for good: turning it on later must not bring it back. */
     private fun notice(c:Context):String{

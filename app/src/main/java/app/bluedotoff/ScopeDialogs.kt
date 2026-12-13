@@ -47,8 +47,8 @@ object ScopeDialogs {
         show(activity,tint){close->
             var level by rememberSaveable{mutableIntStateOf(ApplicationScope.fromStoredLevel(initial.level).level)}
             val scope=ApplicationScope.fromLevel(level)
-            ScopePanel("적용 범위",if(firstSetup)"이 범위로 시작" else "다음",close,{close();onChosen(scope)}){
-                Copy("원하는 적용 범위를 선택하세요.")
+            ScopePanel(if(firstSetup)"어떤 앱을 보여줄까요?" else "적용 범위",if(firstSetup)"이 범위로 계속" else "다음",close,{close();onChosen(scope)}){
+                Copy(if(firstSetup)"목록에 보일 앱만 정해요. 숨길 앱은 직접 고를 수 있어요." else "원하는 적용 범위를 선택하세요.")
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()){
                     ApplicationScope.choices.forEachIndexed{index,item->
                         SegmentedButton(selected=level==item.level,onClick={level=item.level},
@@ -56,7 +56,7 @@ object ScopeDialogs {
                     }
                 }
                 ScopeDetail(scope)
-                Copy("선택한 앱에만 적용해요. 나중에 설정에서 바꿀 수 있어요.",small=true)
+                Copy(if(firstSetup)"처음이라면 일반 적용을 추천해요. 나중에 설정에서 바꿀 수 있어요." else "선택한 앱에만 적용해요. 나중에 설정에서 바꿀 수 있어요.",small=true)
             }
         }
 
@@ -112,8 +112,8 @@ object ScopeDialogs {
 
     /** Setup step 9: the same risk notice as Settings. The PC start asks in its own words, in this one notice instead
      *  of two in a row (owner 2026-10-21). */
-    fun watch(activity:ComponentActivity,title:String=WATCH_TITLE,intro:String=WATCH_INTRO,action:String="켜기",onConfirm:()->Unit):AutoCloseable =
-        show(activity,1f){close->WatchRiskPanel(close,{close();onConfirm()},title,intro,action)}
+    fun watch(activity:ComponentActivity,title:String=WATCH_TITLE,intro:String=WATCH_INTRO,action:String="켜기",shizuku:Boolean=false,onCancel:()->Unit={},onConfirm:()->Unit):AutoCloseable =
+        show(activity,1f,onDismiss=onCancel){close->WatchRiskPanel({close();onCancel()},{close();onConfirm()},title,intro,action,shizuku)}
 
     /** A notice for the native setup screen: the first action is the main button, the others text buttons below it;
      *  every action closes the panel first. */
@@ -164,7 +164,7 @@ object ScopeDialogs {
                 }
             })
 
-    private fun show(activity:ComponentActivity,tint:Float,onClose:()->Unit={},content:@Composable (()->Unit)->Unit):AutoCloseable {
+    private fun show(activity:ComponentActivity,tint:Float,onClose:()->Unit={},onDismiss:()->Unit={},content:@Composable (()->Unit)->Unit):AutoCloseable {
         // Attach to the existing activity so lifecycle, saved state and the
         // native setup screen's window policy are inherited by Dialog.
         val view=ComposeView(activity)
@@ -178,7 +178,7 @@ object ScopeDialogs {
         view.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
         view.setContent{
             MaterialTheme(colorScheme=BlueDotAppearance.scheme(activity,tint=tint)){
-                Dialog(onDismissRequest=close,properties=DialogProperties(usePlatformDefaultWidth=false)){
+                Dialog(onDismissRequest={close();onDismiss()},properties=DialogProperties(usePlatformDefaultWidth=false)){
                     Box(Modifier.fillMaxWidth().padding(24.dp),contentAlignment=Alignment.Center){
                         Box(Modifier.widthIn(max=560.dp).fillMaxWidth().heightIn(max=(activity.resources.configuration.screenHeightDp*0.82f).dp)){
                             content(close)
@@ -200,12 +200,12 @@ object ScopeDialogs {
 /** "백그라운드 감시" risks; the confirm button unlocks after a visible 5-second wait. */
 private const val WATCH_TITLE="백그라운드 감시를 켤까요?"
 private const val WATCH_INTRO="켜기 전에 꼭 읽어주세요."
-@Composable private fun WatchRiskPanel(cancel:()->Unit,confirm:()->Unit,title:String=WATCH_TITLE,intro:String=WATCH_INTRO,action:String="켜기"){
+@Composable private fun WatchRiskPanel(cancel:()->Unit,confirm:()->Unit,title:String=WATCH_TITLE,intro:String=WATCH_INTRO,action:String="켜기",shizuku:Boolean=false){
     var left by remember{mutableStateOf(5)}
     LaunchedEffect(Unit){while(left>0){delay(1000);left--}}
     ScopePanel(title,if(left>0)"$action (${left}초)" else action,cancel,confirm,enabled=left==0){
         Copy(intro)
-        BackgroundWatch.RISKS.forEach{risk->Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Text("•");Copy(risk)}}
+        BackgroundWatch.risks(shizuku).forEach{risk->Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Text("•");Copy(risk)}}
         LinearProgressIndicator(progress={(5-left)/5f},modifier=Modifier.fillMaxWidth())
     }
 }
@@ -239,7 +239,7 @@ private const val WATCH_INTRO="켜기 전에 꼭 읽어주세요."
 @Composable internal fun PanelAlert(onDismissRequest:()->Unit,confirmButton:@Composable ()->Unit,dismissButton:(@Composable ()->Unit)?=null,
     title:@Composable ()->Unit,text:@Composable ()->Unit)=PanelDialog(onDismissRequest){PanelLayout(title,confirmButton,dismissButton,text)}
 
-@Composable internal fun WatchRiskDialog(confirm:()->Unit,dismiss:()->Unit)=PanelDialog(dismiss){WatchRiskPanel(dismiss,confirm)}
+@Composable internal fun WatchRiskDialog(confirm:()->Unit,dismiss:()->Unit,shizuku:Boolean=false)=PanelDialog(dismiss){WatchRiskPanel(dismiss,confirm,shizuku=shizuku)}
 
 /** Opt-in update check (1.1.2): asked once, default off. Closing the question counts as "off". */
 @Composable internal fun UpdateOfferDialog(answer:(Boolean)->Unit)=PanelDialog({answer(false)}){
@@ -248,13 +248,14 @@ private const val WATCH_INTRO="켜기 전에 꼭 읽어주세요."
     }
 }
 
-@Composable internal fun RestoreAllDialog(count:Int,cancel:()->Unit,confirm:()->Unit){
+@Composable internal fun RestoreAllDialog(count:Int,cancel:()->Unit,confirm:()->Unit,excluded:Int=0){
     val context=LocalContext.current
     Dialog(onDismissRequest=cancel,properties=DialogProperties(usePlatformDefaultWidth=false)){
         Box(Modifier.fillMaxWidth().padding(24.dp),contentAlignment=Alignment.Center){
             Box(Modifier.widthIn(max=560.dp).fillMaxWidth().heightIn(max=(context.resources.configuration.screenHeightDp*0.82f).dp)){
                 ScopePanel("모두 원래 상태로 복원","모두 복원",cancel,confirm){
                     Copy("등록한 ${count}개 앱을 원래 표시 상태로 복원할까요?")
+                    if(excluded>0)Copy("관리에서 제외한 앱 ${excluded}개는 이번 복원에 포함되지 않아요.",small=true)
                     Copy("공유 앱은 묶음 전체를 함께 복원해요. 설치 정보를 확인할 수 없는 앱은 변경하지 않아요.",small=true)
                 }
             }
@@ -300,12 +301,12 @@ private const val WATCH_INTRO="켜기 전에 꼭 읽어주세요."
     val context=LocalContext.current
     val normal=scope==ApplicationScope.NORMAL
     val title=if(normal)"일반 적용" else "전체 적용"
-    val description=if(normal)"위치 설정을 따로 쓰는 앱만 선택해요. 조건을 통과한 기본 설치 앱도 포함해요." else "일반 적용에 공유 앱과 핵심 시스템 앱을 더해요. 기기와 위치 권한 상태에 따라 실제 추가되는 앱은 적을 수 있어요."
+    val description=if(normal)"날씨나 지도처럼 표시를 따로 바꿀 수 있는 앱을 보여줘요." else "공유 앱과 핵심 시스템 앱도 목록에 보여줘요."
     Surface(Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceContainerHigh){
         Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
             Text(UiText.text(context,title),style=MaterialTheme.typography.titleMedium)
             Copy(description)
-            if(!normal)Copy("공유 앱은 구성원을 확인하고 묶음 전체에 적용해요. 시스템 묶음은 다른 기능의 위치 표시에도 영향을 줄 수 있어요.",small=true)
+            if(!normal)Copy("묶인 앱은 함께 바뀌어요. 시스템 앱을 고르면 다른 기능의 위치 표시도 달라질 수 있어요.",small=true)
         }
     }
 }

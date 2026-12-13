@@ -93,7 +93,7 @@ object SetupFlow {
             // A phone that worked before (paired) and now fails the structure check was most likely updated: re-pairing
             // will not help, and the restore record must be kept.
             SetupStage.PC_START->SetupPresentation(s,4,"PC에서 bluedotOFF를 시작해주세요","Wi-Fi 없이 쓰려면 PC에서 명령을 한 번 실행해야 해요. 실행하면 이 화면이 자동으로 다음 단계로 넘어가요.",SetupAction.NONE)
-            SetupStage.SHIZUKU_OFFER->SetupPresentation(s,4,"Shizuku로 연결할까요?","이 휴대폰에 Shizuku가 있어요. Shizuku로 연결하면 Wi-Fi와 무선 디버깅 없이 백그라운드 감시로 동작하고, bluedotOFF를 업데이트해도 감시를 다시 시작해요. USB 디버깅은 켜 두어야 하고, Shizuku가 꺼져 있으면 다시 숨기지 못해요.",SetupAction.SHIZUKU,"Shizuku로 연결")
+            SetupStage.SHIZUKU_OFFER->SetupPresentation(s,4,"Shizuku로 연결할까요?","이 휴대폰에 Shizuku가 있어요. Shizuku로 백그라운드 감시를 시작할 수 있어요. 감시 중에는 USB 디버깅이나 무선 디버깅 중 하나를 켜 두세요. Shizuku가 켜져 있으면 bluedotOFF 업데이트 뒤에도 감시를 다시 시작해요.",SetupAction.SHIZUKU,"Shizuku로 연결")
             SetupStage.SHIZUKU_START->SetupPresentation(s,4,"Shizuku로 시작해요","Shizuku에서 bluedotOFF를 허용하면 백그라운드 감시를 시작해요. 시작하면 이 화면이 자동으로 다음 단계로 넘어가요.",SetupAction.NONE)
             SetupStage.UNSUPPORTED->if(f.supported&&f.paired)SetupPresentation(s,3,"휴대폰 업데이트로 내부 구조가 바뀌었어요",OS_CHANGED,SetupAction.NONE)
                 else SetupPresentation(s,3,"이 기기의 지원 여부를 확인할 수 없어요","Samsung One UI 9 이상에서 지원 여부를 확인할 수 있어요. 대상 앱의 설정은 변경하지 않았어요.",SetupAction.NONE)

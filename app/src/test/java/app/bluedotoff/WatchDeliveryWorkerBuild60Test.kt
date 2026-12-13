@@ -22,6 +22,7 @@ import app.bluedotoff.adb.WatchProtocol
 import app.bluedotoff.core.*
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -54,6 +55,12 @@ class WatchDeliveryWorkerBuild60Test {
         return try { p.writeNoException();p.block();Base64.encodeToString(p.marshall(),Base64.NO_WRAP) }
         finally { p.recycle() }
     }
+    /** Binder exception replies contain the exception header instead of a success header. */
+    private fun exceptionParcel(error:Exception):String {
+        val p=Parcel.obtain()
+        return try { p.writeException(error);Base64.encodeToString(p.marshall(),Base64.NO_WRAP) }
+        finally { p.recycle() }
+    }
 
     private inner class Helper(private val context:Application,private val targets:List<String>,private val signer:Signature):Binder() {
         val packageReads=mutableMapOf<String,Int>()
@@ -83,7 +90,7 @@ class WatchDeliveryWorkerBuild60Test {
                     val target=q.getString("package")
                     packageReads[target]=(packageReads[target]?:0)+1
                     method="getPackageInfo";descriptor="android.content.pm.IPackageManager"
-                    if(target in readFailures) bytes=parcel{writeException(IllegalStateException("fixture read failure"))}
+                    if(target in readFailures) bytes=exceptionParcel(IllegalStateException("fixture read failure"))
                     else bytes=parcel{writeTypedObject(packageInfo(target),0)}
                 }
                 "GET_UID_PEERS"->{val index=q.getInt("uid")-uid;require(index in targets.indices);val target=targets[index];method="getPackagesForUid";descriptor="android.content.pm.IPackageManager";bytes=parcel{writeStringArray(arrayOf(target))}}
@@ -155,11 +162,14 @@ class WatchDeliveryWorkerBuild60Test {
     private fun receive(helper:Helper,packet:Map<String,Long>,eligible:Set<String> = packet.keys)=WatchClient.receiveEvents(app,helper,packet,eligible)
     private fun drain() { worker().submit{}.get(8,TimeUnit.SECONDS) }
 
+    @Before fun clearJournalReplicas() { JournalTestFiles.clear(app) }
+
     @After fun cleanup() {
         drain()
         BackgroundWatch.set(app,false)
         WatchClient.stopNow(app)
         LifecycleEvents.widget=null;LifecycleEvents.listener=null
+        JournalTestFiles.clear(app)
     }
 
     @Test fun anEventGetsNoAckUntilTheRealWorkerReadsAndFinishesThatRevision() {
@@ -318,18 +328,21 @@ class WatchDeliveryWorkerBuild60Test {
         start(helper)
         val (entry,_)=targetEntry();addEntry(entry)
         val file=journalFile()
+        val mirror=File(file.path+".mirror")
         val original=file.readBytes()
+        val originalMirror=mirror.readBytes()
         val (_,release)=blockWorker()
         val revision=71L
         try {
             assertTrue(receive(helper,revision).checked.isEmpty())
             assertTrue(receive(helper,revision).failed.isEmpty())
             file.writeText("transient journal parse failure")
+            mirror.writeText("transient journal parse failure")
         } finally { release.countDown() }
         drain()
         assertEquals("journal admission failed before the device backend was consulted",0,helper.packageReads[packageName]?:0)
 
-        file.writeBytes(original)
+        file.writeBytes(original);mirror.writeBytes(originalMirror)
         val resumed=receive(helper,revision)
         assertTrue("a pre-read worker failure must leave this exact event available",resumed.checked.isEmpty()&&resumed.failed.isEmpty())
         drain()
@@ -345,14 +358,20 @@ class WatchDeliveryWorkerBuild60Test {
         start(helper)
         val (entry,_)=targetEntry();addEntry(entry)
         val file=journalFile()
-        val original=file.readBytes()
+        val mirror=File(file.path+".mirror")
+        val fence=File(file.path+".fence")
+        val saved=java.util.concurrent.atomic.AtomicReference<List<ByteArray>>()
         // The watch records its pass totals after the engine has returned. Introduce the fault
         // there so that the target's own reconciliation and durable journal writes stay healthy.
         val fault=java.util.concurrent.atomic.AtomicBoolean()
         val workerContext=object:ContextWrapper(app){
             override fun getApplicationContext():Context=this
             override fun getSharedPreferences(name:String,mode:Int):SharedPreferences {
-                if(name=="watch-diagnostics"&&fault.compareAndSet(false,true))file.writeText("post-check journal error")
+                if(name=="watch-diagnostics"&&fault.compareAndSet(false,true)){
+                    saved.set(listOf(file.readBytes(),mirror.readBytes(),fence.readBytes()))
+                    file.writeText("post-check journal error")
+                    mirror.writeText("post-check journal error")
+                }
                 return super.getSharedPreferences(name,mode)
             }
         }
@@ -361,7 +380,8 @@ class WatchDeliveryWorkerBuild60Test {
             assertTrue(WatchClient.receiveEvents(workerContext,helper,mapOf(packageName to revision),setOf(packageName)).checked.isEmpty())
             drain()
             assertTrue("the worker reached its post-check step",fault.get())
-        } finally { file.writeBytes(original) }
+        } finally { saved.get()?.let{file.writeBytes(it[0]);mirror.writeBytes(it[1]);fence.writeBytes(it[2])} }
+        assertTrue("restore the exact generation present at fault injection",runCatching{JournalStore(app).entries()}.isSuccess)
 
         assertTrue("the mock Android package read completed",(helper.packageReads[packageName]?:0)>0)
         assertEquals(0,helper.writeRequests)
@@ -491,11 +511,15 @@ class WatchDeliveryWorkerBuild60Test {
         val (e,_)=targetEntry()
         addEntry(e.copy(state=TargetState.FAILED_SAFE,retryHide=true,lastVerifiedTime=System.currentTimeMillis()))
         assertFalse("this represents a fresh ordinary app process",WatchClient.connected())
-        val file=journalFile();val bytes=file.readBytes()
+        val file=journalFile();val mirror=File(file.path+".mirror")
+        val bytes=file.readBytes();val mirrorBytes=mirror.readBytes()
         val first=try {
-            if(withReadFailure)file.writeText("one-time incomplete read in isolated app")
+            if(withReadFailure){
+                file.writeText("one-time incomplete read in isolated app")
+                mirror.writeText("one-time incomplete read in isolated app")
+            }
             runCatching{WatchClient.attach(app,helper,profile(id),app.applicationInfo.sourceDir,BuildConfig.VERSION_CODE.toLong())}
-        }finally{if(withReadFailure)file.writeBytes(bytes)}
+        }finally{if(withReadFailure){file.writeBytes(bytes);mirror.writeBytes(mirrorBytes)}}
         println("coldFixture wantedFault=$withReadFailure exception=${first.exceptionOrNull()?.javaClass?.simpleName} accepted=${first.getOrNull()} sameOwner=${WatchClient.owns(app,helper)}")
         assertEquals(withReadFailure,first.isFailure);assertTrue(WatchClient.owns(app,helper))
         repeat(11){

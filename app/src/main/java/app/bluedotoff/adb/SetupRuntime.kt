@@ -92,7 +92,8 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
         val controls=WirelessControls(context)
         controls.setConsent(true) // Only the explicit final-step action calls this.
         try {
-            WirelessWork.run(context,true,port,beforeDisable={ending=true},standalone=!pcStart,onCleanup={notice->
+            // Self-permission changes are deliberately forbidden on the resident helper.
+            WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=true,standalone=!pcStart,onCleanup={notice->
                 if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
             }){backend->if(!controls.granted)backend.grantSelfAutomaticPermission()}
             check(controls.granted)

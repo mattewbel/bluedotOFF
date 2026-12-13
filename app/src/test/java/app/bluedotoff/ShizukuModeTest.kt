@@ -26,6 +26,15 @@ class ShizukuModeTest {
     @After fun reset(){ForegroundState.stopped();BackgroundWatch.set(c,false);c.getSharedPreferences("ui-state",0).edit().clear().commit()}
     private fun installShizuku()=shadowOf(c.packageManager).installPackage(PackageInfo().apply{packageName=ShizukuStart.PACKAGE;applicationInfo=ApplicationInfo().apply{packageName=ShizukuStart.PACKAGE}})
 
+    /** 1.3.7 review: a silent helper in Shizuku mode is not fixed with Wi-Fi or a PC, so the guidance names Shizuku. */
+    @Test fun theUnresponsiveGuidanceFollowsTheMode(){
+        assertEquals(WatchClient.UNRESPONSIVE,WatchClient.unresponsive(null))
+        assertEquals(WatchClient.UNRESPONSIVE,WatchClient.unresponsive(c))
+        ShizukuStart.choose(c,true)
+        assertEquals(WatchClient.UNRESPONSIVE_SHIZUKU,WatchClient.unresponsive(c))
+        assertEquals(WatchClient.UNRESPONSIVE_SHIZUKU,app.bluedotoff.adb.UnresponsiveHelperException(WatchClient.unresponsive(c)).message)
+        assertEquals(WatchClient.UNRESPONSIVE,app.bluedotoff.adb.UnresponsiveHelperException().message)
+    }
     @Test fun choosingShizukuIsPcStartAndTheOfferIsAskedOnce(){
         assertFalse("Not offered without Shizuku",AndroidSetupRuntime(c).shizukuOffer)
         installShizuku()

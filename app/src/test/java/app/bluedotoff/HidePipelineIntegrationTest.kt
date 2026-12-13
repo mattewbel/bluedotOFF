@@ -17,7 +17,7 @@ import java.io.File
 class HidePipelineIntegrationTest {
     private val context get()=RuntimeEnvironment.getApplication()
     private val file get()=File(context.noBackupFilesDir,"original-bit-journal.json")
-    @Before fun clean(){file.delete();File(file.path+".new").delete()}
+    @Before fun clean(){JournalTestFiles.clear(context)}
     private class Device(val store:Journal,val count:Int=74) {
         var clock=0L;var active=true
         var disconnected=false
@@ -84,7 +84,7 @@ class HidePipelineIntegrationTest {
         assertTrue(store.transform{e->Reconcile.read(Reconcile.boot(e),device.snapshots[e.identity.packageName],device.firmware.key,"new-boot")})
         assertTrue(JournalStore(context).entries().all{it.state==TargetState.FAILED_SAFE})
         assertEquals(before,device.writes)
-        val root=org.json.JSONObject(file.readText());assertEquals(1,root.getInt("schema"))
+        val root=org.json.JSONObject(file.readText());assertEquals(3,root.getInt("schema"))
         assertEquals(BinderBackend.digest(root.getString("payload").toByteArray()),root.getString("checksum"))
     }
     @Test fun foregroundExitDrainPublishesOnlyStartedResultsAndPreservesSkippedApps() {
@@ -98,7 +98,12 @@ class HidePipelineIntegrationTest {
     }
     @Test fun corruptionDuringAdmissionKeepsPendingFileEvidenceAndBlocksLaterMutations() {
         val store=JournalStore(context);val device=Device(store,8)
-        device.onImmediate={file.writeText("{\"schema\":1,\"payload\":\"[]\",\"checksum\":\"bad\"}")}
+        device.onImmediate={
+            val corrupt="{\"schema\":3,\"lineage\":\"corrupt\",\"generation\":1,\"installation\":\"corrupt\",\"payload\":\"[]\",\"checksum\":\"bad\",\"integrity\":\"bad\"}"
+            file.writeText(corrupt)
+            File(file.path+".mirror").writeText(corrupt)
+            File(file.path+".fence").writeText(corrupt)
+        }
         val result=device.engine().userHideWindow(device.names,elapsed={device.clock})
         assertTrue(result.stopped);assertTrue(result.results.none{it.success});assertEquals(1,device.writes.size)
         assertTrue(runCatching{JournalStore(context).entries()}.isFailure)

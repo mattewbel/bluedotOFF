@@ -57,4 +57,26 @@ class ReapplyHistoryStoreTest {
         history.record(result("test.map"),ReapplySource.BACKGROUND,1000)
         assertTrue(history.entries().single().success)
     }
+
+    @Test fun fullHistoryReusesOnlyIdenticalBytesAndPreservesTiesAcrossWriters(){
+        val a=ReapplyHistoryStore(context)
+        val b=ReapplyHistoryStore(context)
+        repeat(200){a.record(result("test.item$it"),ReapplySource.MANUAL,it+1L)}
+        a.record(result("test.first"),ReapplySource.RESTART,230)
+        a.record(result("test.continued"),ReapplySource.RESTART,230)
+        b.record(result("test.foreign"),ReapplySource.BACKGROUND,230)
+        a.record(result("test.late"),ReapplySource.RESTART,10)
+        val top=listOf("test.foreign","test.continued","test.first")
+        assertEquals(top,b.entries().take(3).map{it.packageName})
+        val file=File(context.filesDir,"reapply-history.jsonl")
+        val stamp=file.lastModified()
+        val bytes=file.readText().replace("test.foreign","test.changed")
+        assertEquals(file.length(),bytes.toByteArray().size.toLong())
+        file.writeText(bytes);file.setLastModified(stamp)
+        a.record(result("test.more"),ReapplySource.RESTART,240)
+        assertEquals(listOf("test.more","test.changed","test.continued","test.first"),b.entries().take(4).map{it.packageName})
+        file.writeText("broken")
+        a.record(result("test.fresh"),ReapplySource.RESTART,250)
+        assertEquals(listOf("test.fresh"),b.entries().map{it.packageName})
+    }
 }

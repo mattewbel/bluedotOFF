@@ -27,7 +27,13 @@ abstract class BinderBackend(private val context: Context) : TargetPort {
         private const val PERMISSION = "android.permission.IPermissionManager"
         private const val OPS = "com.android.internal.app.IAppOpsService"
         fun ownership(pkg:String,uid:Int,peers:List<String>?,flags:Int,critical:Boolean,sharedUserId:String?)=UidOwnership(pkg,uid,peers,sharedUserId,flags and android.content.pm.ApplicationInfo.FLAG_PERSISTENT!=0,critical)
-        fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        private const val HEX="0123456789abcdef"
+        fun digest(bytes: ByteArray):String {
+            val digest=MessageDigest.getInstance("SHA-256").digest(bytes)
+            return buildString(digest.size*2) {
+                for(b in digest) { val v=b.toInt() and 255; append(HEX[v ushr 4]); append(HEX[v and 15]) }
+            }
+        }
         fun signers(info: PackageInfo) = info.signingInfo?.let { if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory }?.map { digest(it.toByteArray()) }?.sorted()
     }
     private val validationStart = SystemClock.elapsedRealtime()
@@ -142,7 +148,7 @@ abstract class BinderBackend(private val context: Context) : TargetPort {
         codes["$OPS:getOpsForPackage"]=code!!
     }
     private fun packageInfo(pkg: String, requestFlags: Long = (PackageManager.GET_PERMISSIONS or PackageManager.GET_SIGNING_CERTIFICATES).toLong()): PackageInfo? = transact("package", PM, "getPackageInfo", { it.writeString(pkg); it.writeLong(requestFlags); it.writeInt(0) }, { it.readTypedObject(PackageInfo.CREATOR) })
-    private fun packagesForUid(uid: Int): List<String> = transact("package", PM, "getPackagesForUid", { it.writeInt(uid) }, { it.createStringArray()?.sorted()?.toList() ?: error("묶음 앱 정보를 확인하지 못했어요.") })
+    private fun packagesForUid(uid: Int): List<String> = transact("package", PM, "getPackagesForUid", { it.writeInt(uid) }, { it.createStringArray()?.takeIf{names->names.isNotEmpty()}?.sorted()?.toList() ?: throw CurrentStateUnavailableException("묶음 앱 정보를 확인하지 못했어요.") })
     private fun flags(pkg: String, permission: String): Int = transact("permissionmgr", PERMISSION, "getPermissionFlags", { it.writeString(pkg); it.writeString(permission); it.writeString("default:0"); it.writeInt(0) }, { it.readInt() })
     private fun mode(pkg: String, uid: Int, op: Int): Int = transact("appops", OPS, "checkOperationRaw", { it.writeInt(op); it.writeInt(uid); it.writeString(pkg); it.writeString(null) }, { it.readInt() })
     override fun read(packageName: String): Snapshot = app.bluedotoff.Perf.time("read"){readOnce(packageName)}
@@ -150,9 +156,10 @@ abstract class BinderBackend(private val context: Context) : TargetPort {
         val firmware=compatibleFirmware()
         require(packageName.matches(Regex("[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*")))
         val info = packageInfo(packageName) ?: throw PackageManager.NameNotFoundException(packageName)
-        val app = info.applicationInfo ?: error("앱 정보 없음")
-        val signers = signers(info) ?: error("앱 정보를 읽지 못했어요.")
-        check(signers.isNotEmpty())
+        val app = info.applicationInfo ?: throw CurrentStateUnavailableException("앱 정보 없음")
+        val signers = signers(info)?.takeIf{it.isNotEmpty()} ?: throw CurrentStateUnavailableException("앱 정보를 읽지 못했어요.")
+        if(info.requestedPermissions!=null&&(info.requestedPermissionsFlags==null||info.requestedPermissionsFlags!!.size!=info.requestedPermissions!!.size))
+            throw CurrentStateUnavailableException("앱 권한 정보를 끝까지 읽지 못했어요.")
         fun declared(p: String) = info.requestedPermissions?.contains(p) == true
         fun grant(p: String): Boolean { val i = info.requestedPermissions?.indexOf(p) ?: -1; return i >= 0 && (info.requestedPermissionsFlags!![i] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0 }
         val identity = Identity(packageName, UidPolicy.userId(app.uid), app.uid, signers, info.firstInstallTime, info.longVersionCode, info.lastUpdateTime)

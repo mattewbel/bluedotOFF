@@ -90,7 +90,7 @@ class FinalReviewFixesTest {
         val notStopped:()->Boolean={checks++;if(checks==2)c.getSharedPreferences("ui-state",0).edit().putBoolean("autoReapply",false).commit();true}
         try{
             val service=org.robolectric.Robolectric.buildService(RestartRecoveryJob::class.java).create().get()
-            RestartRecoveryJob::class.java.declaredMethods.single{it.name=="recover"}.apply{isAccessible=true}.invoke(service,c,notStopped)
+            RestartRecoveryJob::class.java.declaredMethods.single{it.name=="recover"}.apply{isAccessible=true}.invoke(service,c,null,notStopped)
             assertTrue(checks>=2);assertEquals(0,server.requests)
             assertEquals(TargetState.NEEDS_REAPPLY_BOOT,JournalStore(c).entries().single().state)
         }finally{

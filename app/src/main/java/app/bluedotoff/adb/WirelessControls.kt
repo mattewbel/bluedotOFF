@@ -17,7 +17,7 @@ class WirelessControls(private val context:Context) {
     /** An original expiry is saved and not yet put back. */
     val expiryPending get()=prefs.contains("timeoutBefore")
     val wireless get()=Settings.Global.getInt(context.contentResolver,"adb_wifi_enabled",0)==1
-    fun setConsent(enabled:Boolean){if(!enabled)restorePairingExpiry();check(prefs.edit().putBoolean("enabled",enabled).commit())}
+    fun setConsent(enabled:Boolean){if(!enabled)restorePairingExpiry();check(prefs.edit().putBoolean("enabled",enabled).commit());if(!enabled)app.bluedotoff.WatchRecoveryJob.cancel(context)}
     /** Android forgets a wireless pairing 7 days after it was made, even while it is used every day (AdbDebuggingManager
      *  keeps the pairing time as its last connection; Fold7 2026-10-29: the watch could not start again after an update).
      *  With automatic management the app turns that expiry off. It applies to every authorised computer too; owner decision

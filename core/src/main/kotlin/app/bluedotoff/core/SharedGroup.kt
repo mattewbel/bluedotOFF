@@ -34,10 +34,17 @@ object SharedGroupPolicy {
 /** One fsynced group record per member, committed atomically before a single UID setter. */
 class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,private val now:()->Long,private val boot:()->String,
     private val wait:(Long)->Unit={Thread.sleep(it)},private val observe:(String,Snapshot,Boolean)->Unit={_,_,_->},
-    private val automaticReapply:AutomaticReapply?=null) {
+    private val automaticReapply:AutomaticReapply?=null,private val reviewed:List<ReviewedReapply.Request>?=null) {
     private fun durable(entries:List<Entry>){val saved=try{journal.commitGroup(entries)}catch(_:Exception){false};if(!saved)throw JournalPersistenceException()}
-    private class Started(val names:List<String>,val before:List<Snapshot>,val pending:List<Entry>,val original:Int,val wanted:Int,val hide:Boolean){var attempted=false}
+    private class Started(val names:List<String>,val before:List<Snapshot>,val pending:List<Entry>,val original:Int,val wanted:Int,val hide:Boolean){var attempted=false;var preflightComplete=false}
+    private fun requireReview(names:List<String>) {
+        reviewed?.let { requests ->
+            require(automaticReapply==null && names.distinct().size==names.size &&
+                requests.map{it.entry.identity.packageName}.sorted()==names.sorted())
+        }
+    }
     fun execute(packages:List<String>,hide:Boolean,canStart:()->Boolean):List<Entry> = synchronized(SafetyEngine.writeLock) {
+        requireReview(packages)
         val op=start(packages,hide)
         try {
             write(op,canStart)
@@ -51,7 +58,8 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
      *  [onResult] gets each started group once: its entries, or the exception the sequential call would throw
      *  (after [onResult] itself throws, the remaining results are not delivered and nothing new starts). */
     fun executeWindow(groups:List<List<String>>,hide:Boolean,canStart:()->Boolean,elapsed:()->Long={System.nanoTime()/1_000_000},
-        onResult:(List<String>,Result<List<Entry>>)->Unit):Unit = synchronized(SafetyEngine.writeLock) {
+        onResult:(List<String>,Result<List<Entry>>)->Unit):Boolean = synchronized(SafetyEngine.writeLock) {
+        requireReview(groups.flatten())
         class Waiting(val op:Started,var phase:Int,var due:Long)
         val waiting=mutableListOf<Waiting>()
         var cursor=0;var stopped=false;var storageFailed=false;var callbackFailed=false
@@ -87,6 +95,8 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
                 stopped=true;waiting.forEach{publish(it.op.names,if(storageFailed)Result.failure(JournalPersistenceException()) else runCatching{fail(it.op,e)})};waiting.clear()
             }
         }
+        // False closes the whole batch, including any new helper lease.
+        !storageFailed&&!callbackFailed
     }
     private fun start(packages:List<String>,hide:Boolean,inFlightUids:Set<Int> = emptySet()):Started {
         require(packages.distinct().size==packages.size)
@@ -99,7 +109,8 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
         val identities=before.map{it.identity}
         val all=journal.entries();val old=names.map{p->
             val registered=all.lastOrNull{it.identity.packageName==p&&it.identity.userId==0}
-            automaticReapply?.requireRegistered(p,registered)
+            if(registered?.managementExcluded==true)throw SafetyException("관리에서 제외한 앱이에요. 제외한 앱 목록에서 다시 관리하도록 바꿔 주세요.")
+            automaticReapply?.requireRegistered(p,registered,before.first{it.identity.packageName==p},fw.key)
             // B-10: same rule as single apps (SafetyEngine.prepare): a restored, unregistered record or an old install's record
             // does not block registering the group again; the fresh read is the original.
             registered?.takeUnless{!it.enabled&&(it.state==TargetState.INACTIVE_INSTALL||hide&&it.state==TargetState.NOT_APPLIED)}}
@@ -109,11 +120,17 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
             if(e.groupIdentities.map{it.packageName}!=names||e.groupIdentities.size!=identities.size||e.groupIdentities.zip(identities).any{(a,b)->!a.sameInstall(b)}||!e.identity.sameInstall(identities[i])||e.sharedUserId!=before[i].sharedUserId)throw OwnershipChangedException()
             if(e.state in setOf(TargetState.FAILED_ROLLBACK,TargetState.NEEDS_REVIEW,TargetState.SHARED_UID_CHANGED,TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE,TargetState.PENDING_SHOW))throw SafetyException("먼저 묶음 앱의 상태를 확인해야 해요.")
         }
+        reviewed?.let { requests ->
+            val expected=requests.filter{it.entry.identity.packageName in names}.sortedBy{it.entry.identity.packageName}
+            if(!hide||automaticReapply!=null||expected.map{it.entry}!=old||expected.map{it.entry.identity.packageName}!=names||
+                expected.zip(before).any{(r,s)->fw.key!=r.firmware||ReviewedReapply.blocked(r.entry,s,fw.key)!=null||!r.snapshot.invariantEquals(s,r.snapshot.bit)})
+                throw SafetyException("확인한 뒤 앱 상태나 기록이 바뀌었어요. 다시 확인해 주세요.")
+        }
         val originals=old.filterNotNull().map{it.originalBit}.distinct()
         if(originals.size>1)throw SafetyException("묶음 앱끼리 원래 상태 기록이 달라서 바꾸지 않았어요.")
         val original=originals.firstOrNull()?:before.first().bit
         val wanted=if(hide)0 else original
-        val pending=before.mapIndexed{i,s->Entry(s.identity,s.label,original,true,if(hide)TargetState.PENDING_HIDE else TargetState.PENDING_RESTORE,now(),fw.key,boot(),old[i]?.changedByUs?:false,invariantDigest=s.invariantDigest(),sharedUserId=s.sharedUserId,groupIdentities=identities,restoreRequested=!hide)}
+        val pending=before.mapIndexed{i,s->Entry(s.identity,s.label,original,true,if(hide)TargetState.PENDING_HIDE else TargetState.PENDING_RESTORE,now(),fw.key,boot(),old[i]?.changedByUs?:false,invariantDigest=s.invariantDigest(),sharedUserId=s.sharedUserId,groupIdentities=identities,restoreRequested=!hide,managementRevision=all.lastOrNull{it.identity.packageName==s.identity.packageName&&it.identity.userId==0}?.managementRevision?:0)}
         durable(pending)
         return Started(names,before,pending,original,wanted,hide)
     }
@@ -123,6 +140,7 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
         if(!SharedGroupPolicy.ownership(op.before,preflight))throw OwnershipChangedException()
         if(!SharedGroupPolicy.same(op.before,preflight,op.before.first().bit))throw SafetyException("바꾸기 직전에 묶음 앱 상태가 바뀌어서 멈췄어요.")
         if(!canStart())throw SafetyException("화면을 떠나서 묶음 앱은 바꾸지 않았어요.")
+        op.preflightComplete=true
         if(op.before.first().bit!=op.wanted){op.attempted=true;port.writeFineGroupChecked(preflight,op.wanted)}
     }
     private fun check(op:Started,phase:String) {
@@ -137,6 +155,11 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
     }
     private fun fail(op:Started,e:Exception):List<Entry> {
         if(e is JournalPersistenceException)throw e
+        if(reviewed!=null&&!op.preflightComplete){
+            val original=reviewed.filter{it.entry.identity.packageName in op.names}.map{it.entry}
+            durable(if(e is OwnershipChangedException)original.map{it.copy(state=TargetState.NEEDS_REVIEW,error=e.message.orEmpty())} else original)
+            throw e
+        }
         val names=op.names;val before=op.before;val original=op.original
         var changed=e is OwnershipChangedException
         val restored=if(!op.attempted)true else try{
@@ -161,7 +184,7 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
         val names=packages.sorted()
         val records=names.map{p->journal.entries().lastOrNull{it.identity.packageName==p&&it.identity.userId==0}}
         val pendingStates=setOf(TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE)
-        if(records.any{it==null||it.state !in pendingStates})return records.filterNotNull()
+        if(records.any{it==null||it.managementExcluded||it.state !in pendingStates})return records.filterNotNull()
         val pending=records.filterNotNull()
         val fw=port.compatibleFirmware()
         val current=names.map(port::read);current.forEach{observe("before",it,false)}

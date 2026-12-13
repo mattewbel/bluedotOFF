@@ -83,7 +83,7 @@ class WatchEngineTest {
             }
         }
         fun run(names:Set<String> = setOf(id.packageName),boot:String="boot",canStart:()->Boolean={!cancel})=
-            WatchEngine(port,store,{300},{boot},wait={ms->waits+=ms;if(resets>0&&ms<5_000){snapshot=snapshot.copy(fineFlags=base.fineFlags,lastLocationAccess=ms);resets--}},observe={phase,_,_->phases+=phase},onSkip={_,reason->skips+=reason})
+            WatchEngine(port,store,{300},{boot},wait={ms->waits+=ms;if(resets>0&&ms==500L){snapshot=snapshot.copy(fineFlags=base.fineFlags,lastLocationAccess=ms);resets--}},observe={phase,_,_->phases+=phase},onSkip={_,reason->skips+=reason})
                 .reapply(names,canStart,detected::add,results::add)
     }
     @Test fun realResetUsesDurableRecordAndExistingThreeChecks(){val r=Rig();r.run();assertEquals(listOf(0),r.writes);assertEquals(listOf(500L,1000L),r.waits);assertTrue(r.phases.containsAll(listOf("preflight","immediate","settled_500ms","settled_1500ms")));assertEquals(256,r.store.values.single().originalBit);assertTrue(r.results.single().success)}
@@ -148,7 +148,89 @@ class WatchEngineTest {
     @Test fun failedDurableCommitCannotReachSetter(){val r=Rig();r.store.durable=false;r.run();assertTrue(r.writes.isEmpty());assertFalse(r.results.single().success)}
     @Test fun verificationFailureRollsBackAndDoesNotReportSuccess(){val r=Rig();r.resets=WatchEngine.RETRIES+1;r.run();assertFalse(r.results.single().success);assertEquals(base.fineFlags,r.snapshot.fineFlags);assertEquals(TargetState.FAILED_SAFE,r.store.values.single().state);assertEquals(List(WatchEngine.RETRIES+1){0},r.writes)}
     /** Toss, 2026-10-18: Android reset the flag once more during the checks right after an update. Retried, not locked. */
-    @Test fun androidResetDuringChecksIsRetried(){val r=Rig();r.resets=1;r.run();assertEquals(listOf(0,0),r.writes);assertTrue(r.waits.contains(5_000L));assertTrue(r.results.single().success);assertEquals(TargetState.APPLIED,r.store.values.single().state);assertEquals(256,r.store.values.single().originalBit)}
+    @Test fun androidResetDuringChecksIsRetried(){val r=Rig();r.resets=1;r.run();assertEquals(listOf(0,0),r.writes);assertEquals(listOf(500L,750L,500L,1000L),r.waits);assertTrue(r.results.single().success);assertEquals(TargetState.APPLIED,r.store.values.single().state);assertEquals(256,r.store.values.single().originalBit)}
+    @Test fun secondReturnAt1314msDoesNotSkipAnyVerification(){
+        val r=Rig()
+        var now=0L
+        val startTimes=mutableListOf<Long>()
+        val evidence=mutableListOf<WatchEngine.RetrySummary>()
+        val port=object:TargetPort by r.port {
+            override fun writeFineBitChecked(expected:Snapshot,wanted:Int){
+                startTimes+=now
+                r.port.writeFineBitChecked(expected,wanted)
+            }
+        }
+        WatchEngine(port,r.store,{300L+now},{"boot"},wait={ms->
+            r.waits+=ms
+            if(1314L in (now+1)..(now+ms))r.snapshot=base
+            now+=ms
+        },observe={phase,_,_->r.phases+=phase},onVerificationRetry=evidence::add)
+            .reapply(setOf(id.packageName),{true},{},r.results::add)
+        assertTrue(r.results.single().success)
+        assertEquals(listOf(0L,2250L),startTimes)
+        assertEquals(listOf(500L,1000L,750L,500L,1000L),r.waits)
+        assertEquals(3750L,now)
+        for(phase in listOf("immediate","settled_500ms","settled_1500ms"))
+            assertEquals(2,r.phases.count{it==phase})
+        assertEquals(WatchEngine.RetrySummary(1,750,1,true),evidence.single())
+        assertEquals(256,r.store.values.single().originalBit)
+    }
+    @Test fun persistentReturnsKeepFiveAttemptsAndNormalSubsequentWaits(){
+        val r=Rig()
+        r.resets=10
+        r.run()
+        assertEquals(6,r.writes.size)
+        assertEquals(listOf(750L,5000L,5000L,5000L,5000L),r.waits.filter{it!=500L})
+        assertFalse(r.results.single().success)
+    }
+    @Test fun shortWaitStillHonorsStopChangeAndCommitFailure(){
+        for(reason in listOf("stop","other","storage","replaced")){
+            val r=Rig()
+            var active=true
+            val summaries=mutableListOf<WatchEngine.RetrySummary>()
+            WatchEngine(r.port,r.store,{300},{"boot"},wait={ms->
+                if(ms==500L)r.snapshot=base
+                if(ms==750L)when(reason){
+                    "stop"->active=false
+                    "other"->r.snapshot=base.copy(coarseFlags=0x200)
+                    "storage"->r.store.durable=false
+                    "replaced"->r.snapshot=base.copy(identity=id.copy(firstInstallTime=101))
+                }
+            },onVerificationRetry=summaries::add).reapply(setOf(id.packageName),{active},{},r.results::add)
+            assertEquals(listOf(0),r.writes)
+            assertFalse(r.results.single().success)
+            assertEquals(WatchEngine.RetrySummary(1,750,0,false),summaries.single())
+        }
+    }
+    @Test fun verificationReadFailureDoesNotGetAnAcceleratedRetry(){
+        val r=Rig()
+        var fail=false
+        val port=object:TargetPort by r.port {
+            override fun read(packageName:String):Snapshot{
+                if(fail){fail=false;throw SafetyException("read failed during verification")}
+                return r.port.read(packageName)
+            }
+        }
+        WatchEngine(port,r.store,{300},{"boot"},wait={ms->
+            if(r.waits.isEmpty())fail=true
+            r.waits+=ms
+        }).reapply(setOf(id.packageName),{true},{},r.results::add)
+        assertEquals(500L,r.waits.first())
+        assertFalse(750L in r.waits)
+        assertEquals(256,r.store.values.single().originalBit)
+    }
+    @Test fun diagnosticsAreOptionalAndCannotFailASuccessfulRetry(){
+        val r=Rig()
+        var emitted=0
+        WatchEngine(r.port,r.store,{300},{"boot"},wait={ms->
+            if(ms==500L && r.writes.size==1)r.snapshot=base
+        },onVerificationRetry={emitted++;error("unavailable")})
+            .reapply(setOf(id.packageName),{true},{},r.results::add)
+        assertEquals(1,emitted)
+        assertTrue(r.results.single().success)
+        assertEquals(listOf(0,0),r.writes)
+    }
+
     @Test fun otherChangeDuringChecksStaysLocked(){val r=Rig();var once=true
         WatchEngine(r.port,r.store,{300},{"boot"},wait={if(once){r.snapshot=r.snapshot.copy(fineFlags=base.fineFlags,coarseFlags=0x200);once=false}}).reapply(setOf(id.packageName),{true},{},r.results::add)
         assertEquals(listOf(0),r.writes);assertFalse(r.results.single().success);assertNotEquals(TargetState.APPLIED,r.store.values.single().state)}
@@ -214,7 +296,7 @@ class WatchEngineTest {
             override fun writeFineBit(packageName:String,originalBit:Int):Unit=error("must be a group write")
             override fun writeFineGroupChecked(expected:List<Snapshot>,wanted:Int){writes++;current.replaceAll{_,s->s.copy(fineFlags=(s.fineFlags and 256.inv()) or wanted)}}
         }
-        WatchEngine(port,store,{300},{"boot"},wait={ms->if(left>0&&ms<5_000){current.putAll(start);left--}}).reapply(setOf(id.packageName),{true},{},results::add)
+        WatchEngine(port,store,{300},{"boot"},wait={ms->if(left>0&&ms==500L){current.putAll(start);left--}}).reapply(setOf(id.packageName),{true},{},results::add)
         return writes to results
     }
     @Test fun groupResetDuringChecksIsRetriedToo(){

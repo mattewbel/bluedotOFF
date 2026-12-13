@@ -29,6 +29,10 @@ class ColdWatchNotice74Test {
     private val prefs get()=c.getSharedPreferences("ui-state",0)
     private val manager get()=c.getSystemService(NotificationManager::class.java)
     private fun step(ms:Long)=shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(ms))
+    private fun drainWorker() {
+        val worker=WatchClient::class.java.getDeclaredField("worker").apply{isAccessible=true}.get(WatchClient) as java.util.concurrent.ExecutorService
+        worker.submit{}.get(8,java.util.concurrent.TimeUnit.SECONDS)
+    }
 
     private fun cold(savedWatch:Boolean=true) {
         c.applicationInfo.sourceDir="/data/app/cold74/base.apk"
@@ -71,6 +75,7 @@ class ColdWatchNotice74Test {
     }
 
     @After fun clean() {
+        drainWorker()
         WatchUsbReadSequence.set()
         BackgroundWatch.set(c,false)
         WatchClient.stopNow(c)
@@ -113,6 +118,8 @@ class ColdWatchNotice74Test {
         WatchUsbReadSequence.set()
         Settings.Global.putInt(c.contentResolver,Settings.Global.ADB_ENABLED,0)
         step(75_000)
+        // The observer queues the stop on a real worker; advancing the main clock does not join it.
+        drainWorker()
         assertEquals("USB_DEBUGGING_OFF",prefs.getString("watchStopNotified",null))
         assertTrue(notice())
     }

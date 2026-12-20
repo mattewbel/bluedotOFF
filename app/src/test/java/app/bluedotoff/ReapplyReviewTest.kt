@@ -297,7 +297,7 @@ class ReapplyReviewTest {
         assertTrue(port.writes.isNotEmpty())
         val attempted=result.results.single{it.packageName==ordinaryPkg}
         assertFalse(attempted.success)
-        assertEquals("작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요.",attempted.error)
+        assertEquals("작업 결과를 아직 확인하지 못했어요. 앱 목록에서 다시 확인해 주세요.",attempted.error)
         assertTrue(result.error.isNotBlank())
     }
 

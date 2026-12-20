@@ -105,7 +105,7 @@ internal object ReapplyReview {
         }catch(error:Exception){if(failure.isBlank())failure=error.message?:UiText.GENERIC_ERROR}
         val done=results.map{it.packageName}.toSet()
         if(done.size<selected.size&&failure.isBlank())failure="작업을 멈췄어요."
-        results+=(selected-done).map{BatchResult(it,error=if(it in wrote||it in unsettledWindow)"작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요." else "작업을 멈춰서 이 앱은 바꾸지 않았어요.")}
+        results+=(selected-done).map{BatchResult(it,error=if(it in wrote||it in unsettledWindow)"작업 결과를 아직 확인하지 못했어요. 앱 목록에서 다시 확인해 주세요." else "작업을 멈춰서 이 앱은 바꾸지 않았어요.")}
         val latest=try{journal.entries()}catch(_:Exception){if(failure.isBlank())failure="작업 뒤 복원 기록을 확인하지 못했어요. 다시 확인해 주세요.";emptyList()}
         runCatching{ReapplyNotification.clear(app)}
         val succeeded=results.filter{it.success}.map{it.packageName}.toSet()

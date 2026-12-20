@@ -43,8 +43,8 @@ class ScopeDialogsTest {
         compose.onNodeWithText("공유 앱과 핵심 시스템 앱도 목록에 보여줘요.",substring=true).assertIsDisplayed()
         compose.onNodeWithText("위험도",substring=true).assertDoesNotExist()
         compose.onNodeWithText("3단계").assertDoesNotExist()
-        compose.onAllNodesWithText("일반 적용").onFirst().performClick()
-        compose.onNodeWithText("날씨나 지도처럼 표시를 따로 바꿀 수 있는 앱을 보여줘요.",substring=true).assertIsDisplayed()
+        compose.onAllNodesWithText("일반 앱").onFirst().performClick()
+        compose.onNodeWithText("위치 설정을 따로 쓰는 앱만 선택해요. 조건을 통과한 기본 설치 앱도 포함해요.",substring=true).assertIsDisplayed()
         compose.onNodeWithText("위험도",substring=true).assertDoesNotExist()
         compose.onNodeWithText("다음").assertIsDisplayed();Assert.assertNull(chosen)
         screenshot("84-scope-choice-ko")
@@ -63,7 +63,7 @@ class ScopeDialogsTest {
     }
     @Test @Config(qualifiers="en-rUS-w412dp-h915dp-night-xxhdpi") fun darkEnglishUsesTwoOptionsWithoutARiskLevel(){
         dialog=ScopeDialogs.choose(controller.get(),ApplicationScope.ALL,tint=0f){}
-        compose.onNodeWithText("Standard mode").assertIsDisplayed();compose.onAllNodesWithText("All apps mode").onFirst().assertIsDisplayed();compose.onNodeWithText("Level 3").assertDoesNotExist()
+        compose.onNodeWithText("Regular apps").assertIsDisplayed();compose.onAllNodesWithText("Include system apps").onFirst().assertIsDisplayed();compose.onNodeWithText("Level 3").assertDoesNotExist()
         compose.onNodeWithText("risk",substring=true,ignoreCase=true).assertDoesNotExist();compose.onNodeWithText("Next").assertIsDisplayed()
         screenshot("84-scope-choice-en-dark")
     }

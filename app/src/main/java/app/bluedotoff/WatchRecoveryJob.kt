@@ -55,6 +55,7 @@ class WatchRecoveryJob : JobService() {
             // Retire all old work when this admission is ineligible, outside the recovery lock.
             val route = mode(c) ?: run { cancel(c); return }
             synchronized(lock) {
+            WatchRecheck.cancel(c)
             val boot = BootSession.current(c)
             val p = prefs(c)
             val token = java.util.UUID.randomUUID().toString()
@@ -87,6 +88,7 @@ class WatchRecoveryJob : JobService() {
             if (!accepted) prefs(c).edit().putString("outcome", "schedule refused").commit()
         }
         internal fun attached(c: Context) = synchronized(lock) {
+            WatchRecheck.cancel(c, connected = true)
             val e = episode(c)
             if(e != null) finish(c, e.token, if(e.boot == BootSession.current(c)) "connected" else "cancelled")
             else if(prefs(c).getString("deathBoot", null) == BootSession.current(c))
@@ -99,10 +101,20 @@ class WatchRecoveryJob : JobService() {
             synchronized(lock) { episode(c)?.let { finish(c, it.token, "cancelled") } }
         }
         private fun finish(c: Context, token: String, outcome: String) = synchronized(lock) {
-            if (episode(c)?.token != token) return
+            val e = episode(c)?.takeIf { it.token == token } ?: return
+            val timedOut = outcome == "cancelled" && SystemClock.elapsedRealtime() - e.created > LIFETIME
+            val limited = outcome == "limit reached"
+            val block = if (limited) automaticBlock(c, record = false) else null
+            if (block != null) WatchEvidence.blocked(c, "AUTO_RECOVERY_PAUSED", block)
             // Keep the hourly launch history even after success: repeated short-lived helpers must be bounded.
-            if (prefs(c).edit().remove("token").putString("outcome", outcome).commit())
-                runCatching { c.getSystemService(JobScheduler::class.java).cancel(ID) }
+            if (!prefs(c).edit().remove("token").putString("outcome", outcome).commit()) return
+            runCatching { c.getSystemService(JobScheduler::class.java).cancel(ID) }
+            if ((!limited && !timedOut) || e.boot != BootSession.current(c) || e.mode != mode(c)) return
+            val arm = WatchSafetyNetJob.arm(c)?.takeIf { WatchSafetyNetJob.wanted(c,it.token) } ?: return
+            // Calculate again *after* retirement, including the stricter unconfirmed windows.
+            val next = automaticBlock(c, record = false)
+            if (next != null && next.untilElapsed == null) return
+            WatchRecheck.schedule(c, arm, next?.untilElapsed)
         }
         internal fun wanted(c: Context, token: String): Boolean = synchronized(lock) {
             episode(c)?.let { it.token == token && valid(c, it) } == true
@@ -118,9 +130,11 @@ class WatchRecoveryJob : JobService() {
         /** SPECIAL BUILD: shared by ALL automatic starters, including unconfirmed contact, Shizuku and boot.
          * Called once per actual start, after single-flight/cooldown and before opening a transport.
          * Persist BEFORE starting so losing the app process cannot erase a consumed attempt. */
+        // Lock-free preference read, including from WatchRecheck.claim. Never take the recovery lock there.
+        internal fun charged(c: Context, key: String) = prefs(c).getString("chargedOnce", null) == key
         internal fun canAutomaticStart(c: Context): Boolean = automaticBlock(c, record = false) == null
         internal fun admitAutomaticStart(c: Context): Boolean = automaticBlock(c, record = true) == null
-        internal fun automaticBlock(c: Context, record: Boolean): Block? = synchronized(lock) {
+        internal fun automaticBlock(c: Context, record: Boolean, safetyToken: String? = null, once: String? = null): Block? = synchronized(lock) {
             val p = prefs(c)
             if (mode(c) == null || !WatchClient.transportEnabled(c)) return Block(Reason.INELIGIBLE)
             val now = SystemClock.elapsedRealtime()
@@ -129,7 +143,12 @@ class WatchRecoveryJob : JobService() {
             val e = episode(c)?.let {
                 if (valid(c, it)) it else { if (record) finish(c, it.token, "cancelled"); null }
             }
-            val unconfirmed = e == null && WatchSafetyNetJob.arm(c)?.let { WatchSafetyNetJob.wanted(c, it.token) } == true
+            val arm = WatchSafetyNetJob.arm(c)
+            val unconfirmed = e == null && arm != null && WatchSafetyNetJob.wanted(c, arm.token)
+            // A safety check must never inherit a newer confirmed episode or a replaced arm.
+            if (once != null && (safetyToken == null || charged(c, once))) return Block(Reason.INELIGIBLE)
+            if (safetyToken != null && (!unconfirmed || arm?.token != safetyToken || WatchClient.connected() ||
+                    (once != null && !WatchRecheck.current(c, once)))) return Block(Reason.INELIGIBLE)
             val safetyTimes = if (p.getString("historyBoot", null) == BootSession.current(c))
                 p.getString("safetyStarts", "").orEmpty().split(',').mapNotNull(String::toLongOrNull).filter { now - it in 0 until DAY }
                 else emptyList()
@@ -153,6 +172,7 @@ class WatchRecoveryJob : JobService() {
             if (block != null || !record) return block
             val saved = p.edit().putString("historyBoot", BootSession.current(c)).putString("starts", (daily + now).joinToString(","))
                 .putString("safetyStarts", (if (unconfirmed) safetyTimes + now else safetyTimes).joinToString(","))
+                .apply { if (once != null) putString("chargedOnce", once) }
                 .apply { if (e != null) putInt("tries", e.tries + 1).putString("outcome", "starting") }.commit()
             if (saved) null else Block(Reason.STORAGE)
         }
@@ -168,7 +188,7 @@ class WatchRecoveryJob : JobService() {
             val p = prefs(c)
             val outcome = p.getString("outcome", null) ?: return "Automatic watch recovery: no confirmed-death recovery recorded."
             val allowed = setOf("scheduled", "schedule refused", "starting", "connected", "cancelled", "limit reached", "starter unavailable")
-            val status = if(outcome == "connected") "reconnected (start source not recorded)" else outcome.takeIf { it in allowed } ?: "unknown"
+            val status = if(outcome == "connected") "reconnected (see individual start attempts for recorded sources)" else outcome.takeIf { it in allowed } ?: "unknown"
             "Last confirmed-death recovery: $status" +
                 (if (p.getString("boot", null) == BootSession.current(c)) " (this boot); " else " (previous boot); ") +
                 "all automatic start attempts in current boot/hour ${history(c, SystemClock.elapsedRealtime()).size}/$MAX_STARTS; " +
@@ -189,6 +209,15 @@ class WatchRecoveryJob : JobService() {
             if (e.tries >= MAX_STARTS || times.size >= MAX_STARTS) { finish(c, token, "limit reached"); return false }
             // Retain the bounded request while USB is UNKNOWN; no transport or quota is used.
             if (!WatchClient.transportEnabled(c)) return wanted()
+            val day = automaticBlock(c, false)?.takeIf { it.reason == Reason.DAY }
+            if (day != null) {
+                if ((day.untilElapsed ?: Long.MAX_VALUE) <= e.created + LIFETIME) {
+                    WatchEvidence.blocked(c, "AUTO_RECOVERY_PAUSED", day)
+                    return wanted()
+                }
+                finish(c, token, "limit reached")
+                return false
+            }
             if (BatchRuntime.state.value.busy || SystemClock.elapsedRealtime() < nextStart(times)) return true
             if (e.mode == "shizuku") {
                 when (ShizukuStart.state(c)) {
@@ -199,7 +228,7 @@ class WatchRecoveryJob : JobService() {
                     else -> { finish(c, token, "starter unavailable"); return false }
                 }
             }
-            WatchClient.ensureStarted(c, afterRestart = true, stillWanted = ::wanted)
+            WatchClient.ensureStarted(c, afterRestart = true, origin = WatchEvidence.Origin.DEATH, stillWanted = ::wanted)
             if (!wanted()) return false
             if (WatchClient.available(c)) { finish(c, token, "connected"); return false }
             if ((episode(c)?.tries ?: 0) >= MAX_STARTS || synchronized(lock) { history(c, SystemClock.elapsedRealtime()).size } >= MAX_STARTS) {

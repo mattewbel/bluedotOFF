@@ -20,10 +20,19 @@ android {
     compileSdk = 37
     compileSdkMinor = 0
     ndkVersion = "27.2.12479018"
-    defaultConfig { applicationId = "app.bluedotoff"; minSdk = 30; targetSdk = 37; versionCode = 113; versionName = "1.4.0" }
+    defaultConfig { applicationId = "app.bluedotoff"; minSdk = 30; targetSdk = 37; versionCode = 135; versionName = "2.0.0" }
     flavorDimensions += "transport"
     productFlavors {
-        create("local") { dimension = "transport" }
+        create("local") {
+            dimension = "transport"
+            // Refuse to package a broken support link in the GitHub edition, even on assemble alone.
+            val koFiHandle = "bluedotoff"
+            require(koFiHandle.matches(Regex("[a-zA-Z0-9_]{1,40}"))) {
+                "The GitHub edition needs a valid Ko-fi handle."
+            }
+            buildConfigField("boolean", "COFFEE_SUPPORT", "true")
+            buildConfigField("String", "KO_FI_HANDLE", "\"$koFiHandle\"")
+        }
     }
     defaultConfig {
         buildConfigField("boolean", "LOCAL_WRITES_ENABLED", "true")

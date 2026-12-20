@@ -1,176 +1,148 @@
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
+라이선스
+License
 
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+공식 프로젝트 / Official project
+https://github.com/mattewbel/bluedotOFF
 
-1. Definitions.
+한국어 원문
 
-   "License" shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
+1. 적용 범위
 
-   "Licensor" shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
+이 조건은 이 라이선스와 함께 제공된 bluedotOFF의 코드, 앱, 문서와
+디자인 중 해당 저작권자가 이 조건으로 이용을 허락할 권한을 가진 부분에
+적용됩니다. 아래에서 이 부분을 ‘대상 저작물’이라고 합니다.
 
-   "Legal Entity" shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   "control" means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
+기존에 받은 이용 허락은 그대로 유지됩니다. 특히 1.4.0 등 Apache License
+2.0으로 제공된 코드와 그 버전에 대해 이미 부여된 권리는 제한되지 않습니다.
+외부 구성 요소에는 각각의 라이선스가 적용됩니다. 해당 고지와 기존 Apache
+License 2.0 전문은 소스의 app/src/main/assets/licenses/ 및 공식 APK의
+assets/licenses/에 있습니다.
 
-   "You" (or "Your") shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
+2. 허용하는 이용
 
-   "Source" form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
+각 저작권자는 아래 조건에 따라 전 세계에서 무상으로 다음 활동을 할 수
+있는 비독점적 권리를 부여합니다.
 
-   "Object" form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
+- 개인이 비상업적 목적으로 앱을 설치하고 사용하거나 소스를 열람, 복사,
+  수정하고 직접 빌드하여 본인만 사용하는 행위
+- 공식 프로젝트가 배포한 서명된 APK 또는 공식 소스의 완전한 사본을
+  변경 없이 비상업적으로 무료 공유하는 행위. 이 라이선스와 모든 저작권
+  및 외부 구성 요소 고지를 그대로 보존해야 합니다.
 
-   "Work" shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
+공식 다운로드 링크는 자유롭게 소개할 수 있습니다.
 
-   "Derivative Works" shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
+3. 공식 프로젝트에 기여하기
 
-   "Contribution" shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, "submitted"
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as "Not a Contribution."
+공식 프로젝트에 비상업적으로 버그 수정, 번역, 문서 또는 그 밖의 개선을
+제안하거나 검토할 때에는 별도 허락 없이 필요한 소스와 문서를 수정하고
+공유할 수 있습니다. 여기에는 공식 저장소의 이슈, 변경 제안(풀 리퀘스트),
+그 과정에 필요한 공개 포크와 브랜치에서의 작업이 포함됩니다. 검토와
+시험을 위해 직접 빌드할 수 있습니다. 이 예외는 수정 소스를 별도 프로젝트로
+배포하거나 비공식 APK 등 빌드 결과물을 공유하는 데에는 적용되지 않습니다.
 
-   "Contributor" shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
+기여자가 공식 프로젝트에 반영할 목적으로 제출한 내용의 저작권은 기존
+권리자에게 남습니다. 기여자는 제출할 권한이 있는 내용만 제출하며, 공식
+프로젝트 관리자가 해당 기여를 복사, 시험, 수정하고 공식 소스, 앱과 문서에
+포함하여 이 라이선스에 따라 배포할 수 있도록 비독점적으로 무상 허락합니다.
 
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
+4. 별도 허락이 필요한 이용
 
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
+다음 행위에는 해당 저작권자의 사전 서면 허락이 필요합니다.
 
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
+- 대상 저작물의 상업적 이용. 예를 들어 유료 판매, 유료 제품이나 서비스에
+  포함하는 행위, 앱에 광고나 결제를 붙여 수익을 얻는 행위가 포함됩니다.
+- 수정한 앱이나 소스, 대상 저작물을 포함하는 파생물, 비공식 빌드 또는
+  재서명한 APK를 다른 사람에게 제공하거나 공개하는 행위. 제3조에서
+  허용한 기여 활동은 제외합니다. 이 제한은 무료 배포,
+  이름이나 아이콘만 바꾼 경우, 소스까지 공개하는 경우에도 적용됩니다.
 
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
+공식 프로젝트의 이름이나 로고로 공식 배포 또는 후원을 받는 것처럼
+표시할 권리는 부여하지 않습니다. 명시적으로 허락하지 않은 권리는
+각 권리자에게 있습니다.
 
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
+5. 다른 권리와 책임
 
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
+이 조건은 법률상 허락 없이 할 수 있는 행위나 GitHub 이용약관에 따라
+서비스 안에서 공개 저장소를 열람하고 포크할 수 있는 권리를 제한하지
+않습니다. 별도의 이용 허락이 있으면 그 범위에서 해당 허락을 따릅니다.
 
-   (d) If the Work includes a "NOTICE" text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
+법이 허용하는 범위에서 대상 저작물은 보증 없이 있는 그대로 제공되며
+권리자는 그 이용으로 발생한 손해에 대해 책임을 지지 않습니다.
 
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
+아래 영문은 이해를 돕기 위한 번역입니다. 해석이 다르면 한국어 원문을
+따릅니다.
 
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
+English translation
 
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
+1. Scope
 
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
+These terms cover the parts of the bluedotOFF code, application,
+documentation and designs supplied with this license that the respective
+copyright holders have authority to license on these terms (the
+"Covered Work").
 
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
+Existing grants remain in effect. In particular, these terms do not limit
+rights already granted under the Apache License 2.0 in code or releases
+such as 1.4.0. Third-party components retain their own licenses. Notices
+and the previous Apache License 2.0 text are in app/src/main/assets/licenses/
+in the source and assets/licenses/ in the official APK.
 
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
+2. Permissions
 
-END OF TERMS AND CONDITIONS
+Each copyright holder grants you a worldwide, royalty-free, nonexclusive
+license for the following activities subject to these terms.
+
+- As an individual, install and use the app and read, copy, modify and
+  build the source for your own private, noncommercial use.
+- Share the official signed APK or a complete copy of the official source
+  unchanged, free of charge and for noncommercial purposes. Preserve this
+  license and all copyright and third-party notices.
+
+You may freely share the official download link.
+
+3. Contributions to the official project
+
+You may modify and share source and documentation as needed to propose or
+review bug fixes, translations, documentation or other improvements to the
+official project for noncommercial purposes without separate permission.
+This includes issues and pull requests in the official repository and
+public forks and branches needed for that work. You may build locally for
+review and testing. This exception does not cover distributing modified
+source as a separate project or sharing unofficial APKs or other builds.
+
+Copyright in contributions intentionally submitted for inclusion in the
+official project stays with the respective rights holders. Submit only
+material you have authority to contribute. You grant the official project
+maintainers a nonexclusive, royalty-free right to copy, test, modify and
+include your contributions in the official source, app and documentation
+and distribute them as part of the project under this license.
+
+4. Separate permission
+
+The activities below require prior written permission from the relevant
+copyright holders.
+
+- Commercial use of the Covered Work, such as sales, bundling it with a
+  paid product or service, or monetizing the app through ads or in-app
+  payments.
+- Except as permitted by section 3, providing to others or publishing a
+  modified app or source, a derivative containing the Covered Work, an
+  unofficial build or a re-signed APK.
+  This applies even if you charge nothing, change only the name or icon,
+  or also publish the source.
+
+No permission is granted to use the project's name or logo to imply an
+official release or endorsement. The respective rights holders reserve
+all rights not expressly granted.
+
+5. Other rights and liability
+
+These terms do not restrict acts permitted by law without permission or
+rights under GitHub's Terms of Service to view and fork public repositories
+within the service. Separate permissions apply to the extent granted.
+
+To the extent permitted by law, the Covered Work is provided as is,
+without warranties, and the rights holders are not liable for damages
+arising from its use.
+
+The Korean original governs if the two texts differ.

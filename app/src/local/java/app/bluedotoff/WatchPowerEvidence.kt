@@ -8,7 +8,6 @@ import android.os.Process
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.Instant
 
 /** Passive, bounded context for reading a watch disconnect. Power readings do not identify its cause. */
 internal object WatchPowerEvidence {
@@ -126,7 +125,7 @@ internal object WatchPowerEvidence {
         latestContactAt = null
     }
 
-    private fun time(at: Long?): String = at?.let { runCatching { Instant.ofEpochMilli(it).toString() }.getOrDefault("unknown time") } ?: "unknown"
+    private fun time(at: Long?): String = at?.let { WatchDiagnostics.age(it) } ?: "unknown"
 
     private fun queryExitHistory(context: Context): JSONArray {
         val out = JSONArray()
@@ -170,14 +169,14 @@ internal object WatchPowerEvidence {
             else appendContact(LABEL_CURRENT, latestContactAt, if (alive) snapshot else null)
             val disconnect = read(context, DISCONNECT)
             disconnect?.optLong("observedAt")?.takeIf { it > 0 }?.let {
-                appendLine("Last authenticated helper disconnect observed at ${time(it)}")
+                appendLine("Last authenticated helper disconnect observed ${time(it)}")
             }
             appendContact(LABEL_DISCONNECT, disconnect)
         }
         val exits = queryExitHistory(context)
         if (exits.length() == 0) appendLine("Other main app-process exit history: unavailable or no records")
         else {
-            appendLine("Recent other main app-process exits (timestamps are separate from helper disconnect; no cause attribution):")
+            appendLine("Recent other main app-process exits (events are separate from helper disconnect; no cause attribution):")
             for (i in 0 until minOf(EXIT_LIMIT, exits.length())) {
                 val row = exits.optJSONObject(i) ?: continue
                 appendLine("- ${time(row.optLong("at").takeIf { it > 0 })}: ${row.optString("reason", "unknown")}")
@@ -192,9 +191,9 @@ internal object WatchPowerEvidence {
 
     private fun StringBuilder.appendContact(label: String, contactAt: Long?, power: PowerSample?) {
         if (contactAt == null && power == null) { appendLine("$label: unknown"); return }
-        if (contactAt != null) appendLine("$label at ${time(contactAt)}")
+        if (contactAt != null) appendLine("$label, ${time(contactAt)}")
         val sample = power
         if (sample == null) appendLine("  power state: unknown (no sample in this session)")
-        else appendLine("  sampled at ${time(sample.sampledAt)}: power save ${sample.powerSave}, device idle ${sample.idle}, background restricted ${sample.restricted}, battery-optimization exempt ${sample.exempt}")
+        else appendLine("  sampled ${time(sample.sampledAt)}: power save ${sample.powerSave}, device idle ${sample.idle}, background restricted ${sample.restricted}, battery-optimization exempt ${sample.exempt}")
     }
 }

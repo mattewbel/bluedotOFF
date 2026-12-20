@@ -56,7 +56,7 @@ class SetupScanClearsFailureTest {
             setter.invoke(controller.get(),UiModel(gate=Gate.READY,entries=listOf(entry),lastCheckFailed=true))
             val refresh=MainActivity::class.java.declaredMethods.single{it.name=="refresh"}.apply{isAccessible=true}
             val auto=refresh.parameterTypes[1].enumConstants.single{it.toString()=="AUTO"}
-            refresh.invoke(controller.get(),false,auto,emptySet<String>(),0)
+            refresh.invoke(controller.get(),false,auto,emptySet<String>(),0,null,false)
             val until=System.nanoTime()+5_000_000_000L
             while((getter.invoke(controller.get()) as UiModel).lastCheckedAt==0L&&System.nanoTime()<until){shadowOf(Looper.getMainLooper()).idle();Thread.sleep(10)}
             val model=getter.invoke(controller.get()) as UiModel

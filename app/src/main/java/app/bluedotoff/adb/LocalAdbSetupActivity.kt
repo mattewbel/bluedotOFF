@@ -144,7 +144,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         background=RippleDrawable(ColorStateList.valueOf(colors.onPrimary.copy(alpha=0.16f).toArgb()),rounded(colors.primary.toArgb()),null)
         setOnClickListener{action()}
     }
-    /** Step 9: the two ways to stay connected look alike, so neither reads as the recommended one. */
+    /** Identical choice surfaces keep manual management as easy to find as either automatic mode. */
     private fun choice(title:String,way:String,body:String,action:()->Unit){add(object:LinearLayout(this){
         override fun getAccessibilityClassName():CharSequence=Button::class.java.name
     }.apply{
@@ -188,8 +188,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     private fun finishUsbChoice(){
         if(!usbChoicePending||!app.bluedotoff.adb.WatchClient.usbEnabled(this))return
         usbChoicePending=false
-        app.bluedotoff.BackgroundWatch.set(this,true)
-        session.enableManagement()
+        session.enableManagement(requestWatch=true)
     }
     private fun link(label:String,action:()->Unit){add(TextView(this).apply{
         text=app.bluedotoff.UiText.text(this@LocalAdbSetupActivity,label);textSize=14f;includeFontPadding=false
@@ -210,16 +209,24 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
             setOnClickListener{PcStart.setMac(this@LocalAdbSetupActivity,isMac);render()}
         },LinearLayout.LayoutParams(0,-2,1f).apply{if(isMac)marginStart=dp(8)})
     })}
-    private fun progress(step:Int,total:Int){
+    private fun progress(stage:SetupStage){
+        // The detailed checklist still tracks every OS prompt separately.
+        val step=setupGroup(stage)
+        val total=3
+        val group=when(step){1->"기기 연결";2->"관리 방법";else->"앱 선택"}
         add(LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             minimumHeight=dp(48)
+            val label=app.bluedotoff.UiText.text(this@LocalAdbSetupActivity,group)
+            val progressText=getString(app.bluedotoff.R.string.setup_progress,label,step,total)
             contentDescription=app.bluedotoff.UiText.text(this@LocalAdbSetupActivity,"연결 준비 단계 보기")
+            stateDescription=progressText.substringBefore("›").trimEnd()
             isClickable=true;isFocusable=true
             background=RippleDrawable(ColorStateList.valueOf(colors.primary.copy(alpha=0.12f).toArgb()),null,rounded(android.graphics.Color.WHITE))
             setOnClickListener{app.bluedotoff.ScopeDialogs.steps(this@LocalAdbSetupActivity,SetupProgress.steps(session.facts))}
             addView(TextView(this@LocalAdbSetupActivity).apply{
-                text=BlueDotAppearance.setupProgress(this@LocalAdbSetupActivity,step,total);textSize=14f;includeFontPadding=false
+                text=progressText
+                textSize=14f;includeFontPadding=false
                 typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL);setTextColor(colors.primary.toArgb())
             })
             addView(object:ProgressBar(this@LocalAdbSetupActivity,null,android.R.attr.progressBarStyleHorizontal){
@@ -246,10 +253,11 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         // The pending USB choice must re-render: with USB debugging already on, that render is where step 9 finishes.
         val key="${p.stage}|${p.total}|${f.autoBlocked}|${session.notifications}|${session.manualInput}|${session.needsPort}|${session.inputError}|$advanced|${session.diagnosticResult}|${session.managementError}|${session.scanProgress}|$usbChoicePending|${f.pcStart&&WatchClient.usbEnabled(this)}|${f.pcStart&&app.bluedotoff.BackgroundWatch.enabled(this)}|${f.pcStart&&PcStart.mac(this)}|${if(f.shizuku)WatchClient.transportEnabled(this) else null}|${if(f.shizuku)ShizukuStart.state(this) else null}|$shizukuRun"
         if(lastKey==key)return;lastKey=key;code?.text?.clear();code=null;box.removeAllViews()
-        progress(p.progress,p.total)
-        text(p.title,28f)
+        progress(p.stage)
+        text(if(p.stage==SetupStage.AUTOMATIC_MANAGEMENT)"어떻게 관리할까요?" else p.title,28f)
         if(f.autoBlocked&&p.stage==SetupStage.WIRELESS_DEBUGGING_OFF)listOf(GuideStep.AUTO_BLOCKER,GuideStep.AUTO_BLOCKER_OFF).forEach{add(app.bluedotoff.GuideArtwork(this,GuideSelection(it)))}
-        else OnboardingGuide.current(p.stage,session.notifications,session.manualInput)?.let{image->
+        else if(!f.pcStart || p.stage!=SetupStage.NOTIFICATION_PERMISSION)
+            OnboardingGuide.current(p.stage,session.notifications,session.manualInput)?.let{image->
             add(app.bluedotoff.GuideArtwork(this,image))
         }
         if(session.manualInput&&p.stage in listOf(SetupStage.WAIT_FOR_PAIRING_ADVERTISEMENT,SetupStage.PAIRING_NOTIFICATION_READY,SetupStage.GUIDE_PAIRING_CODE_PAGE)){
@@ -259,7 +267,9 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
                 background=rounded(colors.tertiaryContainer.toArgb());setPadding(dp(16),dp(16),dp(16),dp(16))
             })
         }
-        text(if(session.manualInput&&p.stage in listOf(SetupStage.WAIT_FOR_PAIRING_ADVERTISEMENT,SetupStage.PAIRING_NOTIFICATION_READY,SetupStage.GUIDE_PAIRING_CODE_PAGE))"① 설정을 열고 최근 앱을 띄우세요.\n② 설정 아이콘을 눌러 ‘분할 화면으로 열기’를 고르세요.\n③ 아래에 bluedotOFF를 띄우세요." else p.body)
+        if(p.stage==SetupStage.AUTOMATIC_MANAGEMENT){
+            text("자동으로 관리하는 두 방법은 시스템 설정을 바꿀 권한이 필요해요. 이 휴대폰에서 허용한 다른 PC의 디버깅 승인도 만료되지 않아요.",14f)
+        } else text(if(session.manualInput&&p.stage in listOf(SetupStage.WAIT_FOR_PAIRING_ADVERTISEMENT,SetupStage.PAIRING_NOTIFICATION_READY,SetupStage.GUIDE_PAIRING_CODE_PAGE))"① 설정을 열고 최근 앱을 띄우세요.\n② 설정 아이콘을 눌러 ‘분할 화면으로 열기’를 고르세요.\n③ 아래에 bluedotOFF를 띄우세요." else p.body)
         if(p.action!=SetupAction.NONE&&p.stage!=SetupStage.AUTOMATIC_MANAGEMENT){if(session.manualInput&&p.stage==SetupStage.WAIT_FOR_PAIRING_ADVERTISEMENT)link(p.button){act(p.action)}else button(p.button){act(p.action)}}
         // Without automatic management the app cannot see Auto Blocker; a greyed-out switch is the sign the user sees.
         if(p.stage==SetupStage.WIRELESS_DEBUGGING_OFF&&!f.autoBlocked)add(TextView(this).apply{
@@ -278,12 +288,17 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         }else if(p.stage in listOf(SetupStage.PAIRING,SetupStage.CONNECTING,SetupStage.VERIFYING,SetupStage.FINAL_CHECK,SetupStage.ENABLING_MANAGEMENT))add(ProgressBar(this).apply{indeterminateTintList=ColorStateList.valueOf(colors.primary.toArgb())})
         if(p.stage==SetupStage.AUTOMATIC_MANAGEMENT){
             if(session.managementError.isNotBlank())text(session.managementError,14f)
-            choice(p.button,"무선 디버깅","앱을 열 때 다시 숨기고 닫으면 무선 디버깅이 꺼져요. 적용 후에는 보안 위험 자동 차단을 다시 켜도 돼요. 다음에 확인하거나 다시 적용할 때만 잠시 꺼주세요."){act(p.action)}
-            choice("② 백그라운드 자동 감시","USB 디버깅","앱을 열지 않아도 다시 숨겨요. 보안 위험 자동 차단 때문에 USB 디버깅이 꺼지면 감시가 멈춰요. USB 디버깅을 켜 두면 일부 은행·결제 앱이 안 열릴 수 있어요."){chooseUsbWatch()}
-            text("두 방법 모두 bluedotOFF에 시스템 설정 변경 권한을 줘요. 이 권한으로 페어링이 7일 뒤 저절로 풀리지 않게도 해요(이 폰에서 디버깅을 허락한 PC에도 적용).",14f)
+            choice("알아서 관리하기","USB 디버깅","앱을 닫아도 다시 숨겨요. 휴대폰을 다시 켜면 연결을 시도해요."){chooseUsbWatch()}
+            text("USB 디버깅을 켜 두면 일부 은행·결제 앱이 안 열릴 수 있어요.",14f)
+            choice("앱을 열 때만 관리","무선 디버깅","앱을 열면 다시 숨겨요. 연결할 때 무선 디버깅을 잠시 켜요."){usbChoicePending=false;act(p.action)}
+            choice("직접 관리하기","","내가 직접 적용하고 복원해요. 자동 관리는 켜지 않아요."){
+                usbChoicePending=false
+                if(app.bluedotoff.BackgroundWatch.enabled(this@LocalAdbSetupActivity))app.bluedotoff.BackgroundWatch.set(this@LocalAdbSetupActivity,false)
+                session.skipManagement()
+            }
+            text("나중에 설정에서 바꿀 수 있어요.",14f)
             if(usbChoicePending&&app.bluedotoff.adb.WatchClient.usbEnabled(this))box.post{finishUsbChoice()}
             if(usbChoicePending)text("개발자 옵션에서 ‘USB 디버깅’을 켠 뒤 이 화면으로 돌아오세요. 켜져 있으면 자동으로 다음 단계로 넘어가요.",14f)
-            link("지금은 사용하지 않기"){usbChoicePending=false;if(app.bluedotoff.BackgroundWatch.enabled(this@LocalAdbSetupActivity))app.bluedotoff.BackgroundWatch.set(this@LocalAdbSetupActivity,false);session.skipManagement()}
         }
         // 1.2.1: Wi-Fi stays the way to start; the PC is only for users who have no Wi-Fi at all (owner 2026-10-20).
         if(p.stage==SetupStage.WIFI_NOT_CONNECTED)link("Wi-Fi가 없나요? PC로 시작하기"){noWifi()}
@@ -316,7 +331,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         if(p.stage==SetupStage.SHIZUKU_OFFER)link("bluedotOFF로 직접 연결할게요"){session.chooseShizuku(false)}
         if(p.stage==SetupStage.SHIZUKU_START)shizukuStart()
         if(p.stage==SetupStage.BATTERY_OPTIMIZATION)link("나중에"){session.skipBatteryChoice()}
-        if(p.stage==SetupStage.NOTIFICATION_PERMISSION)link("알림 없이 계속"){recommendNotifications()}
+        if(p.stage==SetupStage.NOTIFICATION_PERMISSION)link("알림 없이 계속"){if(session.facts.pcStart)session.skipNotifications() else recommendNotifications()}
         if(p.stage==SetupStage.NEARBY_PERMISSION)link("직접 입력으로 연결"){session.skipNearby()}
         if(p.stage in listOf(SetupStage.WAIT_FOR_PAIRING_ADVERTISEMENT,SetupStage.PAIRING_NOTIFICATION_READY,SetupStage.GUIDE_PAIRING_CODE_PAGE)){
             if(session.manualInput){
@@ -485,7 +500,15 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     private fun backFromSetup(){
         if(permissionDialog)return
         val stage=SetupFlow.stage(session.facts)
-        if(stage==SetupStage.NOTIFICATION_PERMISSION&&!session.notifications)recommendNotifications()
+        if(stage==SetupStage.NOTIFICATION_PERMISSION&&!session.notifications){
+            // Back cancels a choice made here. Only wireless pairing needs the split-screen reminder.
+            when {
+                !session.facts.pcStart->recommendNotifications()
+                session.facts.shizuku && (intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false))->stopShizuku()
+                intent.getBooleanExtra(PC_CHOSEN_HERE,false)->stopPc()
+                else->finish()
+            }
+        }
         // PC chosen on this screen from step 4: back returns to the Wi-Fi step, one of the two is needed anyway (owner 2026-11-01).
         else if(stage==SetupStage.PC_START&&intent.getBooleanExtra(PC_CHOSEN_HERE,false))stopPc()
         else if(stage==SetupStage.SHIZUKU_START&&(intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false)))stopShizuku()
@@ -518,4 +541,11 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         if(direct.resolveActivity(packageManager)!=null)openSettings(direct)
         else openSettings(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).putExtra(":settings:fragment_args_key","toggle_adb_wireless").putExtra(":settings:show_fragment_args",Bundle().apply{putString(":settings:fragment_args_key","toggle_adb_wireless")}))
     }
+}
+
+// Map the actual question rather than its position. PC and Shizuku may skip management entirely.
+internal fun setupGroup(stage: SetupStage): Int = when(stage) {
+    SetupStage.AUTOMATIC_MANAGEMENT, SetupStage.ENABLING_MANAGEMENT, SetupStage.BATTERY_OPTIMIZATION -> 2
+    SetupStage.APPLICATION_SCOPE, SetupStage.FINAL_CHECK, SetupStage.READY -> 3
+    else -> 1
 }

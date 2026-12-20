@@ -3,4 +3,19 @@
     <color name="widget_background">#F5F7FF</color>
     <color name="widget_text">#1B1C22</color>
     <color name="widget_muted">#5B5F6E</color>
+    <color name="widget_status_surface">#F0F4FF</color>
+    <color name="widget_signal_bg">#D6E6FF</color>
+    <color name="widget_signal_ink">#2156B1</color>
+    <color name="widget_alert_bg">#FCE5CA</color>
+    <color name="widget_alert_ink">#98430D</color>
+    <color name="widget_muted_bg">#DFE3EC</color>
+    <color name="widget_muted_ink">#525C70</color>
+    <color name="widget_water">#B4EAF2</color>
+    <color name="widget_paper">#E8F6FE</color>
+    <color name="widget_honey">#FFD168</color>
+    <color name="widget_cream">#FFF4D8</color>
+    <color name="widget_sun">#FFCA61</color>
+    <color name="widget_sea_line">#265986</color>
+    <color name="widget_whale">#11475C</color>
+    <color name="widget_wave">#2680AC</color>
 </resources>

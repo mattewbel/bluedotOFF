@@ -60,8 +60,9 @@ object WirelessWork {
     fun <T> run(context:Context,userAction:Boolean,knownPort:Int?=null,beforeDisable:()->Unit={},onCleanup:(String)->Unit={},hold:Boolean=false,forceWireless:Boolean=false,noScreen:Boolean=false,stillWanted:()->Boolean={true},standalone:Boolean=false,block:(LocalAdbBackend)->T):T =
         lease(context,userAction,knownPort,beforeDisable,onCleanup,hold,forceWireless,noScreen,stillWanted=stillWanted,standalone=standalone){it.single(block)}
     /** [background]: the after-restart batch, which runs on the watch's connection without a visible screen. */
-    fun <T> runBatch(context:Context,userAction:Boolean,onCleanup:(String)->Unit={},hold:Boolean=false,background:Boolean=false,block:(BatchSession)->T):T =
-        lease(context,userAction,null,{},onCleanup,hold,false,false,background,block=block)
+    fun <T> runBatch(context:Context,userAction:Boolean,onCleanup:(String)->Unit={},hold:Boolean=false,background:Boolean=false,
+                     stillWanted:()->Boolean={true},block:(BatchSession)->T):T =
+        lease(context,userAction,null,{},onCleanup,hold,false,false,background,stillWanted=stillWanted,block=block)
     /** An explicit widget tap owns one wireless lease across its scan and bounded reapply chunks. */
     internal fun <T> widgetBatch(context:Context,stillWanted:()->Boolean,onCleanup:(String)->Unit,block:(app.bluedotoff.BatchHelpers)->T):T =
         lease(context,userAction=true,knownPort=null,beforeDisable={},onCleanup=onCleanup,hold=true,forceWireless=true,noScreen=true,stillWanted=stillWanted) { session ->

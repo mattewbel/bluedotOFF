@@ -51,6 +51,26 @@ class WidgetCheckLifecycleTest {
         assertTrue(WidgetCheckService.eligible(c));assertTrue(WifiConnection.connected(c))
     }
 
+    @Test fun refusedStartGivesOneNoticeWithoutFakingANewCheck(){
+        for(throws in listOf(true,false)){
+            val before=org.robolectric.shadows.ShadowToast.shownToastCount()
+            val blocked=object: android.content.ContextWrapper(c){
+                override fun getApplicationContext():android.content.Context=this
+                override fun startForegroundService(service:Intent):android.content.ComponentName? {
+                    if(throws)throw SecurityException("test refusal")
+                    return null
+                }
+            }
+            StatusWidget.refresh(blocked)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(before+1,org.robolectric.shadows.ShadowToast.shownToastCount())
+            assertEquals(UiText.text(c,"확인을 시작하지 못했어요. 앱을 열어 주세요."),
+                org.robolectric.shadows.ShadowToast.getTextOfLatestToast().toString())
+            assertFalse(StatusWidget.state(c,false).refreshing)
+            assertEquals(1000L,StatusWidget.state(c,false).checkedAt)
+        }
+    }
+
     private fun findBlockedWorker(){
         val until=System.nanoTime()+2_000_000_000L
         while(checkThread==null&&System.nanoTime()<until){
@@ -136,7 +156,10 @@ class WidgetCheckLifecycleTest {
         WirelessControls(c).setConsent(false)
         repeat(2){
             val intent=Intent(c,WidgetCheckService::class.java).putExtra("at",SystemClock.elapsedRealtime())
-            val controller=Robolectric.buildService(WidgetCheckService::class.java,intent).create().startCommand(0,1)
+            val controller=Robolectric.buildService(WidgetCheckService::class.java,intent).create()
+            // ServiceController.startCommand drains a paused looper before returning. Observe
+            // admission before allowing a fast completion to release the guard on the main thread.
+            controller.get().onStartCommand(intent,0,1)
             assertTrue("each new instance is admitted before its queued completion",running.get())
             val until=System.nanoTime()+2_000_000_000L
             while(running.get()&&System.nanoTime()<until){shadowOf(Looper.getMainLooper()).idle();Thread.sleep(5)}

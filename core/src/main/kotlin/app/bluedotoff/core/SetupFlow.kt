@@ -69,7 +69,9 @@ object SetupFlow {
         val extra=if(f.batteryChoiceRequired)1 else 0
         val p=when(s){
             SetupStage.WELCOME->SetupPresentation(s,1,"연결 준비","몇 가지 설정을 켜면 이 앱에서 바로 연결할 수 있어요.",SetupAction.START,"시작하기")
-            SetupStage.NOTIFICATION_PERMISSION->SetupPresentation(s,2,"알림을 켜면 연결이 쉬워요","알림에서 페어링 코드를 입력하고, 재부팅·업데이트 후 확인 안내를 받을 수 있어요. 알림 없이 연결하려면 분할 화면이 필요해요.",SetupAction.NOTIFICATIONS,"알림 허용")
+            SetupStage.NOTIFICATION_PERMISSION->if(f.pcStart)
+                SetupPresentation(s,2,"감시가 멈추면 알려드릴까요?","알림을 허용하지 않아도 연결할 수 있어요.",SetupAction.NOTIFICATIONS,"알림 허용")
+            else SetupPresentation(s,2,"알림을 켜면 연결이 쉬워요","알림에서 페어링 코드를 입력하고, 재부팅·업데이트 후 확인 안내를 받을 수 있어요. 알림 없이 연결하려면 분할 화면이 필요해요.",SetupAction.NOTIFICATIONS,"알림 허용")
             SetupStage.DEVELOPER_OPTIONS_OFF->SetupPresentation(s,3,"개발자 옵션을 켜주세요","휴대전화 정보에서 ‘소프트웨어 정보’를 열고 ‘빌드번호’를 7번 연속 누르세요. 돌아오면 다음 단계로 넘어가요.",SetupAction.DEVICE_INFO,"휴대전화 정보 열기")
             SetupStage.WIFI_NOT_CONNECTED->SetupPresentation(s,4,"Wi-Fi에 연결해주세요","Wi-Fi를 켜고 네트워크에 연결하세요. 연결되면 자동으로 다음 단계로 넘어가요.",SetupAction.WIFI_SETTINGS,"Wi-Fi 열기")
             SetupStage.WIRELESS_DEBUGGING_OFF->if(f.autoBlocked)SetupPresentation(s,6,AUTO_BLOCKER_TITLE,AUTO_BLOCKER_HINT,SetupAction.SECURITY_SETTINGS,"보안 설정 열기") else SetupPresentation(s,6,"무선 디버깅을 켜주세요",if(f.paired)"이미 페어링된 기기예요. 무선 디버깅만 켜면 코드를 다시 입력할 필요가 없어요. 버튼이 회색으로 잠겨 있으면 보안 위험 자동 차단을 꺼주세요." else "개발자 옵션에서 ‘무선 디버깅’을 켜주세요. 이어서 바로 페어링 코드 화면을 열어도 돼요. 버튼이 회색으로 잠겨 있으면 보안 위험 자동 차단을 꺼주세요.",SetupAction.WIRELESS_SETTINGS,"무선 디버깅 열기")

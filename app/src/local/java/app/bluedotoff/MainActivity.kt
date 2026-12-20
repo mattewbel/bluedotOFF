@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.first
 import app.bluedotoff.adb.*
 import android.provider.Settings
 
+internal const val SUPPORT_EMAIL="yundeokhee92@gmail.com"
+
 class MainActivity : ComponentActivity() {
     private lateinit var backend: BinderBackend
     private lateinit var store: JournalStore
@@ -30,12 +32,51 @@ class MainActivity : ComponentActivity() {
     private var handledBatchId=0L
     private var skipNotice=""
     private var refreshJob: Job? = null
+    private val wifiReturn=WifiReturnCheck()
+    private var wifiStatusJob:Job?=null
+    private var wifiLossJob:Job?=null
+    private var admissionRetry:Job?=null
+    private var shortDeferral:Long?=null
+    private var reconnectOnResume=false
+    private var liveReadGeneration=0L
+    private var seenWatchOwner:Any?=null
+    private var watchDisplay:Job?=null
+    // Only this Activity's automatic batch on this link can owe a confirmation.
+    // A shade pause can outlive the batch. A stop, opt-out or loss retires it.
+    private var automaticBatch:Long?=null
+    private var pendingDisplay:Long?=null
+    private var readingDisplay:Long?=null
+    private var returnReading:Long?=null
+    private var returnRetry:Long?=null
+    private var wifiStoppedAt:Long?=null
+    private var returnCheckedThisVisit=false
+    private var interruptedReopen=false
+    private var discoveryLoss=false
+    private fun cancelWifiReturn(){
+        cancelHomeSignals()
+        discoveryLoss=false
+        wifiStatusJob?.cancel()
+        admissionRetry?.cancel()
+        wifiLossJob?.cancel()
+        reconnectOnResume=false
+        wifiReturn.forget()
+        automaticBatch=null
+        pendingDisplay=null
+        readingDisplay=null
+    }
     private var currentReadRetryJob:Job?=null
+    private var homeRetryDue=0L
     private var reviewJob:Job?=null
     private var reviewGeneration=0L
     private var reviewPlan:ReapplyReviewPlan?=null
     private val homeReadRetries=CurrentReadRetry()
     private class WatchVisit {
+        var reopened=false
+        var checkingReturn=false
+        var queuedRead:Job?=null
+        var batch:HomeBatch?=null
+        var checked:Map<String,OpenRecheck> = emptyMap()
+        fun disconnected(){batch=null;checked=emptyMap()}
         var pending:Job?=null
         var replayed=false
     }
@@ -52,6 +93,7 @@ class MainActivity : ComponentActivity() {
     private var pickerRevision by mutableLongStateOf(0L)
     private lateinit var discovery:LocalAdbDiscovery
     private var endpointPort:Int?=null
+    @Volatile private var multipleEndpoints=false
     @Volatile private var cleanupNotice=""
     @Volatile private var scanStamp:ScanStamp?=null
     private var startupScanAdopted=false
@@ -59,7 +101,20 @@ class MainActivity : ComponentActivity() {
     private var initialScopePreviewShown=false
     @Volatile private var packageEpoch=0L
     /** Packages Android reported as installed, updated, removed or with toggled components since they were last read. */
-    private val changedPackages=java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val changes=HomeChanges()
+    private var detailGeneration=0L
+    private fun disconnected(){
+        cancelHomeSignals()
+        watchVisit?.disconnected()
+        detailGeneration++
+        model=model.copy(freshPackages=emptySet(),loadingDetail=false,hiddenAtOpen=emptySet())
+    }
+    private fun rememberBatch(){
+        detailGeneration++
+        val state=BatchRuntime.state.value
+        watchVisit?.batch=HomeBatch(state.id,liveReadGeneration,model)
+        automaticBatch=state.id.takeIf { state.auto && directReturnAllowed() }
+    }
     private val clock=RecheckClock(10*60_000L)
     private var lastHistoryElapsed=0L
     private var checkOnResume=false
@@ -95,14 +150,102 @@ class MainActivity : ComponentActivity() {
     private var wifiObserver:AutoCloseable?=null
     private val controls by lazy {WirelessControls(this)}
     private val scopes by lazy {ScopePreferences(this)}
+    private val homeSignals=HomeSignals()
+    private var signalJob:Job?=null
+    private var signalReading:Set<String> = emptySet()
+    private var manualHomeRead:Job?=null
+    private val packageObserver by lazy {
+        HomePackageObserver(this){ pkg ->
+            // The original receiver continues to track the rest of the inventory.
+            if(watchVisit!=null && model.page==Page.HOME && model.entries.any { it.enabled && it.identity.packageName==pkg })
+                onHomePackageChanged(pkg)
+        }
+    }
+    private fun signalVisit()=watchVisit!=null && ForegroundState.canStartTargets &&
+        model.allowsSignal() && directReturnMode() && securityVisit==SecurityVisit.NONE &&
+        !multipleEndpoints && manualHomeRead?.isActive!=true
+    private fun markHomeChange(pkg:String){
+        changes.changed(pkg)
+        model=model.copy(freshPackages=model.freshPackages.withoutChanges(model.entries,setOf(pkg)))
+    }
+    private fun onHomePackageChanged(pkg:String){
+        markHomeChange(pkg)
+        if(!signalVisit() || model.busy && !model.autoReapplying || !homeSignals.offer(model,pkg))return
+        signalJob?.cancel()
+        signalJob=lifecycleScope.launch {
+            delay(HomeSignals.SETTLE_MS)
+            // Give the current automatic batch's display confirmation first refusal.
+            if(kotlinx.coroutines.withTimeoutOrNull(25_000L){
+                wifiReturn.awaitPending()
+                awaitReadIdle()
+                // Completion handlers on the main queue may start an ordinary reapply.
+                yield()
+                awaitReadIdle()
+                if(pendingDisplay!=null || automaticBatch!=null){ delay(600);awaitReadIdle() }
+            }!=null)drainHomeSignals()
+            else homeSignals.discardPending()
+        }
+    }
+    private fun cancelHomeSignals(){
+        signalJob?.cancel()
+        homeSignals.cancel()
+    }
+    private fun drainHomeSignals(){
+        if(refreshJob?.isActive==true || currentReadRetryJob?.isActive==true || model.rechecking ||
+            model.busy || BatchRuntime.state.value.busy || wifiReturn.waiting || !returnGuideAllowsCheck())return
+        val owner=watchVisit
+        val token=wifiReturn.token()
+        val scope=scopes.current
+        val read=homeSignals.take(model){
+            owner!=null && watchVisit===owner && wifiReturn.current(token) && signalVisit() &&
+                !wifiReturn.recoveryPending && !WatchClient.available(this) &&
+                scopes.resolved && scopes.current==scope && scopes.pending==null && scopes.requested==null &&
+                model.connected && !model.lastCheckFailed && controls.wireless && automaticReady()
+        } ?: return
+        android.util.Log.i("bluedotOFF","home-change: read count="+read.records.size)
+        startRefresh(false,Check.REGISTERED,read.records.keys,0,null,false,read)
+    }
+    private fun completeSignals(read:HomeSignals.Read,checked:HomeCheck){
+        val targets=model.signalTargets(read,checked)
+        if(targets.isEmpty())return
+        if(BatchRuntime.state.value.busy){
+            android.util.Log.i("bluedotOFF","home-change: batch busy")
+            return
+        }
+        val proofs=checked.returned.filterKeys { it in targets }
+        android.util.Log.i("bluedotOFF","home-change: verified count="+targets.size)
+        perform(targets,hide=true,auto=true,onOpen=proofs,signal=read)
+    }
+    private fun manualCheck(mode:Check){
+        watchDisplay?.cancel()
+        cancelHomeSignals()
+        val previous=refreshJob
+        // Never let a cancelled hint swallow a real tap, or transfer auto intent to it.
+        if(signalReading.isNotEmpty())previous?.cancel()
+        autoReapplyArmed=false
+        refresh(true,mode)
+        if(previous!==refreshJob)manualHomeRead=refreshJob
+    }
     private val packageChanges=object:android.content.BroadcastReceiver(){override fun onReceive(c:android.content.Context,i:Intent){
-        i.data?.schemeSpecificPart?.let{changedPackages+=it}
+        i.data?.schemeSpecificPart?.let{pkg->
+            if(i.action==Intent.ACTION_PACKAGE_CHANGED)onHomePackageChanged(pkg)
+            else {
+                if(pkg in homeSignals.pending() || pkg in signalReading)cancelHomeSignals()
+                markHomeChange(pkg)
+            }
+        }
         // A component toggle (e.g. Toss) can reset the hide flag but does not change the app inventory.
         if(i.action==Intent.ACTION_PACKAGE_CHANGED)return
         invalidateScan();if(!model.busy)model=model.copy(discovered=model.discovered.map{it.copy(check=CandidateCheck.NEEDS_CHECK)})}}
     private fun invalidateScan(){StartupScanHandoff.cache.invalidate();startupScanAdopted=false;packageEpoch++;scanStamp=null;model=model.copy(pickerRows=null,rejectedGroups=emptySet())}
     private fun cacheValid()=scanStamp?.valid(Build.FINGERPRINT,packageEpoch,android.os.SystemClock.elapsedRealtime())==true
-    private fun automaticReady()=WatchClient.available(this)||!ShizukuStart.chosen(this)&&controls.consent&&controls.granted&&Settings.Global.getInt(contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1&&WifiConnection.connected(this)&&getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this).exists
+    // Keep the shared setup, PC, Shizuku and background watch connectivity rules.
+    private fun homeWifiConnected()=if(!BackgroundWatch.enabled(this) && !PcStart.chosen(this) &&
+        !ShizukuStart.chosen(this) && SetupSession.current()==null && controls.consent && controls.granted)
+        // Only an outstanding recovery needs a link matching the listener. Ordinary
+        // checks must still reach connection diagnostics on other usable Wi-Fi.
+        HomeWifiObserver.connected(this,observedOnly=wifiReturn.recoveryPending) else WifiConnection.connected(this)
+    private fun automaticReady()=WatchClient.available(this)||!ShizukuStart.chosen(this)&&controls.consent&&controls.granted&&Settings.Global.getInt(contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1&&homeWifiConnected()&&getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this).exists
     /** Keeps Home's "마지막 확인" time and recent-location card across restarts, so neither appears late and moves the
      *  page (owner 2026-10-22). Display only. The card is saved once this run has read the location history, and a read
      *  with no recent app clears it; its time is the real access time, the age is worked out when shown. */
@@ -115,10 +258,10 @@ class MainActivity : ComponentActivity() {
         model=model.copy(savedRecent=saved)
     }
     private fun savedRecent()=prefs.getString("recentApp",null)?.let{runCatching{org.json.JSONObject(it).let{j->SavedRecent(j.getString("package"),j.getString("label"),j.getLong("time"))}}.getOrNull()}
-    private fun refreshFromUser(){invalidateScan();refresh(true)}
-    private enum class Check { AUTO, LOCAL, REGISTERED, HISTORY, FULL }
-    /** Coming back to the app reconnects only when needed: Android reported a change to a registered app, the last check
-     *  is older than ten minutes ([RecheckClock]), or the app is not ready yet. Every write still re-reads its target first. */
+    private fun refreshFromUser(){invalidateScan();manualCheck(Check.AUTO)}
+    private enum class Check { AUTO, LOCAL, REGISTERED, HISTORY, FULL, RETURN }
+    /** A real return may need a registered read even without a package event. A focus-only
+     *  resume keeps the incremental path. Every write still re-reads its target first. */
     private fun resumeCheck(){
         if(checkOnResume&&securityVisit==SecurityVisit.NEEDS_CHECK){
             checkOnResume=false
@@ -130,16 +273,36 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        if(refreshJob?.isActive==true||model.busy||BatchRuntime.state.value.busy)
-            deferHomeWatch(watchVisit)
-        val registered=model.entries.filter{it.enabled}.flatMap{e->listOf(e.identity.packageName)+e.groupIdentities.map{it.packageName}}.toSet()
-        val touched=synchronized(changedPackages){changedPackages.filter{it in registered}.toSet()}
-        val plan=clock.plan(android.os.SystemClock.elapsedRealtime(),touched)
+        if(refreshJob?.isActive==true||model.busy||BatchRuntime.state.value.busy){
+            val visit=watchVisit
+            deferHomeWatch(visit)
+            // A read begun before this visit cannot certify it. Join that work exactly once
+            // and re-evaluate eligibility, including the user's current opt-in, after it ends.
+            if(visit?.reopened==true && visit.queuedRead==null && prefs.getBoolean("autoReapply",true)){
+                // Only full reads belonging to this exact visit advance the generation.
+                val before=liveReadGeneration
+                visit.queuedRead=lifecycleScope.launch {
+                    awaitReadIdle()
+                    if(watchVisit===visit && ForegroundState.canStartTargets && before==liveReadGeneration &&
+                        !autoReapplyTried && !returnCheckedThisVisit && !wifiReturn.waiting &&
+                        prefs.getBoolean("autoReapply",true) && SetupSession.current()==null &&
+                        // A failure on the previous visit cannot veto this fresh read. The
+                        // failure still prevents any write until a new check actually succeeds.
+                        refreshJob?.isActive!=true && !model.readRetryInterrupted &&
+                        !model.readRetrying && model.reapplyReview==null) {
+                        autoReapplyArmed=true
+                        refresh(true,Check.RETURN)
+                    }
+                }
+            }
+            return
+        }
+        val plan=clock.plan(android.os.SystemClock.elapsedRealtime(),changes.remaining())
         when{
             AutoBlocker.isGuide(model.compatibility)&&!model.connected->refresh(true,Check.REGISTERED)
             checkOnResume||model.gate!=Gate.READY||!clock.started->{checkOnResume=false;refresh(true)}
-            plan==null->refresh(true,Check.LOCAL)
-            else->refresh(true,Check.REGISTERED,plan)
+            plan!=null && plan.isEmpty()->refresh(true,Check.REGISTERED)
+            else->refresh(true,Check.RETURN)
         }
     }
     private fun watchConfigured()=prefs.getBoolean("welcomed",false)&&scopes.resolved&&DeviceSupport.basic()&&BackgroundWatch.enabled(this)
@@ -191,7 +354,7 @@ class MainActivity : ComponentActivity() {
         }finally{model=model.copy(watchStarting=false,watchRunning=WatchClient.available(this))}
     }
     /** Home refresh icon: all registered apps, not the whole app inventory. */
-    private fun recheck()=refresh(true,Check.REGISTERED)
+    private fun recheck()=manualCheck(Check.REGISTERED)
     private val prefs by lazy { getSharedPreferences("ui-state", MODE_PRIVATE) }
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { model = model.copy(notifications = it, notificationOffer = false) }
     private val journalListener:()->Unit = {
@@ -199,10 +362,65 @@ class MainActivity : ComponentActivity() {
         model=model.copy(watchRunning=WatchClient.available(this),usbDebugging=WatchClient.usbEnabled(this),wirelessDebugging=WatchClient.wirelessDebuggingEnabled(this),connected=controls.wireless||WatchClient.available(this),watchReadPending=CurrentReadRecovery.pendingNames().size,pendingReadPackages=CurrentReadRecovery.pendingNames(),readRetryInterrupted=CurrentReadRecovery.interrupted(this))
         // The watch has just checked these apps itself: re-read the journal only, no second scan of every app
         // (owner 2026-10-21: two or three "앱 상태 확인 중" in a row after setup).
-        if(ForegroundState.active&&!model.busy){loadReapplyHistory();refresh(mode=Check.LOCAL)} }
+        if(!model.connected)disconnected()
+        if(ForegroundState.active&&!model.busy){loadReapplyHistory();refresh(mode=Check.LOCAL)}
+        checkAttachedWatch()
+    }
+
+    /** PC and Shizuku can attach while Home stays visible. An ordinary journal event
+     * is not proof that every registered app is hidden. Confirm once on that owner. */
+    private fun checkAttachedWatch(){
+        val visit=watchVisit?:return
+        if(model.page!=Page.HOME || !PcStart.chosen(this) || !WatchClient.available(this))return
+        val owner=WatchClient.displayOwner()?:return
+        if(seenWatchOwner===owner)return
+        seenWatchOwner=owner
+        watchDisplay?.cancel()
+        val generation=liveReadGeneration
+        fun eligible()=visit===watchVisit && ForegroundState.canStartTargets && generation==liveReadGeneration &&
+            model.page==Page.HOME && SetupSession.current()==null && PcStart.chosen(this) &&
+            watchConfigured() && WatchClient.displayOwner()===owner && WatchClient.available(this) &&
+            scopes.pending==null && scopes.requested==null && model.canConfirmWatch()
+        watchDisplay=lifecycleScope.launch {
+            try {
+                WatchClient.afterInitialPass()
+                awaitReadIdle()
+                if(!eligible())return@launch
+                val entries=model.entries
+                val mark=changes.mark()
+                val batchId=BatchRuntime.state.value.id
+                val result=withContext(Dispatchers.IO){
+                    val task=currentCoroutineContext()
+                    WatchClient.exclusive(applicationContext){session->
+                        task.ensureActive()
+                        if(WatchClient.displayOwner()!==owner || store.entries()!=entries)return@exclusive null
+                        session.run { reader->
+                            val firmware=reader.verify().key
+                            val boot=BootSession.current(applicationContext)
+                            confirmWatchRows(entries,firmware,boot){pkg->
+                                task.ensureActive()
+                                if(WatchClient.displayOwner()!==owner)throw CancellationException()
+                                reader.read(pkg)
+                            }
+                        }
+                    }
+                }?:return@launch
+                awaitReadIdle()
+                if(!eligible() || batchId!=BatchRuntime.state.value.id || changes.mark()!=mark ||
+                    model.entries!=entries || store.entries()!=entries)return@launch
+                // Do not consume change signals, arm a retry or replace the user's restore record.
+                model=model.copy(freshPackages=result.names,candidates=result.snapshots,
+                    hiddenAtOpen=result.hidden,lastCheckedAt=System.currentTimeMillis(),
+                    lastCheckFailed=false,compatibility="앱 확인 완료",automaticReady=automaticReady(),connected=true)
+                prefs.edit().putLong("lastCheckedAt",model.lastCheckedAt).apply()
+            }catch(cancel:CancellationException){throw cancel}
+            catch(_:Exception){ /* Keep the last confirmed result. Manual check remains available. */ }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        HolidayIcon.reconcile(this,refreshShortcuts=true)
         enableEdgeToEdge()
         store = JournalStore(this)
         // A recreated screen (fold, rotation) must not handle the last result again; batch ids restart in a new process.
@@ -222,7 +440,7 @@ class MainActivity : ComponentActivity() {
                     if(state.managementAction) {
                         val first=handledBatchId!=state.id;handledBatchId=state.id
                         model=model.copy(busy=false,managementBusy=false,autoReapplying=false,progress=null,completion=null,batchResults=emptyList(),
-                            entries=if(outcome.error.isNotBlank()&&outcome.entries.isEmpty())model.entries else outcome.entries,picked=emptySet(),homePicked=emptySet(),showPicked=emptySet(),pickerRows=null,
+                            entries=if(outcome.error.isNotBlank()&&outcome.entries.isEmpty())model.entries else outcome.entries,picked=emptySet(),homePicked=emptySet(),showPicked=emptySet(),approvedGroups=emptyList(),pickerRows=null,
                             notice=if(first)outcome.error.ifBlank{if(outcome.managementExcluded==true)"관리에서 제외했어요. 원래 상태 기록은 보관했어요." else "다시 관리하도록 바꿨어요. 이전 확인 상태는 그대로예요."} else model.notice)
                         filterPicker()
                         return@collect
@@ -231,11 +449,16 @@ class MainActivity : ComponentActivity() {
                     val handled=outcome.results.filter{it.handled}.map{it.packageName}.toSet()
                     val first=handledBatchId!=state.id;handledBatchId=state.id
                     val scopeChanged=model.applicationScope!=scopes.current
+                    val connected=controls.wireless||WatchClient.available(this@MainActivity)
+                    val coverage=watchVisit?.batch
+                    watchVisit?.batch=null
+                    val fresh=if(first)coverage?.fresh(state.id,liveReadGeneration,outcome,changes.remaining(),
+                        connected,!scopeChanged && scopes.pending==null && scopes.requested==null).orEmpty() else emptySet()
                     model=model.copy(busy=false,managementBusy=false,autoReapplying=false,progress=null,completion=outcome,applicationScope=scopes.current,scopePending=scopes.pending!=null||scopes.requested!=null,
                         page=if(first&&!outcome.auto&&outcome.results.isNotEmpty()&&outcome.results.all{it.handled}&&model.page==(if(outcome.hide)Page.PICK else if(outcome.show)Page.SHOW else Page.RESTORE))Page.HOME else model.page,
                         entries=outcome.entries.ifEmpty{model.entries},
                         candidates=model.candidates.filterNot{s->outcome.snapshots.any{it.identity.packageName==s.identity.packageName}}+outcome.snapshots,
-                        freshPackages=outcome.snapshots.map{it.identity.packageName}.toSet(),
+                        freshPackages=fresh,
                         connected=controls.wireless||WatchClient.available(this@MainActivity),automaticReady=automaticReady(),
                         picked=model.picked-handled,homePicked=model.homePicked-handled,showPicked=model.showPicked-handled,
                         batchResults=outcome.results,wirelessWarning=outcome.cleanupWarning,
@@ -244,6 +467,13 @@ class MainActivity : ComponentActivity() {
                     if(first&&outcome.hide&&!outcome.beforeUninstall&&outcome.error.isBlank()&&outcome.cleanupWarning.isBlank()&&
                         outcome.results.isNotEmpty()&&outcome.results.all{it.handled})finishSecurityVisit()
                     if(first)loadReapplyHistory()
+                    if(first && automaticBatch==state.id){
+                        automaticBatch=null
+                        if(!scopeChanged && outcome.cleanAutomaticHide()){
+                            pendingDisplay=state.id
+                            checkBatchDisplay()
+                        }
+                    }
                     // A re-hide that failed here is handed to the watch, which tries it again 10 minutes later (Claude review 2026-10-31).
                     if(first&&outcome.hide)outcome.entries.filter(WatchPolicy::retrying).map{it.identity.packageName}.toSet().takeIf{it.isNotEmpty()}?.let{WatchClient.signal(applicationContext,it)}
                     if(first&&outcome.beforeUninstall){
@@ -283,9 +513,20 @@ class MainActivity : ComponentActivity() {
         discovery=LocalAdbDiscovery(this){
             if(WatchClient.available(this)){model=model.copy(connected=true,automaticReady=true);return@LocalAdbDiscovery}
             val guid=getSharedPreferences("local-adb",0).getString("pairedGuid",null)
-            val current=discovery.candidates(LocalAdbDiscovery.CONNECT,guid).singleOrNull()?.port
-            if(current!=endpointPort){
-                endpointPort=current;model=model.copy(connected=false,freshPackages=emptySet())
+            val candidates=discovery.candidates(LocalAdbDiscovery.CONNECT,guid)
+            val current=candidates.singleOrNull()?.port
+            val multipleBefore=multipleEndpoints
+            multipleEndpoints=candidates.size>1
+            if(current!=endpointPort || multipleEndpoints!=multipleBefore && wifiReturn.trackingEndpoint){
+                val previous=endpointPort
+                val firstAdvertisement=previous==null && current!=null
+                endpointPort=current
+                if(handleReturnEndpoint(previous,current))return@LocalAdbDiscovery
+                // Discovery can finish after our authenticated read. A first advertisement
+                // on an already verified, active connection is not a disconnect.
+                if(firstAdvertisement && model.connected && model.freshPackages.isNotEmpty() &&
+                    controls.wireless && directReturnAllowed())return@LocalAdbDiscovery
+                disconnected();model=model.copy(connected=false)
                 if(!model.busy&&!WirelessWork.leasing){
                     if(startupScanAdopted&&cacheValid())model=model.copy(connected=controls.wireless||WatchClient.available(this@MainActivity),automaticReady=automaticReady())
                     else refresh()
@@ -300,15 +541,13 @@ class MainActivity : ComponentActivity() {
         // away instead of the open screen looking stuck (owner 2026-10-26). Not during a setup screen. The callback's own
         // state decides: a getter read here can still say "not connected" (GPT release review 2026-10-26, Android docs).
         // It also counts for "앱을 열 때 자동 재적용": the restart job leaves an open screen to do it (owner reboot 2026-10-29).
-        wifiObserver=WifiConnection.observe(this){connected->runOnUiThread{model=model.copy(automaticReady=automaticReady(),wifiConnected=connected);if(connected)autoReapplyArmed=true;if(ForegroundState.active&&!model.busy){
-            if(connected&&BackgroundWatch.enabled(this)&&!WatchClient.available(this)&&SetupSession.current()==null)resumeCheck() else refresh()}}}
+        wifiObserver=HomeWifiObserver.observe(this,::homeWifiChanged)
         // A recreated screen keeps its saved page, rather than replaying the original notification.
         if(savedInstanceState==null){navigateNotification(intent);openShortcut(intent)}
-        publishShortcuts()
         // Day milestones (100, 200, 365 … days with bluedotOFF) are said once, on the first ready screen after reaching one.
         lifecycleScope.launch{androidx.compose.runtime.snapshotFlow{model.gate}.first{it==Gate.READY}
             val days=withContext(Dispatchers.IO){ReapplyStats.days(applicationContext)}
-            if(model.notice.isBlank()&&withContext(Dispatchers.IO){ReapplyStats.nextMilestone(applicationContext,days)}!=null)model=model.copy(notice="bluedotOFF와 함께한 지 ${days}일이에요.")}
+            if(model.entries.any{it.enabled}&&model.notice.isBlank()&&withContext(Dispatchers.IO){ReapplyStats.nextMilestone(applicationContext,days)}!=null)model=model.copy(notice="설치한 지 ${days}일이에요.")}
         // A shortcut tapped while bluedotOFF was still checking opens its page once the check is done; a setup screen
         // (welcome, connection, unsupported) drops it, so the connection steps stay exactly as they are.
         lifecycleScope.launch{androidx.compose.runtime.snapshotFlow{model.gate}.collect{gate->val page=shortcutPage?:return@collect
@@ -319,24 +558,85 @@ class MainActivity : ComponentActivity() {
                     LocationRetirementNotice.take(this@MainActivity,model.entries)?.let{model=model.copy(notice=it)}
                 }
             }
+            androidx.compose.runtime.CompositionLocalProvider(LocalImportChoice provides ::addImported, LocalAppearance provides androidx.compose.runtime.remember { Appearance(applicationContext) }) {
             BlueDotApp(model, ::navigate, ::select, ::requestHide, ::requestRestore, ::batchHide, ::restoreAll, ::openBackend, ::openBackend, ::openBackend, ::refreshFromUser, ::allowNotifications, ::dismissNotificationOffer, ::begin, ::loadApps, ::clearNotice, ::togglePick, ::addSelected, ::changeQuery, ::changeFilter, { model=model.copy(homePicked=emptySet());navigate(Page.RESTORE) }, ::toggleHomePick, ::restoreSelected, ::contentShown, pickerRevision, ::historyViewChanged,pickerViewChanged={model=model.copy(pickerView=it,pickerRows=null);filterPicker()},wirelessExit={if(!model.busy)WirelessDebuggingExit.open(this)},toggleAll=::toggleAll,managementChanged=::managementChanged,removeManagementPermission=::removeManagementPermission,sharedInspect={pickGroups(listOf(it))},sharedAccept=::acceptShared,sharedDismiss={sharedGeneration++;model=model.copy(sharedOffer=null)},scopeChange=::chooseScope,reapplyNeeded={perform(it,true)},openReapplyReview=::openReapplyReview,closeReapplyReview=::closeReapplyReview,confirmReapplyReview=::applyReviewed,notificationChanged=::reapplyNotificationChanged,recheck=::recheck,bigGroupsAccept=::acceptBigGroups,bigGroupsDismiss={model=model.copy(bigGroups=emptyList())},rejectedDismiss={model=model.copy(rejectedGroupList=emptyList())},restorePickAll=::toggleAllRestore,showPick=::toggleShowPick,showPickAll=::toggleAllShow,showSelected=::showSelected,refreshHistory=::refreshHistory,autoReapplyChanged=::autoReapplyChanged,openShow={model=model.copy(showPicked=emptySet());navigate(Page.SHOW)},beforeUninstall=::beforeUninstall,uninstallDismiss={model=model.copy(uninstallCheck=null,showUninstallReadError=false)},openAppInfo=::openAppInfo,copyDiagnostics=::copyDiagnostics,backgroundWatchChanged=::backgroundWatchChanged,openDeveloperOptions={SettingsEntrypoints.developerOptions(this)},openBattery={enable->if(!model.busy)BatteryOptimization.open(this,enable)},dismissFirmwareNotice=::dismissFirmwareNotice,updateOfferAnswer=::updateCheckChanged,updateCheckChanged=::updateCheckChanged,checkUpdateNow=::checkUpdateNow,openUpdate={UpdateCheck.open(this,UpdateCheck.Release(it));model=model.copy(updateCard=null)},skipUpdate={UpdateCheck.skip(this,it);model=model.copy(updateCard=null)},pcStart={if(ShizukuStart.chosen(this))ShizukuStart.open(this) else ScopeDialogs.pcStart(this)},useShizuku=::useShizuku,wifiSetup=::wifiSetup,watchAfterUsb=::watchAfterUsb,openSecurity=::openSecuritySettings,excludeManagement={changeManagement(it,true)},resumeManagement={changeManagement(it,false)},openExcluded={navigate(Page.EXCLUDED)},
-                introMethod=::beginWith, dismissUpgrade={UpgradeNotice.dismiss(prefs);model=model.copy(afterUpdate=false)}) }
+                clearPick=::clearPick, introMethod=::beginWith, dismissUpgrade={UpgradeNotice.dismiss(prefs);model=model.copy(afterUpdate=false)})
+            }
+        }
     }
     // Leaving bluedotOFF turns a held wireless debugging off after a short grace (quick switches back keep it on).
     // The system job repeats it if the process is killed first (swiped away from recents, B-7).
     private val releaseHandler=android.os.Handler(android.os.Looper.getMainLooper())
     private val releaseHeld=Runnable{WirelessWork.release(applicationContext)}
     override fun onStart() { super.onStart(); ForegroundState.started(); releaseHandler.removeCallbacks(releaseHeld); WirelessReleaseJob.cancel(applicationContext) }
-    override fun onStop() { currentReadRetryJob?.cancel();closeReapplyReview();model=model.copy(readRetrying=false);StatusWidget.update(applicationContext);interactionOpened=0L;autoReapplyTried=false;ForegroundState.stopped(); releaseHandler.postDelayed(releaseHeld,2000); WirelessReleaseJob.schedule(applicationContext); super.onStop() }
-    override fun onPause() { val leaving=watchVisit;watchVisit=null;leaving?.pending?.cancel();ForegroundState.paused();super.onPause() }
-    override fun onResume() { super.onResume();runCatching{controls.stopPairingExpiry()};model=model.copy(wifiConnected=WifiConnection.connected(this));pendingRestore=emptySet();ForegroundState.resumed();autoReapplyArmed=true;model=model.copy(notifications=reapplyNotificationsEnabled(),usbDebugging=WatchClient.usbEnabled(this),wirelessDebugging=WatchClient.wirelessDebuggingEnabled(this),watchRunning=WatchClient.available(this),batteryUnrestricted=BatteryOptimization.unrestricted(this))
-        watchVisit=WatchVisit()
+    override fun onStop() {
+        homeSignals.nextLink()
+        wifiStatusJob?.cancel()
+        // Only a quick switch back within the existing wireless release grace can continue the visit.
+        discoveryLoss=false
+        wifiStoppedAt=android.os.SystemClock.elapsedRealtime()
+        // A retry by itself is not a return signal. If a real outage overlaps that
+        // retry, keep the unfinished return and its deadline, never the old job.
+        if(wifiReturn.recoveryPending){
+            if(model.wifiConnected && (multipleEndpoints || wifiReturn.awaitingEndpoint))reconnectOnResume=true
+        }else if(currentReadRetryJob?.isActive==true)reconnectOnResume=false
+        returnCheckedThisVisit=false
+        automaticBatch=null
+        pendingDisplay=null
+        readingDisplay=null
+        wifiReturn.stopped(reconnectOnResume)
+        currentReadRetryJob?.cancel();closeReapplyReview();model=model.copy(readRetrying=false);StatusWidget.update(applicationContext);interactionOpened=0L;autoReapplyTried=false;ForegroundState.stopped(); releaseHandler.postDelayed(releaseHeld,2000); WirelessReleaseJob.schedule(applicationContext); super.onStop() }
+    override fun onPause() {
+        packageObserver.close()
+        cancelHomeSignals()
+        wifiStatusJob?.cancel()
+        // A transient interruption is not a new visit, but must not lose a real return
+        // that was still waiting for the previous read when focus changed.
+        val deferred=wifiReturn.recoveryPending && admissionRetry?.isActive==true
+        admissionRetry?.cancel()
+        interruptedReopen=watchVisit?.let { it.reopened && (it.checkingReturn || it.queuedRead?.isActive==true) }==true
+        wifiLossJob?.cancel()
+        if(refreshJob?.isActive==true && readingDisplay==BatchRuntime.state.value.id &&
+            !wifiReturn.recoveryPending && pendingDisplay==null)pendingDisplay=readingDisplay
+        val retryWaiting=currentReadRetryJob?.isActive==true && returnRetry?.let(wifiReturn::current)==true
+        val reading=returnReading?.let(wifiReturn::current)==true
+        if(wifiReturn.waiting || retryWaiting || reading || deferred)reconnectOnResume=true
+        wifiReturn.invalidate()
+        watchDisplay?.cancel()
+        val leaving=watchVisit;disconnected();watchVisit=null;leaving?.pending?.cancel();leaving?.queuedRead?.cancel();ForegroundState.paused();super.onPause() }
+    override fun onResume() { super.onResume();runCatching{controls.stopPairingExpiry()}
+        val sameVisit=WifiReturnCheck.sameVisit(wifiStoppedAt,android.os.SystemClock.elapsedRealtime())
+        if(wifiStoppedAt!=null)wifiReturn.resumed(sameVisit && reconnectOnResume && directReturnMode())
+        if(homeWifiConnected())model=WifiReturnCheck.connectedUi(model,automaticReady())
+        else model=model.copy(wifiConnected=false,automaticReady=automaticReady())
+        pendingRestore=emptySet();ForegroundState.resumed();autoReapplyArmed=true;model=model.copy(notifications=reapplyNotificationsEnabled(),usbDebugging=WatchClient.usbEnabled(this),wirelessDebugging=WatchClient.wirelessDebuggingEnabled(this),watchRunning=WatchClient.available(this),batteryUnrestricted=BatteryOptimization.unrestricted(this))
+        watchVisit=WatchVisit().also { it.reopened=wifiStoppedAt!=null || interruptedReopen }
+        interruptedReopen=false
+        packageObserver.start()
         if(watchAfterUsbPending){watchAfterUsbPending=false;if(WatchClient.transportEnabled(this))backgroundWatchChanged(true) else model=model.copy(notice=if(ShizukuStart.chosen(this))"USB 또는 무선 디버깅을 켠 뒤 다시 시도해주세요." else "USB 디버깅이 꺼져 있어서 백그라운드 감시를 켜지 않았어요.")}
         takeSetupSecurityVisit()
-        if (::store.isInitialized) resumeCheck(); updateOnOpen() }
+        val returning=(reconnectOnResume || wifiReturn.recoveryPending && model.wifiConnected) && sameVisit
+        wifiStoppedAt=null
+        reconnectOnResume=false
+        if (::store.isInitialized) {
+            // The queued read waits for fresh Wi-Fi getters and any in-flight scan. Do not race it
+            // with a second user refresh or clear a pending retry budget on a transient pause.
+            if(returning && !checkOnResume && securityVisit==SecurityVisit.NONE &&
+                !BackgroundWatch.enabled(this) && !PcStart.chosen(this) && !ShizukuStart.chosen(this) &&
+                prefs.getBoolean("autoReapply",true) && controls.consent && controls.granted &&
+                SetupSession.current()==null && (refreshJob?.isActive==true || currentReadRetryJob?.isActive==true ||
+                    scopes.resolved && model.gate==Gate.READY) &&
+                returnGuideAllowsCheck() && wifiReturn.mayCheck(autoReapplyTried,returnCheckedThisVisit)) {
+                autoReapplyArmed=false
+                queueWifiReturn()
+            } else resumeCheck()
+            checkAttachedWatch()
+            checkBatchDisplay()
+        }
+        updateOnOpen() }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); navigateNotification(intent); openShortcut(intent); refresh() }
     override fun onSaveInstanceState(out: Bundle) { out.putString("page",model.page.name); out.putString("selected",model.selected); out.putStringArrayList("picked",ArrayList(model.picked));out.putString("query",model.query);out.putString("filter",model.filter.name);out.putString("historyView",model.historyView.name);out.putStringArrayList("homePicked",ArrayList(model.homePicked));out.putInt("restoreSkipped",model.restoreSkipped);out.putString("pageBack",model.pageBack.name);out.putInt("batchPid",android.os.Process.myPid());out.putLong("handledBatchId",handledBatchId);out.putBoolean("watchAfterUsb",watchAfterUsbPending);out.putString("securityVisit",securityVisit.name);out.putBoolean("securityReturnPending",checkOnResume&&securityVisit!=SecurityVisit.NONE);out.putBoolean("uninstallPrecheckBlocked",model.uninstallPrecheckBlocked);out.putBoolean("showUninstallReadError",model.showUninstallReadError);model.lastUninstallLeft?.let{out.putInt("lastUninstallLeft",it)};model.uninstallCheck?.let{out.putInt("uninstallCheck",it)};super.onSaveInstanceState(out) }
-    override fun onDestroy() { if(LifecycleEvents.listener===journalListener)LifecycleEvents.listener=null;discovery.close();wifiObserver?.close();unregisterReceiver(packageChanges); super.onDestroy() }
+    override fun onDestroy() { packageObserver.close();cancelHomeSignals();if(LifecycleEvents.listener===journalListener)LifecycleEvents.listener=null;discovery.close();wifiObserver?.close();unregisterReceiver(packageChanges); super.onDestroy() }
     private fun navigateNotification(intent: Intent?) {
         if (intent?.action != "app.bluedotoff.REAPPLY") return
         // An external Intent only navigates. No automatic setter is reachable here.
@@ -347,17 +647,9 @@ class MainActivity : ComponentActivity() {
         setIntent(Intent(intent).apply{action=null;removeExtra("target");removeExtra("check")})
     }
     private var shortcutPage:Page?=null
-    private val SHORTCUT="app.bluedotoff.SHORTCUT"
-    /** Long-press shortcuts (1.3.0, owner 2026-10-28). Labels follow the app language, so they are set at each start. */
-    private fun publishShortcuts()=runCatching{
-        fun item(id:String,label:String,page:Page)=android.content.pm.ShortcutInfo.Builder(this,id).setShortLabel(UiText.text(this,label))
-            .setIcon(android.graphics.drawable.Icon.createWithResource(this,R.mipmap.ic_launcher))
-            .setIntent(Intent(this,MainActivity::class.java).setAction(SHORTCUT).putExtra("page",page.name)).build()
-        getSystemService(android.content.pm.ShortcutManager::class.java).dynamicShortcuts=listOf(item("history","기록 보기",Page.HISTORY),item("add","앱 추가",Page.PICK))
-    }
     /** Like a notification, a shortcut only navigates, and only on the ready screens (never during setup). */
     private fun openShortcut(intent:Intent?){
-        if(intent?.action!=SHORTCUT)return
+        if(intent?.action!=HomeShortcuts.ACTION)return
         val page=when(intent.getStringExtra("page")){Page.HISTORY.name->Page.HISTORY;Page.PICK.name->Page.PICK;else->null}
         setIntent(Intent(intent).apply{action=null;removeExtra("page")})
         if(page==null)return
@@ -396,52 +688,386 @@ class MainActivity : ComponentActivity() {
     private var recoveredNotice:String?=null
     /** Read again after each check: this visit's helper may have just found a new system (Codex review 2026-10-19). */
     private fun firmwareNotice()=prefs.getBoolean("firmwareUnverified",false)&&prefs.getString("firmwareNoticeDismissed","")!=prefs.getString("firmwareProfile","")
-    private fun refresh(userAction:Boolean=false,mode:Check=Check.AUTO,only:Set<String> = emptySet(),readAttempt:Int=0) {
+    private fun directReturnMode()=ForegroundState.active &&
+        !BackgroundWatch.enabled(this) && !PcStart.chosen(this) && !ShizukuStart.chosen(this) &&
+        prefs.getBoolean("autoReapply",true) && controls.consent && controls.granted &&
+        SetupSession.current()==null
+    private fun directReturnEligible()=ForegroundState.canStartTargets && watchVisit!=null && directReturnMode()
+    private fun returnGuideAllowsCheck()=!AutoBlocker.isGuide(model.compatibility) ||
+        wifiReturn.recoveryPending && model.compatibility==AutoBlocker.CONNECTION_HINT
+    private fun directReturnAllowed()=directReturnEligible() && homeWifiConnected()
+
+    private suspend fun awaitReadIdle(){
+        while(true){
+            val reading=refreshJob
+            val retry=currentReadRetryJob
+            when{
+                reading?.isActive==true->reading.join()
+                retry?.isActive==true->retry.join()
+                BatchRuntime.state.value.busy->BatchRuntime.state.first{!it.busy}
+                model.busy->androidx.compose.runtime.snapshotFlow{model.busy}.first{!it}
+                else->return
+            }
+        }
+    }
+    // A successful target batch cannot certify unrelated rows. If its coverage was
+    // invalidated in flight, do a single read of the registry on the same connection.
+    private fun checkBatchDisplay(){
+        val owner=watchVisit?:return
+        val id=pendingDisplay?:return
+        val token=wifiReturn.token()
+        lifecycleScope.launch {
+            delay(500)
+            if(owner!==watchVisit || !wifiReturn.current(token))return@launch
+            if(kotlinx.coroutines.withTimeoutOrNull(5_000L){awaitReadIdle()}==null)return@launch
+            if(owner!==watchVisit || !wifiReturn.current(token) || pendingDisplay!=id)return@launch
+            pendingDisplay=null
+            if(!directReturnAllowed() || wifiReturn.recoveryPending || wifiReturn.waiting ||
+                BatchRuntime.state.value.id!=id || refreshJob?.isActive==true ||
+                currentReadRetryJob?.isActive==true || securityVisit!=SecurityVisit.NONE ||
+                !scopes.resolved || !model.needsBatchDisplayRead())return@launch
+            refresh(mode=Check.REGISTERED,returnToken=token,displayOnly=true)
+        }
+    }
+
+    // A service notification is only a hint. It may fill in a missed Wi-Fi edge, but
+    // cannot by itself prove either the loss or the return of a usable connection.
+    private fun handleReturnEndpoint(previous:Int?,current:Int?):Boolean {
+        // Discovery may settle while the notification shade has focus. Remember
+        // that resolution for onResume without starting any work while paused.
+        // The discovery callback reports (null, null) only on a multiplicity
+        // change. From two to zero, managed mode must rediscover its own port.
+        val clearedOverlap=previous==null && current==null && !multipleEndpoints
+        if(current!=null || clearedOverlap)wifiReturn.endpointResolved()
+        if(!directReturnEligible())return false
+        if(!homeWifiConnected()){
+            if(model.wifiConnected && !wifiReturn.recoveryPending && previous!=null){
+                wifiTrace("offline-observed")
+                val overlapping=multipleEndpoints
+                wifiChanged(false)
+                discoveryLoss=wifiReturn.recoveryPending
+                endpointPort=current
+                multipleEndpoints=overlapping
+                if(current==null)return true
+            }
+            // A new service can precede the live Wi-Fi getters long after the loss probe
+            // stopped. Only an outstanding recovery can wait on this hint. The request
+            // still needs real Wi-Fi before admission and again before transport.
+            if(!wifiReturn.recoveryPending)return false
+        }
+        val token=returnReading
+        if(token!=null && wifiReturn.current(token)){
+            // Includes the gap after completion and before releaseHandler consumes the result.
+            // Learning the first port is not a reason to erase fresh evidence.
+            if(!multipleEndpoints && (previous==null || current==previous))return true
+            disconnected()
+            model=model.copy(connected=false)
+            val replay=wifiReturn.replacePort(token,ambiguous=current==null)
+            returnCheckedThisVisit=true
+            wifiTrace(if(!replay)"port-retired" else if(current==null)"port-wait" else "port-recheck")
+            if(replay && current!=null)queueWifiReturn()
+            return true
+        }
+        // Retire a second known rotation even while the replacement is in the
+        // queue. It must not launch another transport based on an outdated hint.
+        if(wifiReturn.recoveryPending && wifiReturn.replayedPort && previous!=null && current!=previous){
+            disconnected()
+            model=model.copy(connected=false)
+            wifiReturn.replacePort(wifiReturn.token())
+            returnCheckedThisVisit=true
+            wifiTrace("port-retired")
+            return true
+        }
+        // No advertised port is normal when automatic management must first turn
+        // on wireless debugging. Multiple live candidates, however, are ambiguous.
+        // Preserve the existing delay and retry budget until that overlap clears.
+        if(multipleEndpoints && wifiReturn.recoveryPending){
+            disconnected()
+            model=model.copy(connected=false)
+            wifiTrace("port-wait")
+            return true
+        }
+        if((current!=null || clearedOverlap) && wifiReturn.recoveryPending){
+            wifiTrace("service-return")
+            queueWifiReturn()
+            return true
+        }
+        return false
+    }
+
+    private fun wifiTrace(stage:String){
+        // Fixed stage names only. No network identifiers, ports, targets or device state.
+        android.util.Log.i("bluedotOFF","wifi-return: "+stage)
+    }
+
+    private fun homeWifiChanged(change:HomeWifiObserver.Change){
+        when(change){
+            HomeWifiObserver.Change.LOST->{
+                // Discovery may already have seen this outage. Keep its pending request
+                // and any ambiguous service set. Always revoke a read in progress.
+                val sameLoss=discoveryLoss && !model.wifiConnected && wifiReturn.recoveryPending
+                discoveryLoss=false
+                if(sameLoss && returnReading?.let(wifiReturn::current)!=true &&
+                    admissionRetry?.isActive!=true && currentReadRetryJob?.isActive!=true)return
+                val overlap=multipleEndpoints
+                val port=endpointPort
+                wifiChanged(false)
+                if(sameLoss){
+                    multipleEndpoints=overlap
+                    endpointPort=port
+                }
+            }
+            HomeWifiObserver.Change.READY->wifiChanged(true)
+            HomeWifiObserver.Change.REPLACED->{
+                // A -> A+B -> B never went offline. Supersede A's read without showing
+                // a disconnect, dropping B's service hints or restarting a working helper.
+                if(!directReturnMode() || WatchClient.available(this) || !prefs.getBoolean("welcomed",false) ||
+                    refreshJob?.isActive!=true && model.visibleEntries.none{it.enabled})return
+                disconnected()
+                model=model.copy(connected=false)
+                cancelWifiReturn()
+                homeSignals.nextLink()
+                wifiReturn.linkLost(true)
+                wifiTrace("handoff")
+                wifiChanged(true)
+            }
+        }
+    }
+
+    private fun wifiChanged(connected:Boolean){
+        if(connected)discoveryLoss=false
+        model=model.copy(automaticReady=automaticReady(),wifiConnected=connected)
+        wifiStatusJob?.cancel()
+        if(!connected){
+            if(!WatchClient.available(this)){
+                disconnected()
+                model=model.copy(connected=false)
+            }
+            cancelWifiReturn()
+            val visit=watchVisit
+            val direct=directReturnMode()
+            if(!WatchClient.available(this)){
+                homeSignals.nextLink()
+                wifiReturn.linkLost(direct)
+                if(direct){
+                    endpointPort=null
+                    multipleEndpoints=false
+                    wifiTrace("loss")
+                }
+            }
+            if(visit!=null && directReturnEligible() && wifiReturn.recoveryPending &&
+                model.visibleEntries.any { it.enabled }){
+                wifiLossJob=lifecycleScope.launch {
+                    if(WifiReturnCheck.confirmRecovery { homeWifiConnected() } &&
+                        visit===watchVisit && directReturnAllowed() && !wifiReturn.waiting &&
+                        wifiReturn.recoveryPending)queueWifiReturn()
+                }
+            }
+        } else {
+            // Leave the bounded loss probe running until a getter also sees the new link.
+            // It never attempts a connection, restarts the watch or initiates a refresh.
+            if(ForegroundState.active)wifiStatusJob=lifecycleScope.launch {
+                if(WifiReturnCheck.awaitLink{homeWifiConnected()}){
+                    wifiLossJob?.cancel()
+                    model=WifiReturnCheck.connectedUi(model,automaticReady())
+                }
+            }
+        }
+        if(connected && directReturnMode() &&
+                prefs.getBoolean("welcomed",false) &&
+                (refreshJob?.isActive==true || model.visibleEntries.any{it.enabled})) {
+            // Android can deliver this while the notification shade still has focus.
+            if(watchVisit==null)reconnectOnResume=true else queueWifiReturn()
+        } else {
+            if(connected)autoReapplyArmed=true
+            if(ForegroundState.canStartTargets&&!model.busy){
+                if(connected&&BackgroundWatch.enabled(this)&&!WatchClient.available(this)&&SetupSession.current()==null)resumeCheck() else refresh()
+            }
+        }
+    }
+    private fun displayReadUnavailable(error:Exception)=CurrentReadIssue.retryable(error) ||
+        error is WirelessWork.ServiceNotFound || error is app.bluedotoff.adb.LocalAdbStageException &&
+            error.state in setOf(LocalAdbState.ADB_DISCOVERY_FAILED,LocalAdbState.ADB_CONNECTION_FAILED)
+
+    private fun finishObsoleteCheck(){
+        model=model.copy(gate=if(model.gate!=Gate.CHECKING)model.gate else
+            if(model.visibleEntries.isNotEmpty() || model.automaticReady)Gate.READY else Gate.NOT_RUNNING,
+            rechecking=false,wirelessConnecting=false,checkingRegistered=false,scanProgress=null,loadingApps=false)
+    }
+
+    // A failed admission is different from a failed read. The latter keeps the original
+    // CurrentReadRetry policy. The former gets at most one more evaluation on this link.
+    private fun retryAdmission(visit:WatchVisit,token:Long,lateLink:Boolean=false){
+        if(visit!==watchVisit || !directReturnEligible() || !wifiReturn.current(token) ||
+            !wifiReturn.recoveryPending)return
+        if(multipleEndpoints || currentReadRetryJob?.isActive==true && returnRetry==token)return
+        if(!wifiReturn.reserveRetry(token)){
+            wifiTrace("admission-retry-used")
+            return
+        }
+        wifiTrace(if(lateLink)"await-late-link" else "admission-deferred")
+        admissionRetry?.cancel()
+        shortDeferral=token.takeUnless{lateLink}
+        admissionRetry=lifecycleScope.launch {
+            // awaitLink already sampled for 11.5 s. One last getter at about +25 s.
+            delay(if(lateLink)13_500L else 1_500L)
+            if(visit!==watchVisit || !wifiReturn.current(token) || !wifiReturn.recoveryPending ||
+                !directReturnAllowed() || wifiReturn.waiting)return@launch
+            admissionRetry=null
+            queueWifiReturn()
+        }
+    }
+
+    private fun queueWifiReturn(){
+        val visit=watchVisit?:return
+        // Later notifications join the short delay. They may still wake the late
+        // link wait, which otherwise needs a final getter with no notification.
+        if(wifiReturn.awaitingEndpoint || multipleEndpoints ||
+            admissionRetry?.isActive==true && shortDeferral?.let(wifiReturn::current)==true ||
+            wifiReturn.waiting ||
+            returnReading?.let(wifiReturn::current)==true ||
+            currentReadRetryJob?.isActive==true && returnRetry?.let(wifiReturn::current)==true)return
+        // A new link notification can beat the late getter. The old timer no longer
+        // belongs to this request and must not turn a later reopen into a recovery.
+        // The short admission delay is still protected by the guard above.
+        admissionRetry?.cancel()
+        admissionRetry=null
+        shortDeferral=null
+        val lastCheck=liveReadGeneration
+        wifiTrace("queued")
+        wifiReturn.request(lifecycleScope,
+            connected={homeWifiConnected()},
+            awaitIdle={
+                awaitReadIdle()
+                // A short stop cancels the job that normally enforces this delay.
+                // The same retry budget is checked again immediately before reading.
+                val remaining=homeRetryDue-android.os.SystemClock.elapsedRealtime()
+                if(wifiReturn.recoveryPending && remaining>0){
+                    delay(remaining)
+                    awaitReadIdle()
+                }
+            },
+            allowed={
+                // The original edge can precede the Android getters, especially after the shade.
+                model=WifiReturnCheck.connectedUi(model,automaticReady())
+                visit===watchVisit && !multipleEndpoints && directReturnAllowed() && model.automaticReady &&
+                    prefs.getBoolean("welcomed",false) && scopes.resolved && wifiReturn.mayCheck(autoReapplyTried,returnCheckedThisVisit) &&
+                    securityVisit==SecurityVisit.NONE && returnGuideAllowsCheck() &&
+                    WifiReturnCheck.ready(model)
+            },
+            missed={token,late->retryAdmission(visit,token,late)},
+            start={token->
+                val alreadyChecked=liveReadGeneration!=lastCheck && !model.lastCheckFailed && model.connected &&
+                    model.visibleEntries.filter{it.enabled}.all{it.identity.packageName in model.freshPackages}
+                if(!alreadyChecked && !homeReadRetries.ready("home",android.os.SystemClock.elapsedRealtime())){
+                    wifiTrace("read-budget-wait")
+                    return@request
+                }
+                if(alreadyChecked){
+                    val recovery=wifiReturn.claimRecovery()
+                    if(recovery)autoReapplyTried=false
+                    // A real full read completed while waiting. Consume it once, even if resume
+                    // disarmed its ordinary completion. Local/offline/cache reads cannot enter here.
+                    returnCheckedThisVisit=true
+                    maybeAutoReapply(token.takeIf{recovery})
+                }else{
+                    refresh(mode=Check.REGISTERED,returnToken=token)
+                    if(returnReading!=token)retryAdmission(visit,token)
+                }
+            })
+    }
+    private fun refresh(userAction:Boolean=false,mode:Check=Check.AUTO,requested:Set<String> = emptySet(),readAttempt:Int=0,
+                        returnToken:Long?=null,displayOnly:Boolean=false) {
+        startRefresh(userAction,mode,requested,readAttempt,returnToken,displayOnly,null)
+    }
+    private fun startRefresh(userAction:Boolean,mode:Check,requested:Set<String>,readAttempt:Int,
+                             returnToken:Long?,displayOnly:Boolean,signal:HomeSignals.Read?) {
         if(model.reapplyReview!=null&&mode!=Check.LOCAL)return
         if(currentReadRetryJob?.isActive==true&&readAttempt==0&&!userAction&&mode!=Check.LOCAL)return
         if(((!userAction||readAttempt>0)&&SetupSession.current()!=null)||model.busy||BatchRuntime.state.value.busy||refreshJob?.isActive==true)return
         if(mode!=Check.LOCAL){
-            if(userAction&&readAttempt==0)homeReadRetries.clear("home")
+            if(userAction&&readAttempt==0){homeReadRetries.clear("home");homeRetryDue=0L}
             currentReadRetryJob?.cancel();model=model.copy(readRetrying=false)
         }
         val visit=watchVisit
-        var allowImmediateReapply=true
+        if(visit!=null)visit.checkingReturn=mode==Check.RETURN
+        val link=wifiReturn.link
+        // userAction also covers real onResume reads. Retain the original intent
+        // rather than arming an ordinary manual refresh after an incomplete reply.
+        val retryArmed=signal==null && autoReapplyArmed && !displayOnly && returnToken==null
+        // A focus-only resume can set the shared arm while a manual read (or
+        // its retry) is in flight. Only the initiating visit may use that intent.
+        fun armedForRead()=autoReapplyArmed && (!userAction || retryArmed && visit===watchVisit)
+        val startedWithoutPort=endpointPort==null
+        fun validReturn()=link==wifiReturn.link && (signal==null || signal.current()) && (if(returnToken!=null)
+            visit!=null && visit===watchVisit && wifiReturn.current(returnToken) && !multipleEndpoints && directReturnAllowed() &&
+                scopes.resolved && scopes.pending==null && scopes.requested==null
+            else mode!=Check.RETURN || visit!=null && visit===watchVisit)
+        readingDisplay=if(displayOnly)BatchRuntime.state.value.id else null
+        returnReading=returnToken.takeUnless{displayOnly}
+        val homeCheck=HomeCheck()
+        if(signal==null && mode!=Check.LOCAL && mode!=Check.HISTORY)visit?.checked=emptyMap()
+        var only=requested
+        var checkedReturn=false
+        var recoveredToken:Long?=null
+        var allowImmediateReapply=!displayOnly && signal==null
+        var signalComplete=false
+        signalReading=if(signal!=null)requested else emptySet()
         val job=lifecycleScope.launch {
             var readOnlyPhase=true
             try {
                 prefs.getString("setupNotice",null)?.let{cleanupNotice=it;prefs.edit().remove("setupNotice").apply()}
-                val entries=withContext(Dispatchers.IO){markLocalEvents()}
+                val entries=withContext(Dispatchers.IO){if(signal!=null)store.entries() else markLocalEvents()}
+                if(signal!=null && (!validReturn() || !entries.containsAll(signal.records.values)))return@launch
+                // A loss/handoff while the journal was loading already invalidated this
+                // read. Do not paint "connected" from the old debugging switch.
+                if(link!=wifiReturn.link){
+                    finishObsoleteCheck()
+                    return@launch
+                }
                 // The saved records set the background now, not after the watch start: blue for those seconds read as
                 // "something was unhidden" (owner 2026-10-22).
                 // A record that changed since the last read (the watch re-hid the app) is newer than that read: the old
                 // "shown" read must not make Detail say "재적용 필요" (Codex 2026-10-22). A later read marks it fresh again.
                 val changed=entries.filterNot{it in model.entries}.map{it.identity.packageName}.toSet()
                 model=model.copy(journalProblem=false,entries=entries,freshPackages=model.freshPackages-changed)
-                if(userAction&&readAttempt==0&&watchConfigured()){
+                if(userAction&&readAttempt==0&&watchConfigured() && !(mode==Check.RETURN && visit?.queuedRead!=null)){
                     // Home hides the "멈춰 있어요" card while a stopped watch is being started.
                     if(visit!=null&&!visit.replayed){visit.pending?.cancel();visit.pending=null}
                     startHomeWatch()?.let{deferHomeWatch(visit,it)}
                 }
                 model=model.copy(applicationScope=scopes.current,scopePending=scopes.pending!=null||scopes.requested!=null,scopeResolved=scopes.resolved,entries=entries,firmwareNotice=firmwareNotice(),reapplyNotify=prefs.getBoolean("reapplyNotify",true),autoReapply=prefs.getBoolean("autoReapply",true),backgroundWatch=BackgroundWatch.enabled(this@MainActivity),usbDebugging=WatchClient.usbEnabled(this@MainActivity),wirelessDebugging=WatchClient.wirelessDebuggingEnabled(this@MainActivity),watchRunning=WatchClient.available(this@MainActivity),watchAcknowledged=BackgroundWatch.acknowledged(this@MainActivity),notifications=reapplyNotificationsEnabled(),automaticReady=automaticReady(),connected=controls.wireless||WatchClient.available(this@MainActivity),autoManagement=controls.consent,autoPermission=controls.granted,paired=getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this@MainActivity).exists,updateCheck=UpdateCheck.enabled(this@MainActivity),updateOffer=!UpdateCheck.asked(this@MainActivity),latestVersion=UpdateCheck.latest(this@MainActivity),pcOnly=PcStart.chosen(this@MainActivity),shizuku=ShizukuStart.chosen(this@MainActivity),shizukuInstalled=ShizukuStart.installed(this@MainActivity),shizukuIssue=shizukuIssue())
-                if(mode==Check.LOCAL)return@launch
+                if(mode==Check.LOCAL||!validReturn())return@launch
+                if(returnToken!=null && !displayOnly && (!WifiReturnCheck.ready(model) ||
+                    securityVisit!=SecurityVisit.NONE || !returnGuideAllowsCheck()))return@launch
+                // The watch can change the journal while paused. Decide after reloading it, before opening a connection.
+                only=if(mode==Check.RETURN && requested.isEmpty()) {
+                    if(visit==null || visit!==watchVisit)return@launch
+                    // model.automaticReady was populated immediately above, after the journal read.
+                    model.returnRead(changes.remaining(),!autoReapplyTried &&
+                        prefs.getBoolean("autoReapply",true) && automaticReady(),
+                        reopened=visit.reopened && SetupSession.current()==null && !returnCheckedThisVisit)
+                        ?: return@launch
+                } else requested
                 if(!prefs.getBoolean("welcomed",false)){model=model.copy(gate=Gate.WELCOME);return@launch}
                 if(!DeviceSupport.basic()){model=model.copy(gate=Gate.UNSUPPORTED,compatibility="Samsung One UI 9 이상에서 지원 여부를 확인할 수 있어요.");return@launch}
                 val dev=Settings.Global.getInt(contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1
                 val wireless=controls.wireless
                 val paired=getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(this@MainActivity).exists
-                if(!WatchClient.available(this@MainActivity)&&(ShizukuStart.chosen(this@MainActivity)||!dev||!WifiConnection.connected(this@MainActivity)||!paired||(!wireless&&!model.automaticReady))){
-                    model=model.copy(gate=if(entries.any{it.enabled}||model.automaticReady)Gate.READY else Gate.NOT_RUNNING,connected=false,freshPackages=emptySet(),pairingExpired=false,compatibility=when{!dev->"개발자 옵션을 켜주세요.";ShizukuStart.chosen(this@MainActivity)->"Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요.";PcStart.chosen(this@MainActivity)->"PC에서 bluedotOFF를 다시 시작해주세요.";!WifiConnection.connected(this@MainActivity)->"Wi-Fi에 연결해주세요.";!paired->"이 기기를 한 번 페어링해주세요.";model.automaticReady->"필요할 때 자동으로 연결해요.";else->"무선 디버깅을 켜주세요."})
+                if(!WatchClient.available(this@MainActivity)&&(ShizukuStart.chosen(this@MainActivity)||!dev||!homeWifiConnected()||!paired||(!wireless&&!model.automaticReady))){
+                    model=model.copy(gate=if(entries.any{it.enabled}||model.automaticReady)Gate.READY else Gate.NOT_RUNNING,connected=false,freshPackages=emptySet(),pairingExpired=false,compatibility=when{!dev->"개발자 옵션을 켜주세요.";ShizukuStart.chosen(this@MainActivity)->"Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요.";PcStart.chosen(this@MainActivity)->"PC에서 bluedotOFF를 다시 시작해주세요.";!homeWifiConnected()->"Wi-Fi에 연결해주세요.";!paired->"이 기기를 한 번 페어링해주세요.";model.automaticReady->"필요할 때 자동으로 연결해요.";else->"무선 디버깅을 켜주세요."})
                     return@launch
                 }
                 if(!scopes.resolved){openBackend();return@launch}
-                val prepared=withContext(Dispatchers.IO){StartupScanHandoff.cache.take(Build.FINGERPRINT,BootSession.current(this@MainActivity),entries)}
+                val prepared=if(signal!=null || returnToken!=null || mode==Check.RETURN)null else withContext(Dispatchers.IO){StartupScanHandoff.cache.take(Build.FINGERPRINT,BootSession.current(this@MainActivity),entries)}
                 if(prepared!=null&&securityVisit==SecurityVisit.NONE){
-                    startupScanAdopted=true;changedPackages.clear()
-                    lastHistoryElapsed=android.os.SystemClock.elapsedRealtime();clock.fullChecked(lastHistoryElapsed)
+                    startupScanAdopted=true
+                    lastHistoryElapsed=android.os.SystemClock.elapsedRealtime()
+                    if(visit===watchVisit)clock.fullChecked(lastHistoryElapsed)
                     val scan=prepared.discovery
                     scanStamp=ScanStamp(Build.FINGERPRINT,packageEpoch,android.os.SystemClock.elapsedRealtime())
                     model=model.copy(gate=Gate.READY,entries=entries,candidates=prepared.snapshots,discovered=scan.apps,
-                        historyAvailable=scan.historyAvailable,metrics=scan.metrics,loadingApps=false,
+                        historyAvailable=scan.historyAvailable,historyReadFailed=!scan.historyAvailable,metrics=scan.metrics,loadingApps=false,
                         connected=wireless||WatchClient.available(this@MainActivity),automaticReady=automaticReady(),freshPackages=emptySet(),compatibility="앱 확인 완료",rechecking=false,wirelessConnecting=false,lastCheckFailed=false,pairingExpired=false,lastCheckedAt=System.currentTimeMillis(),firmwareNotice=firmwareNotice(),
                         notice=cleanupNotice,notificationOffer=!notificationsEnabled()&&!prefs.getBoolean("notificationExplained",false))
                     rememberCheck()
@@ -450,19 +1076,21 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
                 // Background triggers never connect by themselves when the app manages wireless debugging.
-                if(!WatchClient.available(this@MainActivity)&&!userAction&&(!wireless||controls.consent&&controls.granted)){
+                if(signal==null&&!WatchClient.available(this@MainActivity)&&!userAction&&returnToken==null&&(!wireless||controls.consent&&controls.granted)){
                     model=model.copy(gate=Gate.READY,connected=false,freshPackages=emptySet(),compatibility=if(AutoBlocker.isGuide(model.compatibility))model.compatibility else "필요할 때 자동으로 연결해요.")
                     return@launch
                 }
                 startupScanAdopted=false
-                val reuseInventory=model.discovered.isNotEmpty()&&when(mode){Check.FULL->false;Check.REGISTERED,Check.HISTORY->true;else->cacheValid()}
+                val reuseInventory=signal!=null || displayOnly || model.discovered.isNotEmpty()&&when(mode){Check.FULL->false;Check.REGISTERED,Check.HISTORY,Check.RETURN->true;else->cacheValid()}
                 // Set-up users keep their screen and see a small progress line; the full-screen check is for first use only.
                 val quiet=model.gate==Gate.READY||prefs.getBoolean("welcomed",false)&&scopes.resolved
                 // Without the watch the check first opens a wireless debugging connection (up to 15 s): say so (owner 2026-10-22).
                 model=if(quiet)model.copy(gate=Gate.READY,rechecking=true,wirelessConnecting=!WatchClient.available(this@MainActivity),scanProgress=null,checkingRegistered=reuseInventory,loadingApps=!reuseInventory)
                     else model.copy(gate=Gate.CHECKING,scanProgress=null,checkingRegistered=reuseInventory,loadingApps=!reuseInventory,compatibility="앱 확인 중…")
-                val snapshots=mutableListOf<Snapshot>();val epoch=packageEpoch
-                val knownApps=model.discovered;var refreshedHistory:List<DiscoveredApp>?=null
+                val refreshRecent=signal==null && !displayOnly && (mode!=Check.RETURN || only.isNotEmpty() || model.page==Page.HISTORY || lastHistoryElapsed==0L ||
+                    android.os.SystemClock.elapsedRealtime()-lastHistoryElapsed>=60_000L)
+                val snapshots=mutableListOf<Snapshot>();val epoch=packageEpoch;val mark=changes.mark()
+                val knownApps=model.discovered;var refreshedHistory:List<DiscoveredApp>?=null;var historyReadFailed=false
                 val scan=withContext(Dispatchers.IO){
                     val coroutine=currentCoroutineContext()
                     var reportedPercent=-1
@@ -475,120 +1103,259 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    localBatch(userAction){
+                    localBatch(userAction||returnToken!=null,stillWanted=::validReturn){
+                    if(signal!=null && !validReturn())throw CancellationException()
+                    if(returnToken!=null && !displayOnly)wifiTrace("reading")
                     val firmware=backend.verify();val boot=BootSession.current(this@MainActivity)
                     val found=if(reuseInventory){
-                        // Only the apps Android reported as changed (plus their shared-group members), or all registered apps.
+                        // A stopped return with automatic management reads the registry even if no signal arrived.
                         val all=store.entries()
-                        val wanted=when{mode==Check.HISTORY->emptyList<String>()
-                            only.isEmpty()->all.map{it.identity.packageName}
-                            else->all.filter{e->(listOf(e.identity)+e.groupIdentities).any{it.packageName in only}}.flatMap{e->listOf(e.identity.packageName)+e.groupIdentities.map{it.packageName}}.distinct()}
+                        val wanted=if(mode==Check.HISTORY)emptyList() else registeredReads(all,only)
+                        if(signal!=null && (!all.containsAll(signal.records.values) || wanted.toSet()!=requested))throw CancellationException()
                         reportScan(0,wanted.size)
                         val current=wanted.mapIndexed{index,pkg->
                             val snapshot=try{backend.read(pkg)}catch(_:PackageManager.NameNotFoundException){null}
                             reportScan(index+1,wanted.size)
                             pkg to snapshot
                         }.toMap()
+                        if(signal!=null && !validReturn())throw CancellationException()
+                        homeCheck.recordRead(current)
                         snapshots.addAll(current.values.filterNotNull())
-                        if(current.isNotEmpty())check(store.transform{e->if(e.identity.packageName in current)Reconcile.read(e,current[e.identity.packageName],firmware.key,boot,current){backend.read(e.identity.packageName)} else e}){"복원 기록을 저장하지 못해서 바꾸지 않았어요."}
-                        if(mode!=Check.HISTORY){if(only.isEmpty())changedPackages.clear() else changedPackages.removeAll(current.keys)}
-                        // The connection is open anyway: refresh the display-only location history (about a second)
-                        // so apps used since the last full check appear. Inventory and its 30-minute expiry are unchanged.
-                        refreshedHistory=runCatching{backend.refreshHistory(knownApps){coroutine.ensureActive()}}.getOrNull()
+                        if(current.isNotEmpty())check(store.transform{e->if(e.identity.packageName in current)homeCheck.read(e,current,firmware.key,boot){backend.read(e.identity.packageName)} else e}){"복원 기록을 저장하지 못해서 바꾸지 않았어요."}
+                        // Avoid redundant location history scans while switching quickly. Keep its own clock.
+                        if(refreshRecent)refreshedHistory=try {
+                            backend.refreshHistory(knownApps){coroutine.ensureActive()}
+                        } catch(cancel:CancellationException){throw cancel} catch(_:Exception){historyReadFailed=true;null}
                         null
                     }else{
                         val prepared=StartupScan.read({firmware},store::entries,
                             {capture->backend.discover(checkCancelled={coroutine.ensureActive()},onSnapshot=capture,onProgress=reportScan)},
                             {pkg->try{backend.read(pkg)}catch(_:PackageManager.NameNotFoundException){null}},
-                            {targets,fw->check(store.transform{e->Reconcile.read(e,targets[e.identity.packageName],fw.key,boot,targets){backend.read(e.identity.packageName)}}){"복원 기록을 저장하지 못해서 바꾸지 않았어요."};store.entries()},
+                            {targets,fw->check(store.transform{e->homeCheck.read(e,targets,fw.key,boot){backend.read(e.identity.packageName)}}){"복원 기록을 저장하지 못해서 바꾸지 않았어요."};store.entries()},
                             boot,{coroutine.isActive})
                         snapshots.addAll(prepared.snapshots)
                         prepared.discovery
                     }
                     // B-1: on app open, settle shared groups an interruption left PENDING (checked; never from the watch).
                     readOnlyPhase=false
-                    recoveredNotice=recoverInterrupted()
-                    runCatching{ReapplyNotification.clear(this@MainActivity)}
+                    // A network edge is not an explicit request to roll back an interrupted shared group.
+                    if(signal==null && returnToken==null && link==wifiReturn.link)recoveredNotice=recoverInterrupted()
                     found
                 }}
-                homeReadRetries.clear("home")
+                if(!validReturn()){
+                    finishObsoleteCheck()
+                    return@launch
+                }
+                if(signal==null && !displayOnly){
+                    homeReadRetries.clear("home")
+                    homeRetryDue=0L
+                    runCatching{ReapplyNotification.clear(this@MainActivity)}
+                }
                 CurrentReadRecovery.complete(this@MainActivity,snapshots.map{it.identity.packageName})
                 model=model.copy(watchReadPending=CurrentReadRecovery.pendingNames().size,pendingReadPackages=CurrentReadRecovery.pendingNames(),readRetryInterrupted=CurrentReadRecovery.interrupted(this@MainActivity))
-                val checkedNow=android.os.SystemClock.elapsedRealtime();lastHistoryElapsed=checkedNow
+                val checkedNow=android.os.SystemClock.elapsedRealtime()
+                if(scan!=null || refreshedHistory!=null)lastHistoryElapsed=checkedNow
                 recoveredNotice?.let{cleanupNotice=it;recoveredNotice=null}
                 val fullCheck=mode!=Check.HISTORY&&only.isEmpty()
-                if(fullCheck)clock.fullChecked(checkedNow)
-                if(scan!=null){changedPackages.clear();scanStamp=ScanStamp(Build.FINGERPRINT,epoch,android.os.SystemClock.elapsedRealtime());model=model.copy(discovered=scan.apps,historyAvailable=scan.historyAvailable,metrics=scan.metrics)}
-                else refreshedHistory?.let{if(epoch==packageEpoch&&model.discovered===knownApps)model=model.copy(discovered=it,historyAvailable=true)}
-                model=model.copy(gate=Gate.READY,scanProgress=null,rechecking=false,wirelessConnecting=false,lastCheckFailed=false,pairingExpired=false,checkingRegistered=false,lastCheckedAt=if(fullCheck)System.currentTimeMillis() else model.lastCheckedAt,entries=store.entries(),candidates=if(mode==Check.HISTORY||only.isNotEmpty())model.candidates.filterNot{c->snapshots.any{it.identity.packageName==c.identity.packageName}}+snapshots else snapshots,loadingApps=false,connected=controls.wireless||WatchClient.available(this@MainActivity),automaticReady=automaticReady(),freshPackages=if(!controls.wireless&&!WatchClient.available(this@MainActivity))emptySet() else if(mode==Check.HISTORY||only.isNotEmpty())model.freshPackages+snapshots.map{it.identity.packageName} else snapshots.map{it.identity.packageName}.toSet(),compatibility="앱 확인 완료",notice=cleanupNotice,notificationOffer=!notificationsEnabled()&&!prefs.getBoolean("notificationExplained",false),firmwareNotice=firmwareNotice())
+                // An obsolete read may display its results, but cannot mark a newer visit fresh.
+                if(fullCheck && visit===watchVisit && validReturn()){
+                    if(returnToken==null && !displayOnly && visit!=null && armedForRead() && directReturnAllowed() &&
+                        wifiReturn.claimRecovery()){
+                        if(!userAction)recoveredToken=wifiReturn.token()
+                        autoReapplyTried=false
+                        returnCheckedThisVisit=false
+                    }
+                    clock.fullChecked(checkedNow)
+                    if(visit!=null)liveReadGeneration++
+                }
+                if(mode!=Check.HISTORY && visit!=null && visit===watchVisit && validReturn()){
+                    changes.consumed(mark,if(scan!=null) null else homeCheck.observed)
+                    if(signal==null)visit.checked=if(displayOnly)emptyMap() else homeCheck.returned.toMap()
+                }
+                if(scan!=null){scanStamp=ScanStamp(Build.FINGERPRINT,epoch,android.os.SystemClock.elapsedRealtime());model=model.copy(discovered=scan.apps,historyAvailable=scan.historyAvailable,historyReadFailed=!scan.historyAvailable,metrics=scan.metrics)}
+                else if(epoch==packageEpoch && model.discovered===knownApps){
+                    if(historyReadFailed)model=model.copy(historyReadFailed=true)
+                    else refreshedHistory?.let { model=model.copy(discovered=it,historyAvailable=true,historyReadFailed=false) }
+                }
+                val latestEntries=store.entries()
+                val (candidates,fresh)=homeCheck.merge(model,snapshots,
+                    scan==null && (mode==Check.HISTORY || only.isNotEmpty()))
+                model=model.copy(gate=Gate.READY,scanProgress=null,rechecking=false,wirelessConnecting=false,lastCheckFailed=false,pairingExpired=false,checkingRegistered=false,lastCheckedAt=if(fullCheck)System.currentTimeMillis() else model.lastCheckedAt,entries=latestEntries,candidates=candidates,loadingApps=false,connected=controls.wireless||WatchClient.available(this@MainActivity),automaticReady=automaticReady(),freshPackages=if(visit==null || visit!==watchVisit || !validReturn() ||
+                        !controls.wireless&&!WatchClient.available(this@MainActivity))emptySet() else
+                        fresh.withoutChanges(latestEntries,changes.remaining()),compatibility="앱 확인 완료",notice=cleanupNotice,notificationOffer=!notificationsEnabled()&&!prefs.getBoolean("notificationExplained",false),firmwareNotice=firmwareNotice())
                 rememberCheck()
-                if(fullCheck)securityCheckCompleted()
+                if(mode!=Check.HISTORY && visit!=null && visit===watchVisit && validReturn()){
+                    val keep=if(only.isNotEmpty())model.hiddenAtOpen.filterNot { e ->
+                        e.identity.packageName in only || snapshots.any { it.identity.packageName==e.identity.packageName }
+                    } else emptyList()
+                    model=model.copy(hiddenAtOpen=(keep+homeCheck.hidden.values).filter {
+                        it.identity.packageName in model.freshPackages && it in model.entries
+                    }.toSet())
+                    val automatic=automaticReady() && prefs.getBoolean("autoReapply",true) && !autoReapplyTried
+                    WatchDiagnostics.openHolds(applicationContext,model.entries.filterNot {
+                        automatic && visit.checked[it.identity.packageName]?.held==it && it.identity.packageName in model.freshPackages
+                    },model.pendingReadPackages)
+                }
+                if(fullCheck && visit!=null && visit===watchVisit && validReturn())homeSignals.confirmed(model)
+                if(fullCheck && !displayOnly)securityCheckCompleted()
+                checkedReturn=fullCheck && returnToken!=null && !displayOnly
+                signalComplete=signal!=null
                 filterPicker()
                 if(model.page==Page.DETAIL&&model.selected!=null&&snapshots.none{it.identity.packageName==model.selected})select(model.selected!!)
             }catch(_:CancellationException){model=model.copy(rechecking=false,wirelessConnecting=false,checkingRegistered=false,scanProgress=null,loadingApps=false)}catch(error:Exception){android.util.Log.w("bluedotOFF","refresh failed: ${error.javaClass.simpleName}: ${error.message?.take(160)}")
                 // A broken or unsavable restore journal is not a connection problem: reconnecting cannot fix it, and clearing data would lose it.
                 // A failed check the user saw spinning says so; it used to end silently (owner 2026-10-22).
+                if(!validReturn() || (displayOnly || signal!=null) && displayReadUnavailable(error) &&
+                    withContext(Dispatchers.IO){runCatching{store.entries()}.isSuccess}){
+                    finishObsoleteCheck()
+                    return@launch
+                }
+                if(returnToken!=null && !displayOnly)wifiTrace("read-failure")
                 val nowRead=android.os.SystemClock.elapsedRealtime()
-                val readDue=if(readOnlyPhase&&CurrentReadIssue.retryable(error)&&ForegroundState.active&&mode!=Check.LOCAL)homeReadRetries.fail("home",nowRead) else null
+                val readDue=if(signal==null&&!displayOnly&&readOnlyPhase&&CurrentReadIssue.retryable(error)&&ForegroundState.active&&mode!=Check.LOCAL)homeReadRetries.fail("home",nowRead) else null
                 if(readDue!=null) {
+                    homeRetryDue=readDue
                     allowImmediateReapply=false
                     model=model.copy(readRetrying=true,rechecking=false,wirelessConnecting=false,checkingRegistered=false,scanProgress=null,loadingApps=false,notice="")
+                    returnRetry=returnToken
                     currentReadRetryJob=lifecycleScope.launch {
                         delay((readDue-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(1L))
-                        if(ForegroundState.active&&!model.busy&&!BatchRuntime.state.value.busy&&SetupSession.current()==null&&model.reapplyReview==null&&homeReadRetries.ready("home",android.os.SystemClock.elapsedRealtime())){refreshJob?.join();currentReadRetryJob=null;model=model.copy(readRetrying=false);autoReapplyArmed=true;refresh(userAction,mode,only,readAttempt+1)}
-                        else model=model.copy(readRetrying=false)
+                        if(ForegroundState.active && !model.busy && !BatchRuntime.state.value.busy &&
+                            SetupSession.current()==null && model.reapplyReview==null &&
+                            validReturn() && homeReadRetries.ready("home",android.os.SystemClock.elapsedRealtime())){
+                            refreshJob?.join()
+                            currentReadRetryJob=null
+                            model=model.copy(readRetrying=false)
+                            if(validReturn()){
+                                if(returnToken==null)autoReapplyArmed=retryArmed && visit!=null && visit===watchVisit
+                                refresh(userAction,mode,only,readAttempt+1,returnToken)
+                            }
+                        } else model=model.copy(readRetrying=false)
                     }
                     return@launch
                 }
                 model=model.copy(readRetrying=false)
                 val visible=model.rechecking;val connecting=model.wirelessConnecting
                 val journalProblem=error.message=="복원 기록을 저장하지 못해서 바꾸지 않았어요."||withContext(Dispatchers.IO){runCatching{store.entries()}.isFailure}
-                val guide=if(!journalProblem&&WifiConnection.connected(this@MainActivity))AutoBlocker.connectionGuide(error) else null
-                if(guide!=null)allowImmediateReapply=false
+                if(returnToken!=null && !validReturn()){
+                    finishObsoleteCheck()
+                    return@launch
+                }
+                val guide=if(!journalProblem&&homeWifiConnected())AutoBlocker.connectionGuide(error) else null
+                // A first port may arrive after discovery timed out. Share the one
+                // replacement with port rotation. No timer, no automatic retry for
+                // refusal, identity/authentication, journal or write failures.
+                if(returnToken!=null && !displayOnly){
+                    val discoveryMiss=error is WirelessWork.ServiceNotFound ||
+                        error is app.bluedotoff.adb.LocalAdbStageException &&
+                        error.state in setOf(LocalAdbState.ADB_DISCOVERY_FAILED,LocalAdbState.ADB_CONNECTION_FAILED)
+                    if(readOnlyPhase && discoveryMiss && !journalProblem && startedWithoutPort &&
+                        wifiReturn.recoveryPending && !wifiReturn.replayedPort){
+                        val missing=endpointPort==null
+                        wifiReturn.replacePort(returnToken,ambiguous=missing)
+                        wifiTrace(if(missing)"await-advertisement" else "port-recheck")
+                        if(!missing)queueWifiReturn()
+                    }else if(wifiReturn.claimRecovery()){
+                        autoReapplyTried=false
+                        returnCheckedThisVisit=false
+                    }
+                }
+                allowImmediateReapply=false
                 if(securityVisit!=SecurityVisit.NONE)securityVisit=SecurityVisit.NEEDS_CHECK
                 model=model.copy(blockerReminder=false,journalProblem=journalProblem,gate=if(journalProblem||model.entries.any{it.enabled}||model.automaticReady)Gate.READY else Gate.NOT_RUNNING,rechecking=false,checkingRegistered=false,scanProgress=null,loadingApps=false,connected=false,freshPackages=emptySet(),compatibility=guide?:if(error.message=="COMPATIBILITY_FAILED")SetupFlow.OS_CHANGED else if(error is UnresponsiveHelperException)WatchClient.unresponsive(this@MainActivity) else "현재 기기의 변경 작업을 확인할 수 없어요. 연결 준비에서 다시 확인해주세요.",wirelessConnecting=false,lastCheckFailed=!journalProblem,pairingExpired=(error as? app.bluedotoff.adb.LocalAdbStageException)?.state==app.bluedotoff.core.LocalAdbState.ADB_AUTHENTICATION_FAILED,notice=if(guide!=null){if(model.page==Page.HOME&&(model.entries.any{it.enabled}||model.automaticReady))cleanupNotice else guide} else if(error is UnresponsiveHelperException)WatchClient.unresponsive(this@MainActivity) else if(visible&&!journalProblem)(if(connecting)"무선 디버깅에 연결하지 못했어요. USB 디버깅을 끄거나 켠 직후에는 잠시 연결이 안 될 수 있어요. 잠시 뒤 ⟳를 눌러 다시 확인해주세요." else "앱 상태를 확인하지 못했어요. 잠시 뒤 ⟳를 눌러 다시 확인해주세요.") else cleanupNotice)}
         }
         refreshJob=job
-        job.invokeOnCompletion{cause->if(cause==null)releaseHandler.post{val armed=autoReapplyArmed;autoReapplyArmed=false;if(armed&&allowImmediateReapply)maybeAutoReapply()}}
+        job.invokeOnCompletion{cause->releaseHandler.post{
+            if(refreshJob!==job){
+                if(returnToken!=null && !displayOnly && visit!=null)retryAdmission(visit,returnToken)
+                return@post
+            }
+            signalReading=emptySet()
+            if(visit!=null && mode==Check.RETURN)visit.checkingReturn=false
+            returnReading=null
+            readingDisplay=null
+            if(cause!=null)return@post
+            if(visit!==watchVisit && (mode==Check.RETURN || returnToken!=null || watchVisit?.reopened==true))return@post
+            if(signal!=null){
+                if(signalComplete && validReturn())completeSignals(signal,homeCheck)
+                return@post
+            }
+            if(displayOnly)return@post
+            val armed=armedForRead()
+            autoReapplyArmed=false
+            if(returnToken!=null && visit!=null){
+                if(!checkedReturn || !allowImmediateReapply || !validReturn()){
+                    retryAdmission(visit,returnToken)
+                    return@post
+                }
+                // Only a current full result may spend a pending recovery. Keep it through
+                // the journal reload, the lease wait and the completion callback.
+                if(wifiReturn.claimRecovery()){
+                    autoReapplyTried=false
+                    recoveredToken=returnToken
+                }
+                returnCheckedThisVisit=true
+                wifiTrace("confirmed")
+                if(WifiReturnCheck.ready(model) && securityVisit==SecurityVisit.NONE)maybeAutoReapply(recoveredToken)
+            }else if(allowImmediateReapply && armed && validReturn())maybeAutoReapply(recoveredToken)
+        }}
     }
     private fun loadApps(){invalidateScan();refresh(true)}
-    private fun changeQuery(query:String){interactionOpened=android.os.SystemClock.elapsedRealtime();interactionPhase="search_to_frame_ms";model=model.copy(query=query);filterPicker()}
-    private fun changeFilter(filter:AppFilter){interactionOpened=android.os.SystemClock.elapsedRealtime();interactionPhase="filter_to_frame_ms";model=model.copy(filter=filter);filterPicker()}
+    private fun changeQuery(query:String){interactionOpened=android.os.SystemClock.elapsedRealtime();interactionPhase="search_to_frame_ms";model=model.copy(query=query,filteringPicker=true);filterPicker()}
+    private fun changeFilter(filter:AppFilter){interactionOpened=android.os.SystemClock.elapsedRealtime();interactionPhase="filter_to_frame_ms";model=model.copy(filter=filter,filteringPicker=true);filterPicker()}
     private fun filterPicker(){
         if(model.gate==Gate.READY&&!model.busy&&!initialScopePreviewShown)scopes.requested?.let{initialScopePreviewShown=true;previewScope(it)}
         pickerJob?.cancel()
         val apps=model.displayApps;val filter=model.filter;val query=model.query;val history=model.historyAvailable;val view=model.pickerView;val managed=model.managedPackages;val scope=model.applicationScope
-        pickerJob=lifecycleScope.launch{val rows=withContext(Dispatchers.Default){ScopePolicy.list(apps,scope,filter,query,history)};if(model.filter==filter&&model.query==query&&model.pickerView==view&&model.managedPackages==managed&&model.applicationScope==scope){model=model.copy(pickerRows=rows);pickerRevision++}}
+        pickerJob=lifecycleScope.launch{
+            val rows=withContext(Dispatchers.Default){ScopePolicy.list(apps,scope,filter,query,history)}
+            if(model.filter==filter && model.query==query && model.pickerView==view &&
+                model.managedPackages==managed && model.applicationScope==scope && model.historyAvailable==history && model.displayApps==apps){
+                model=model.copy(pickerRows=rows,filteringPicker=false)
+                pickerRevision++
+            }else if(model.filteringPicker)model=model.copy(pickerRows=null,filteringPicker=false)
+        }
     }
     private fun contentShown(){
         val now=android.os.SystemClock.elapsedRealtime()
         if(model.page==Page.PICK&&model.discovered.isNotEmpty()&&!scanFrameRecorded){scanFrameRecorded=true;val ms=now-(if(pickerOpened>0L)pickerOpened else scanOpened);model=model.copy(metrics=model.metrics.copy(firstUsableMs=ms));lifecycleScope.launch(Dispatchers.IO){runCatching{backend.recordUiMetric("picker_first_frame_ms",ms)}}}
         if(interactionOpened>0L){val ms=now-interactionOpened;val phase=interactionPhase;interactionOpened=0L;lifecycleScope.launch(Dispatchers.IO){runCatching{backend.recordUiMetric(phase,ms)}}}
     }
-    private fun navigate(page: Page) { if(page!=model.page)interactionOpened=0L;if(page==Page.PICK){pickerOpened=android.os.SystemClock.elapsedRealtime();scanFrameRecorded=false}
+    private fun navigate(page: Page) { if(page!=Page.HOME){watchDisplay?.cancel();cancelHomeSignals()};if(page!=model.page)interactionOpened=0L;if(page==Page.PICK){pickerOpened=android.os.SystemClock.elapsedRealtime();scanFrameRecorded=false}
         // Screens opened from Settings (숨김이 남은 앱, 도움말) go back to where they were opened.
         model=model.copy(page=page,pageBack=if(page in listOf(Page.SHOW,Page.HELP,Page.EXCLUDED)&&page!=model.page)model.page else model.pageBack); if(page in listOf(Page.PICK,Page.SHOW)&&(!cacheValid()||model.discovered.isEmpty()))refresh(true,Check.FULL)
         // History shows the remembered list at once and re-reads only location access times (about a second).
         else if(page==Page.HISTORY&&model.historyView==HistoryView.REAPPLY)loadReapplyHistory()
         else if(page==Page.HISTORY)refresh(true,if(model.discovered.isEmpty())Check.FULL else if(android.os.SystemClock.elapsedRealtime()-lastHistoryElapsed>=60_000L)Check.HISTORY else Check.LOCAL) }
     private fun select(pkg:String) {
+        watchDisplay?.cancel()
+        cancelHomeSignals()
         // Back from the detail page returns to where it was opened (History or Home).
-        model=model.copy(page=Page.DETAIL,selected=pkg,loadingDetail=true,freshPackages=model.freshPackages-pkg,detailBack=if(model.page==Page.DETAIL)model.detailBack else model.page)
+        val generation=++detailGeneration
+        model=model.copy(page=Page.DETAIL,selected=pkg,loadingDetail=true,freshPackages=model.freshPackages-pkg,hiddenAtOpen=model.hiddenAtOpen.filterNot{it.identity.packageName==pkg}.toSet(),detailBack=if(model.page==Page.DETAIL)model.detailBack else model.page)
         if(model.entries.any{it.identity.packageName==pkg&&it.managementExcluded}){model=model.copy(loadingDetail=false);return}
         lifecycleScope.launch {
             try {
                 val start=android.os.SystemClock.elapsedRealtime()
                 val s=withContext(Dispatchers.IO){localBatch{backend.read(pkg)}}
                 val ms=android.os.SystemClock.elapsedRealtime()-start
-                if(model.selected==pkg)model=model.copy(candidates=model.candidates.filterNot{it.identity.packageName==pkg}+s,loadingDetail=false,freshPackages=model.freshPackages+pkg,metrics=model.metrics.copy(targetPreflightMs=ms))
+                if(model.selected==pkg && generation==detailGeneration)model=model.copy(candidates=model.candidates.filterNot{it.identity.packageName==pkg}+s,loadingDetail=false,freshPackages=(model.freshPackages+pkg).withoutChanges(model.entries,changes.remaining()),metrics=model.metrics.copy(targetPreflightMs=ms))
                 withContext(Dispatchers.IO){backend.recordUiMetric("target_detail_ms",ms)}
-            }catch(_:Exception){if(model.selected==pkg)model=model.copy(loadingDetail=false,notice="앱 상태를 확인하지 못했어요.")}
+            }catch(_:Exception){if(model.selected==pkg && generation==detailGeneration)model=model.copy(loadingDetail=false,notice="앱 상태를 확인하지 못했어요.")}
         }
     }
+    private fun clearPick() {
+        if(model.busy||model.loadingApps)return
+        model=model.copy(picked=emptySet(),approvedGroups=emptyList())
+        filterPicker()
+    }
     private fun togglePick(pkg:String) {if(model.busy)return;val group=model.selectionGroup(pkg);if(pkg in model.picked){model=model.copy(picked=model.picked-group.toSet());return};if(model.displayApps.none{it.packageName==pkg&&model.canSelect(it)})return;model=model.copy(picked=model.picked+group)}
-    private fun toggleAll(){if(!model.busy&&!model.loadingApps){val covered=model.pickerApps.filter{model.canSelectAll(it)}.flatMap{model.selectionGroup(it.packageName)}.toSet();val groups=model.pickerApps.filter{model.canPickGroup(it)}.map{it.packageName}
-        // Before, any unpicked shared group made this add-only, so "전체 선택" could not be undone.
-        val(picked,inspect)=PickerSelection.toggleWithGroups(covered,groups,model.picked);model=model.copy(picked=picked);if(inspect.isNotEmpty())pickGroups(inspect)}}
+    private fun toggleAll(){
+        if(model.busy||model.loadingApps||model.filteringPicker)return
+        val (picked,inspect)=model.pickerBulk().toggle()
+        model=model.copy(picked=picked)
+        if(inspect.isNotEmpty())pickGroups(inspect)
+    }
     private fun toggleHomePick(pkg:String) { if(model.busy)return;model=model.copy(homePicked=if(pkg in model.homePicked)model.homePicked-(model.entries.firstOrNull{it.identity.packageName==pkg}?.groupIdentities?.map{it.packageName}?.takeIf{it.isNotEmpty()}?:listOf(pkg)).toSet() else model.homePicked+(model.entries.firstOrNull{it.identity.packageName==pkg}?.groupIdentities?.map{it.packageName}?.takeIf{it.isNotEmpty()}?:listOf(pkg))) }
     private fun restoreSelected() = perform(model.homePicked.toList(),false)
     private fun toggleShowPick(pkg:String){if(model.busy)return;model=model.copy(showPicked=if(pkg in model.showPicked)model.showPicked-pkg else model.showPicked+pkg)}
@@ -606,8 +1373,9 @@ class MainActivity : ComponentActivity() {
                 val named=rows.map{row->if(row.label==row.packageName)row.copy(label=labels[row.packageName]?:row.label) else row}
                 // Summary first: a suspending argument would copy the model as it was before the wait and undo changes made meanwhile.
                 val summary=withContext(Dispatchers.IO){ReapplyStats.summary(applicationContext,named)}
-                model=model.copy(reapplyHistory=named,reapplySummary=summary)
-            }catch(_:Exception){model=model.copy(notice="재적용 기록을 읽지 못했어요. 다시 새로고침해 주세요.")}
+                model=model.copy(reapplyHistory=named,reapplySummary=summary,reapplyHistoryFailed=false)
+            }catch(cancel:CancellationException){throw cancel}
+            catch(_:Exception){model=model.copy(reapplyHistoryFailed=true)}
             finally{model=model.copy(reapplyHistoryLoading=false)}
         }
     }
@@ -617,18 +1385,28 @@ class MainActivity : ComponentActivity() {
      *  on; firmware updates, review/failed states and reinstalled apps are left to the user. Failures stay "재적용 필요". */
     private var autoReapplyTried=false
     private var autoReapplyArmed=false
-    private fun maybeAutoReapply(){
-        if(autoReapplyTried||model.reapplyReview!=null||model.readRetrying||!ForegroundState.active||model.busy||BatchRuntime.state.value.busy||model.gate!=Gate.READY)return
+    private fun maybeAutoReapply(recoveredToken:Long?=null){
+        if(watchVisit==null || !ForegroundState.canStartTargets)return
+        if(autoReapplyTried||model.reapplyReview!=null||model.readRetrying||model.busy||BatchRuntime.state.value.busy||model.gate!=Gate.READY)return
         if(!prefs.getBoolean("autoReapply",true)||!automaticReady())return
         // Opened before Wi-Fi is up (e.g. right after a restart): not this visit's try yet; the Wi-Fi connect re-arms it.
-        if(!WatchClient.available(this)&&!WifiConnection.connected(this))return
-        val targets=model.reapplyTargetPackages;if(targets.isEmpty())return
-        autoReapplyTried=true;perform(targets,hide=true,auto=true)
+        if(!WatchClient.available(this)&&!homeWifiConnected())return
+        val visit=watchVisit?:return
+        val proofs=visit.checked.filter { (pkg,proof)->
+            model.connected && !model.lastCheckFailed && !model.journalProblem && !model.readRetryInterrupted &&
+                pkg in model.freshPackages && pkg !in model.pendingReadPackages && proof.held in model.entries &&
+                model.approvedGroups.none { pkg in it } && model.entries.none { e -> e.groupIdentities.any { it.packageName==pkg } }
+        }
+        visit.checked=emptyMap()
+        val targets=(model.reapplyTargetPackages+proofs.keys).distinct()
+        if(targets.isEmpty())return
+        autoReapplyTried=true;perform(targets,hide=true,auto=true,onOpen=proofs,recoveredToken=recoveredToken)
     }
     /** Settings watch switch with USB debugging off: after the explanation, to that switch; back here, on only if it is on. */
     private var watchAfterUsbPending=false
     private fun watchAfterUsb(){watchAfterUsbPending=true;SettingsEntrypoints.developerOptions(this)}
     private fun backgroundWatchChanged(on:Boolean){
+        cancelWifiReturn()
         if(on){securityVisit=SecurityVisit.NONE;model=model.copy(blockerReminder=false)}
         // The user's own switch: a later way back to Wi-Fi must not undo it as if PC start had turned it on (1.3.7 review).
         val changed=on!=BackgroundWatch.enabled(this)
@@ -641,7 +1419,11 @@ class MainActivity : ComponentActivity() {
             refresh(true)
         }}}
     }
+    private val openAutoChoice=OpenAutoChoice()
     private fun autoReapplyChanged(on:Boolean){
+        if(!on)openAutoChoice.cancel()
+        watchVisit?.checked=emptyMap()
+        if(!on)cancelWifiReturn()
         prefs.edit().putBoolean("autoReapply",on).apply()
         if(!on){BootFollowUp.cancel(this);UpdateRecheck.cancel(this)}
         model=model.copy(autoReapply=on)
@@ -651,6 +1433,7 @@ class MainActivity : ComponentActivity() {
     /** Restores first - through a live watch helper when there is one, so Wi-Fi is not needed - and turns watching off afterwards.
      *  Restored entries leave the watch's targets as soon as they are journaled and work is exclusive, so watching cannot re-hide them. */
     private fun beforeUninstall(){if(model.busy)return
+        cancelHomeSignals()
         // A blocked check has no restore result. Discard a previous attempt's count even
         // when the new warning is dismissed before the person opens diagnostics.
         model=model.copy(uninstallCheck=null,lastUninstallLeft=null,uninstallPrecheckBlocked=false,showUninstallReadError=false)
@@ -697,7 +1480,6 @@ class MainActivity : ComponentActivity() {
     }
     private fun openAppInfo()=startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.fromParts("package",packageName,null)))
     /** Device facts for a GitHub issue; no app names, location history or account data. */
-    private val SUPPORT_EMAIL="yundeokhee92@gmail.com"
     private fun copyDiagnostics(){
         fun stored(key:String)=prefs.getString(key,null)?.takeIf{it.isNotBlank()}?:"not checked yet"
         val text=(listOf("bluedotOFF diagnostics","App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})","Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})",
@@ -723,7 +1505,7 @@ class MainActivity : ComponentActivity() {
     private fun toggleAllRestore(pkgs:List<String>){if(model.busy)return
         val all=pkgs.flatMap{p->model.entries.firstOrNull{it.identity.packageName==p}?.groupIdentities?.map{it.packageName}?.takeIf{it.isNotEmpty()}?:listOf(p)}.toSet()
         model=model.copy(homePicked=if(all.all{it in model.homePicked})model.homePicked-all else model.homePicked+all)}
-    private fun addSelected() = perform(model.picked.toList(),true)
+    private fun addSelected() { if(!model.loadingApps&&!model.filteringPicker)perform(model.picked.toList(),true) }
     private fun requestHide(pkg: String) {if(model.entries.any{it.identity.packageName==pkg&&it.groupIdentities.isNotEmpty()}||model.displayApps.any{it.packageName==pkg&&model.canInspectGroup(it)})inspectShared(pkg,true,true)else perform(listOf(pkg),hide=true)}
     private fun requestRestore(pkg: String) {
         if(model.entries.any{it.identity.packageName==pkg&&it.groupIdentities.isNotEmpty()}) { inspectShared(pkg,false);return }
@@ -734,6 +1516,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun closeReapplyReview(){reviewGeneration++;reviewJob?.cancel();reviewPlan=null;model=model.copy(reapplyReview=null)}
     private fun openReapplyReview(){
+        cancelHomeSignals()
         if(model.busy||BatchRuntime.state.value.busy||(model.gate!=Gate.READY&&model.reapplyReview==null))return
         val priorRefresh=refreshJob
         currentReadRetryJob?.cancel();reviewJob?.cancel();reviewPlan=null
@@ -768,8 +1551,12 @@ class MainActivity : ComponentActivity() {
         if(!BuildConfig.LOCAL_WRITES_ENABLED){closeReapplyReview();model=model.copy(notice="읽기 전용 검증 빌드예요. 설정은 바꾸지 않아요.");return}
         if(plan.rows.filter{it.reason.isBlank()&&it.packages.all(selected::contains)}.flatMap{it.packages}.toSet()!=selected)return
         val app=applicationContext
-        val started=BatchRuntime.start(selected.size,hide=true){report->ReapplyReview.apply(app,plan,selected,{ForegroundState.canStartTargets},report)}
-        if(started){closeReapplyReview();StartupScanHandoff.cache.invalidate();model=model.copy(busy=true,operationHide=true,operationShow=false,autoReapplying=false,progress=BatchProgress(0,selected.size),completion=null,notice="",batchResults=emptyList())}
+        val started=BatchRuntime.start(selected.size,hide=true){report->
+            UnfinishedWork.begin(app,selected,true)
+            ReapplyReview.apply(app,plan,selected,{ForegroundState.canStartTargets},report)
+                .also{UnfinishedWork.finish(app,it)}
+        }
+        if(started){rememberBatch();closeReapplyReview();StartupScanHandoff.cache.invalidate();model=model.copy(busy=true,operationHide=true,operationShow=false,autoReapplying=false,progress=BatchProgress(0,selected.size),completion=null,notice="",batchResults=emptyList())}
     }
     private fun changeManagement(pkg:String,exclude:Boolean) {
         if(model.busy||BatchRuntime.state.value.busy||model.journalProblem)return
@@ -787,7 +1574,20 @@ class MainActivity : ComponentActivity() {
     }
     /** [show]: "표시 켜기" for apps that are OFF with no record (SafetyEngine.userShow); one app at a time, no shared groups. */
     /** [auto]: started by [maybeAutoReapply] when the user opened the app; shown as a small line instead of the full overlay. */
-    private fun perform(requested: List<String>, hide: Boolean, show: Boolean = false, auto: Boolean = false, beforeUninstall: Boolean = false, lockedRestore:LockedRestore.Request?=null) {
+    private fun addImported(selected:Map<String,Snapshot>){
+        if(selected.isEmpty() || model.busy || model.journalProblem || !ForegroundState.canStartTargets ||
+            model.page!=Page.SETTINGS || model.gate!=Gate.READY || !model.canOperate ||
+            selected.any{(pkg,s)->pkg!=s.identity.packageName || !ScopePolicy.includes(s,model.applicationScope) ||
+                model.entries.any{it.identity.packageName==pkg} || model.selectionGroup(pkg)!=listOf(pkg)}){
+            model=model.copy(notice="선택한 앱이 바뀌었어요. 다시 확인해 주세요.")
+            return
+        }
+        perform(selected.keys.toList(),true,imported=selected)
+    }
+    private fun perform(requested: List<String>, hide: Boolean, show: Boolean = false, auto: Boolean = false, beforeUninstall: Boolean = false, lockedRestore:LockedRestore.Request?=null,imported:Map<String,Snapshot> = emptyMap(),
+                        onOpen:Map<String,OpenRecheck> = emptyMap(),recoveredToken:Long?=null,
+                        signal:HomeSignals.Read?=null) {
+        if(!auto)cancelHomeSignals()
         currentReadRetryJob?.cancel();closeReapplyReview();model=model.copy(readRetrying=false)
         if(model.entries.any{it.managementExcluded&&it.identity.packageName in requested}){model=model.copy(notice="관리에서 제외한 앱이에요. 제외한 앱 목록에서 다시 관리하도록 바꿔 주세요.");return}
         val (packages,needsCheck)=if(hide||show)requested to 0 else model.restorePlan(requested)
@@ -802,12 +1602,31 @@ class MainActivity : ComponentActivity() {
         val units=packages.distinct().map{p->groups.firstOrNull{p in it}?:listOf(p)}.distinct()
         val targets=units.flatten().distinct()
         val groupMap=groups.flatMap{g->g.map{it to g}}.toMap()
+        if(signal!=null && (!signal.current() || targets.any { it in groupMap || it !in signal.records }))return
+        if(imported.isNotEmpty() && (imported.keys!=targets.toSet() || targets.any{it in groupMap})){
+            model=model.copy(notice="선택한 앱이 바뀌었어요. 다시 확인해 주세요.")
+            return
+        }
         val app=applicationContext
         val reapplying=if(hide&&!show)model.entries.filter{it.enabled}.map{it.identity.packageName}.toSet() else emptySet()
-        val expectedInstalls=if(auto) model.entries.filter{it.enabled&&it.identity.userId==0}.associate{it.identity.packageName to it.identity} else emptyMap()
-        val assumeOn=if(hide&&!show&&!auto) model.discovered.filter{it.packageName in targets&&model.assumesOn(it)}.associate{it.packageName to it.uid} else emptyMap()
+        val expectedInstalls=if(auto) model.entries.filter{it.enabled&&it.identity.userId==0 && (signal==null || it.identity.packageName in targets)}.associate{it.identity.packageName to it.identity} else emptyMap()
+        val assumeOn=if(hide&&!show&&!auto&&imported.isEmpty()) model.discovered.filter{it.packageName in targets&&model.assumesOn(it)}.associate{it.packageName to it.uid} else emptyMap()
         val total=if(targets.isEmpty())requested.size else targets.size
+        val owner=watchVisit
+        val allowed=openAutoChoice.permit(auto){prefs.getBoolean("autoReapply",true)}
+        val pinned=if(signal!=null)model.entries
+            .filter { it.identity.packageName in targets && it.identity.packageName !in onOpen }.associateBy { it.identity.packageName } else emptyMap()
+        val reconnectRetry=recoveredToken?.let { token ->
+            val scope=scopes.current
+            // Revalidate on the worker after the delay and before the checked setter.
+            { owner!=null && owner===watchVisit && wifiReturn.current(token) && !multipleEndpoints &&
+                directReturnEligible() && !WatchClient.available(app) && automaticReady() &&
+                HomeWifiObserver.connected(app) && scopes.resolved && scopes.current==scope &&
+                scopes.pending==null && scopes.requested==null }
+        }
         val started=BatchRuntime.start(total,hide,show,auto,beforeUninstall) { report ->
+            val remember=!auto&&!show&&!beforeUninstall&&lockedRestore==null
+            if(remember)UnfinishedWork.begin(app,targets.toSet(),hide)
             if(!hide&&!show){
                 val journal=JournalStore(app)
                 // Own preparation in BatchRuntime too: rotation must not discard a restore after saving its intent.
@@ -822,7 +1641,15 @@ class MainActivity : ComponentActivity() {
                 // left and says not to uninstall yet (full review 2026-11-07). Not connected: nothing changes, press again.
                 if(unavailable.isNotEmpty())return@start BatchOutcome(false,emptyList(),journal.entries(),emptyList(),error=unavailable,beforeUninstall=beforeUninstall&&packages.isEmpty())
             }
-            BatchPipeline.run(app,targets,groupMap,hide,show,auto,beforeUninstall,reapplying,ReapplySource.APP_OPEN,{ForegroundState.canStartTargets},background=false,report=report,expectedInstalls=expectedInstalls,assumeOn=assumeOn,lockedRestore=lockedRestore)
+            BatchPipeline.run(app,targets,groupMap,hide,show,auto,beforeUninstall,reapplying,ReapplySource.APP_OPEN,
+                {ForegroundState.canStartTargets && allowed() && (signal==null || signal.current()) && (onOpen.isEmpty() || owner!=null && owner===watchVisit)},
+                background=false,report=report,expectedInstalls=expectedInstalls,assumeOn=assumeOn,lockedRestore=lockedRestore,imported=imported,onOpen=onOpen.filterKeys { it in targets && it !in groupMap },reconnectRetry=reconnectRetry,
+                pinned=pinned,heldLinkOnly=signal!=null)
+                .also{UnfinishedWork.finish(app,it)}
+        }
+        if(started){
+            if(hide)homeSignals.attempted(targets,ordinaryAuto=auto && signal==null)
+            rememberBatch()
         }
         if(started)skipNotice=if(needsCheck>0)"확인이 필요한 ${needsCheck}개 앱은 건너뛰었어요. 홈 목록에서 상태를 확인해주세요." else ""
         if(started)model=model.copy(busy=true,operationHide=hide,operationShow=show,autoReapplying=auto,progress=BatchProgress(0,total),completion=null,restoreSkipped=needsCheck,loadingApps=false,notice="",wirelessWarning="",batchResults=emptyList())
@@ -834,8 +1661,8 @@ class MainActivity : ComponentActivity() {
         val cleanup=CoroutineScope(SupervisorJob()+Dispatchers.IO) }
     private fun openBackend(){openBackend(false)}
     private fun openBackend(wirelessSetup:Boolean,shizukuSwitch:Boolean=false,introMethod:String?=null){pendingRestore=if(model.page==Page.RESTORE)model.homePicked else emptySet();checkOnResume=true;refreshJob?.cancel();discoveryJob?.cancel();invalidateScan();startActivity(Intent(this,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,wirelessSetup).putExtra(LocalAdbSetupActivity.SHIZUKU_SWITCH,shizukuSwitch).putExtra("introMethod",introMethod))}
-    private fun <T> localBatch(userAction:Boolean=true,forceWireless:Boolean=false,block:()->T):T {
-        return WirelessWork.run(this,userAction,endpointPort,onCleanup={cleanupNotice=it},hold=true,forceWireless=forceWireless){active->
+    private fun <T> localBatch(userAction:Boolean=true,forceWireless:Boolean=false,stillWanted:()->Boolean={true},block:()->T):T {
+        return WirelessWork.run(this,userAction,endpointPort,onCleanup={cleanupNotice=it},hold=true,forceWireless=forceWireless,stillWanted=stillWanted){active->
             backend=active
             engine=SafetyEngine(active,store,System::currentTimeMillis,{BootSession.current(this)},observe=active::recordVerification)
             block()
@@ -859,6 +1686,7 @@ class MainActivity : ComponentActivity() {
     /** Trying Wi-Fi keeps the running watch and the PC restart choice until setup succeeds. */
     private fun wifiSetup(){openBackend(wirelessSetup=true)}
     private fun managementChanged(enabled:Boolean){
+        if(!enabled)cancelWifiReturn()
         // Turning automatic management off first closes the kept connection and turns off wireless debugging the app
         // turned on itself (still allowed while consent is on), so nothing it opened stays on afterwards.
         if(!enabled){lifecycleScope.launch{withContext(Dispatchers.IO){runCatching{WirelessWork.releaseNow(applicationContext)}};controls.setConsent(false);model=model.copy(autoManagement=false,automaticReady=false,connected=controls.wireless||WatchClient.available(this@MainActivity))};return}
@@ -948,8 +1776,10 @@ class MainActivity : ComponentActivity() {
                 // Large or system-owned groups (e.g. 디바이스 찾기 = Android system, 93 apps) are confirmed first,
                 // whether they were tapped one by one or reached through "전체 선택".
                 fun big(g:List<Snapshot>)=g.size>=BIG_GROUP||g.any{it.identity.uid%100000<10000}
-                val valid=checked.filter{it.third==null&&!big(it.second)}.map{it.second}
-                val large=checked.filter{it.third==null&&big(it.second)}
+                // A fresh group read can reveal a protected peer outside the original search.
+                val eligible=checked.filter{it.third==null && it.second.none{member->model.bulkProtected(member.identity.packageName)}}
+                val valid=eligible.filterNot{big(it.second)}.map{it.second}
+                val large=eligible.filter{big(it.second)}
                 val names=valid.map{g->g.map{it.identity.packageName}.sorted()}
                 val failed=checked.filter{it.third!=null}
                 val rejected=failed.flatMap{f->f.second.map{it.identity.packageName}+f.first}.toSet()

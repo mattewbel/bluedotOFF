@@ -38,6 +38,7 @@ class WatchSafetyNetJob : JobService() {
             if (!WatchClient.transportEnabled(c)) return
             // This experimental policy must not use a wall-clock estimate as a durable boot identity.
             if (!BootSession.current(c).startsWith("count:")) return
+            WatchRecheck.cancel(c, connected = true)
             coldDeadline = 0L // a later contact gap gets its own grace, shared by concurrent starters
             val old = arm(c)
             if (old != null && wanted(c, old.token) && scheduledToken == old.token) return
@@ -70,6 +71,7 @@ class WatchSafetyNetJob : JobService() {
         internal fun cancel(c: Context): Unit = synchronized(lock) {
             // A failed durable invalidation must not authorize later work: wanted() still reads current user settings.
             prefs(c).edit().remove("token").putBoolean("scheduled", false).commit()
+            WatchRecheck.cancel(c)
             scheduledToken = null
             coldDeadline = 0L
             runCatching { c.getSystemService(JobScheduler::class.java).cancel(ID) }
@@ -104,23 +106,53 @@ class WatchSafetyNetJob : JobService() {
             if (arm(c)?.token == token) prefs(c).edit().putString("outcome", value)
                 .putString("outcomeBoot", BootSession.current(c)).commit()
         }
-        internal fun check(c: Context, token: String, notStopped: () -> Boolean) {
-            fun eligible() = notStopped() && wanted(c, token) && WatchClient.transportEnabled(c)
-            if (!eligible()) { outcome(c, token, "ineligible; no start"); return }
-            if (WatchClient.connected()) {
-                BootFollowUp.resumeMissing(c) { eligible() && !confirmedRecovery(c) }
-                outcome(c, token, "authenticated helper present")
+        internal fun check(c: Context, token: String, once: String? = null, notStopped: () -> Boolean) {
+            fun note(value: String) {
+                if (once == null) outcome(c, token, value)
+            }
+            // A one-off key permits a start only until contact. After attach it is retired.
+            fun currentArm() = notStopped() && wanted(c, token) && WatchClient.transportEnabled(c)
+            fun eligible() = currentArm() &&
+                (once == null || (WatchRecheck.current(c,once) && !WatchClient.connected()))
+            fun resumeBoot() {
+                if (WatchClient.connected()) BootFollowUp.resumeMissing(c) {
+                    currentArm() && WatchClient.available(c) && !confirmedRecovery(c)
+                }
+            }
+            if (!eligible() || (once != null && WatchRecoveryJob.mode(c) == "wireless" && !WifiConnection.connected(c))) {
+                // A verified contact can retire a claimed key before this worker starts.
+                resumeBoot()
+                note("ineligible; no start")
                 return
             }
-            if (confirmedRecovery(c)) { outcome(c, token, "confirmed-death recovery has priority"); return }
-            if (BatchRuntime.state.value.busy) { outcome(c, token, "busy; deferred"); return }
-            if (!WatchRecoveryJob.canAutomaticStart(c)) { outcome(c, token, "automatic budget unavailable"); return }
-            outcome(c, token, "contact unconfirmed; waiting")
-            WatchClient.ensureStarted(c, afterRestart = true, stillWanted = {
+            if (WatchClient.connected()) {
+                resumeBoot()
+                note("authenticated helper present")
+                return
+            }
+            if (confirmedRecovery(c)) { note("confirmed-death recovery has priority"); return }
+            if (BatchRuntime.state.value.busy) { note("busy; deferred"); return }
+            WatchRecoveryJob.automaticBlock(c, false, token, once)?.let {
+                if (it.reason == WatchRecoveryJob.Reason.INELIGIBLE) {
+                    resumeBoot()
+                    note("ineligible; no start")
+                } else {
+                    // Authenticated contact can race a time-based refusal after the earlier read.
+                    if(WatchClient.connected()) { resumeBoot(); note("authenticated helper present"); return }
+                    WatchEvidence.blocked(c, "AUTO_RECOVERY_PAUSED", it)
+                    note("automatic budget unavailable")
+                }
+                return
+            }
+            note("contact unconfirmed; waiting")
+            WatchClient.ensureStarted(c, afterRestart = true,
+                safetyToken = token, once = once,
+                origin = if (once == null) WatchEvidence.Origin.PERIODIC else WatchEvidence.Origin.RECHECK,
+                stillWanted = {
                 eligible() && !confirmedRecovery(c) && !BatchRuntime.state.value.busy
             })
-            if (eligible() && WatchClient.connected()) BootFollowUp.resumeMissing(c) { eligible() && !confirmedRecovery(c) }
-            if (eligible()) outcome(c, token, when {
+            resumeBoot()
+            if (eligible()) note(when {
                 WatchClient.connected() -> "contact available after check"
                 confirmedRecovery(c) -> "confirmed-death recovery has priority"
                 BatchRuntime.state.value.busy -> "busy; deferred"
@@ -139,29 +171,43 @@ class WatchSafetyNetJob : JobService() {
                 "last ${p.getString("outcome", null)?.takeIf { it in allowed } ?: "none"} " +
                 "(${if(p.getString("outcomeBoot", null)==BootSession.current(c)) "this boot" else "previous boot or none"}). " +
                 "15-minute requested interval; Android may delay it. Unconfirmed contact is not proof of helper death. " +
-                WatchRecoveryJob.automaticBudgetReport(c)
+                WatchRecheck.report(c) + WatchRecoveryJob.automaticBudgetReport(c)
         }
     }
     private class Run(val params: JobParameters, val token: String, val stopped: AtomicBoolean = AtomicBoolean())
-    @Volatile private var current: Run? = null
+    // JobService callbacks are serialized on main. A one-shot must not stop the periodic run.
+    private val runs = mutableMapOf<Int,Run>()
     override fun onStartJob(params: JobParameters): Boolean {
         val token = params.extras.getString("token")
-        if (token == null || !wanted(this, token)) { retireInvalid(this, token); return false }
+        val once = if (params.jobId == WatchRecheck.ID) params.extras.getString("once") ?: return false else null
+        if (token == null || !wanted(this, token)) {
+            if (once != null) WatchRecheck.finish(this, once, true) else retireInvalid(this, token)
+            return false
+        }
+        if (once != null && !WatchRecheck.claim(this, once)) return false
         synchronized(lock) { val p = prefs(this); p.edit().putInt("checks", p.getInt("checks", 0).coerceAtMost(Int.MAX_VALUE - 1) + 1).commit() }
-        current?.stopped?.set(true)
-        val run = Run(params, token).also { current = it }
+        val run = Run(params, token)
+        runs.put(params.jobId, run)?.stopped?.set(true)
         Thread({
-            runCatching { check(applicationContext, token) { !run.stopped.get() } }
-                .onFailure { if (!run.stopped.get()) outcome(applicationContext, token, "check failed") }
+            runCatching { check(applicationContext, token, once) { !run.stopped.get() } }
+                .onFailure { if (once == null && !run.stopped.get()) outcome(applicationContext, token, "check failed") }
             Handler(mainLooper).post {
-                if (current === run && !run.stopped.get()) { current = null; jobFinished(params, false) }
+                if (runs[params.jobId] === run && !run.stopped.get()) {
+                    runs.remove(params.jobId)
+                    if (once != null) WatchRecheck.finish(applicationContext, once, false)
+                    jobFinished(params, false)
+                }
             }
         }, "watch-safety-net").start()
         return true
     }
     override fun onStopJob(params: JobParameters): Boolean {
-        current?.takeIf { it.token == params.extras.getString("token") }?.let {
-            it.stopped.set(true); current = null; outcome(this, it.token, "job stopped")
+        runs[params.jobId]?.takeIf { it.token == params.extras.getString("token") &&
+                it.params.extras.getString("once") == params.extras.getString("once") }?.let {
+            it.stopped.set(true)
+            runs.remove(params.jobId)
+            params.extras.getString("once")?.let { key -> WatchRecheck.finish(this, key, true) }
+            if (params.jobId != WatchRecheck.ID) outcome(this, it.token, "job stopped")
         }
         return false // Keep the periodic schedule; never request an immediate retry loop.
     }

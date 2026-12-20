@@ -4,6 +4,9 @@ package app.bluedotoff
 import android.animation.ValueAnimator
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -20,23 +23,29 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -51,6 +60,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import app.bluedotoff.core.*
@@ -62,9 +72,16 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 
+// Full-bleed illustration inside Home's normal text gutters. No negative touch margins.
+private fun Modifier.edgeArtwork()=layout { measurable, constraints ->
+    val gutter=BlueDotAppearance.PAGE_GUTTER.dp.roundToPx()
+    val content=measurable.measure(constraints.offset(horizontal=gutter*2))
+    layout(constraints.maxWidth,content.height){ content.placeRelative(-gutter,0) }
+}
+
 private val DotBlue = BlueDotAppearance.dotBlue
 fun TargetState.label(): String = when(this) {
-    TargetState.APPLIED -> "적용 중"
+    TargetState.APPLIED -> "숨김 적용됨"
     TargetState.NOT_APPLIED -> "적용 안 됨"
     TargetState.PENDING_HIDE,TargetState.PENDING_RESTORE,TargetState.PENDING_SHOW -> "확인 필요"
     TargetState.NEEDS_REAPPLY_BOOT -> "재부팅 · 재적용 필요"
@@ -94,7 +111,7 @@ private fun Entry.reviewReason(): String? = when {
 
 @Composable
 fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, hide: (String)->Unit, restore: (String)->Unit, hideAll: ()->Unit, restoreAll: ()->Unit, openBackend: ()->Unit, setupBackend: ()->Unit, authorize: ()->Unit, refresh: ()->Unit, allowNotifications: ()->Unit, dismissNotifications: ()->Unit, begin: ()->Unit, loadApps: ()->Unit, clearNotice: ()->Unit, togglePick:(String)->Unit={}, addSelected:()->Unit={}, queryChanged:(String)->Unit={},filterChanged:(AppFilter)->Unit={},editHome:()->Unit={},toggleHome:(String)->Unit={},restoreSelected:()->Unit={},contentShown:()->Unit={},pickerRevision:Long=0L,historyViewChanged:(HistoryView)->Unit={},pickerViewChanged:(PickerView)->Unit={},wirelessExit:()->Unit={},toggleAll:()->Unit={},managementChanged:(Boolean)->Unit={},removeManagementPermission:()->Unit={},sharedInspect:(String)->Unit={},sharedAccept:()->Unit={},sharedDismiss:()->Unit={},scopeChange:()->Unit={},reapplyNeeded:(List<String>)->Unit={},notificationChanged:(Boolean)->Unit={},recheck:()->Unit={},bigGroupsAccept:()->Unit={},bigGroupsDismiss:()->Unit={},restorePickAll:(List<String>)->Unit={},rejectedDismiss:()->Unit={},showPick:(String)->Unit={},showPickAll:(List<String>)->Unit={},showSelected:()->Unit={},refreshHistory:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},openShow:()->Unit={},beforeUninstall:()->Unit={},uninstallDismiss:()->Unit={},openAppInfo:()->Unit={},copyDiagnostics:()->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},dismissFirmwareNotice:()->Unit={},updateOfferAnswer:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},openSecurity:()->Unit={},useShizuku:()->Unit={},openReapplyReview:(()->Unit)?=null,closeReapplyReview:()->Unit={},confirmReapplyReview:(Set<String>)->Unit={},excludeManagement:(String)->Unit={},resumeManagement:(String)->Unit={},openExcluded:()->Unit={},
-    introMethod:(String)->Unit={begin()},dismissUpgrade:()->Unit={}) {
+    introMethod:(String)->Unit={begin()},dismissUpgrade:()->Unit={},clearPick:()->Unit={}) {
     // The preview is an explicit request for this visit. Don't reopen an old request on a
     // different page, after an intervening operation, or after restoring the activity.
     var requestedUpdate by remember { mutableStateOf<String?>(null) }
@@ -104,14 +121,20 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                 model.page==Page.SETTINGS && model.updateCheck && tag==model.latestVersion)
     }
     if(requestedUpdate!=null && preview==null)SideEffect{requestedUpdate=null}
+    // Keep the offset across Help, Exclusions and their detail pages without retaining dialogs.
+    val settingsScroll = rememberScrollState()
+    val homeState=androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     val requestPreview:(String)->Unit = { requestedUpdate=it }
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     val motion = ValueAnimator.areAnimatorsEnabled()
     LaunchedEffect(model.page,pickerRevision){if(model.page==Page.PICK&&model.discovered.isNotEmpty()&&model.pickerRows!=null){withFrameNanos{};contentShown()}}
     val tint by animateFloatAsState(model.blueRemaining, if(motion) tween(580) else snap(), label="blue tint")
-    val scheme = BlueDotAppearance.scheme(context,dark,tint)
-    val surface = BlueDotAppearance.scheme(context,dark,0f).surface
+    val home = LocalAppearance.current?.style ?: HomeStyle.CLASSIC
+    val themed = model.gate == Gate.READY && home != HomeStyle.CLASSIC
+    val base = BlueDotAppearance.scheme(context,dark,if(themed) 0f else tint)
+    val scheme = if (!themed) base else homeColors(base,dark,home)
+    val surface = if(themed)scheme.surface else BlueDotAppearance.scheme(context,dark,0f).surface
     // A restore that skipped apps keeps its card: the 5-second snackbar alone read as "everything was restored".
     val expires=model.completion?.let{done->
         done.error.isBlank()&&done.cleanupWarning.isBlank()&&done.results.isNotEmpty()&&done.results.all{it.handled}&&
@@ -155,20 +178,51 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     val restoring=!model.operationHide
                     if(restoring)Box(Modifier.fillMaxSize().background(DotBlue))
                     BlueWaterBackground(tint,if(restoring)Color(0xFF191C20)else DotBlue,Modifier.fillMaxSize(),moving=motion)
-                }else BlueWaterBackground(tint,BlueDotAppearance.scheme(context,dark,1f).surface,Modifier.fillMaxSize())
-                val wide=maxWidth>=760.dp
+                }else if(!themed) BlueWaterBackground(tint,BlueDotAppearance.scheme(context,dark,1f).surface,Modifier.fillMaxSize())
+                val wide=maxWidth>=760.dp || (themed && maxWidth>=600.dp && maxHeight<500.dp)
+                val catHeader = themed && home==HomeStyle.CAT && model.page==Page.HOME && !wide && model.unbrokenSky()
+                val seaHeader = themed && home==HomeStyle.SEA && model.page==Page.HOME && !wide && model.unbrokenSky()
+                val sky=if(seaHeader) seaLight(remember(model){homeScene(model)},dark,motion) else null
+                val headerInk=sky?.ink?.value ?: if(catHeader) Color(0xff201f25) else scheme.onSurface
                 // Keep scroll/selection composition alive, but hide the page behind
                 // the work overlay visually and from accessibility services.
                 val pageVisibility=if(model.busy&&!model.scopePreview&&!model.autoReapplying)Modifier.alpha(0f).clearAndSetSemantics{} else Modifier
                 Column(Modifier.fillMaxSize().then(pageVisibility).padding(horizontal=if(wide)BlueDotAppearance.WIDE_GUTTER.dp else BlueDotAppearance.PAGE_GUTTER.dp)) {
-                    if(model.page==Page.HOME||model.gate!=Gate.READY)Row(Modifier.fillMaxWidth().heightIn(min=BlueDotAppearance.HEADER_HEIGHT.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Text(androidx.compose.ui.res.stringResource(R.string.brand_name),style=MaterialTheme.typography.headlineSmall,letterSpacing=(-0.8).sp,modifier=Modifier.weight(1f))
-                        if(model.page==Page.HELP) TextButton(onClick={navigate(Page.HOME)},enabled=!model.busy){Text("홈")}
-                        // Easter egg (owner 2026-10-28): a tap turns the dot "OFF" for a moment. Only the logo moves.
+                    if(model.page==Page.HOME||model.gate!=Gate.READY)Row(Modifier.fillMaxWidth()
+                        .then(when {
+                            sky!=null -> Modifier.edgeArtwork().seaHeader(sky).padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)
+                            catHeader -> Modifier.edgeArtwork().background(catSky(dark)).padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)
+                            else -> Modifier
+                        })
+                        .heightIn(min=if(seaHeader)68.dp else BlueDotAppearance.HEADER_HEIGHT.dp),verticalAlignment=Alignment.CenterVertically) {
                         var dotOff by remember{mutableStateOf(false)}
                         val dotScale by animateFloatAsState(if(dotOff)0f else 1f,tween(240),label="logoDot")
                         LaunchedEffect(dotOff){if(dotOff){kotlinx.coroutines.delay(800);dotOff=false}}
-                        Box(Modifier.padding(start=12.dp).size(18.dp).graphicsLayer{scaleX=dotScale;scaleY=dotScale}.background(DotBlue,CircleShape)
+                        if(themed){
+                            val mark=Modifier.padding(end=8.dp).size(22.dp)
+                                .graphicsLayer{scaleX=dotScale;scaleY=dotScale}
+                                .clickable{dotOff=true}.semantics { contentDescription=UiText.text(context,"bluedotOFF 아이콘") }
+                            if(seaHeader||catHeader)IllustratedMark(headerInk,mark) else PeekingMark(mark)
+                        }
+                        Text(androidx.compose.ui.res.stringResource(R.string.brand_name),color=if(catHeader||seaHeader)headerInk else Color.Unspecified,style=if(themed)MaterialTheme.typography.titleLarge.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold) else MaterialTheme.typography.headlineSmall,letterSpacing=(-0.8).sp,modifier=Modifier.weight(1f))
+                        if(model.page==Page.HELP) TextButton(onClick={navigate(Page.HOME)},enabled=!model.busy){Text("홈")}
+                        if(themed) {
+                            val standard=LocalDensity.current.fontScale<=1.12f &&
+                                androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=366
+                            val contrast=if(catHeader||seaHeader)scheme.copy(primary=headerInk,
+                                onSurface=headerInk,onSurfaceVariant=headerInk) else scheme
+                            MaterialTheme(colorScheme=contrast){
+                                if(!model.journalProblem&&model.visibleEntries.isNotEmpty()){
+                                    if((home!=HomeStyle.CAT||wide) && !model.lastCheckFailed && standard)
+                                        Box(Modifier.weight(1f)){CheckLine(model,recheck)}
+                                    else RefreshButton(model.rechecking,!model.busy&&model.canOperate,recheck)
+                                }
+                                if(catHeader && standard)IconButton(onClick={navigate(Page.SETTINGS)}, enabled=!model.busy){
+                                    Icon(androidx.compose.material.icons.Icons.Outlined.Settings,
+                                        UiText.text(context,"설정"),Modifier.size(23.dp),tint=headerInk)
+                                }
+                            }
+                        } else Box(Modifier.padding(start=12.dp).size(18.dp).graphicsLayer{scaleX=dotScale;scaleY=dotScale}.background(DotBlue,CircleShape)
                             .clickable(interactionSource=remember{androidx.compose.foundation.interaction.MutableInteractionSource()},indication=null){dotOff=true}
                             .semantics { contentDescription=UiText.text(context,"bluedotOFF 아이콘") })
                     }
@@ -210,14 +264,14 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     if(model.page==Page.HELP) HelpScreen(openBackend,setupBackend,{navigate(model.pageBack)},setupFirst=model.gate!=Gate.READY,pcOnly=model.pcOnly,shizuku=model.shizuku)
                     else if(model.gate!=Gate.READY) Wizard(model,openBackend,begin,{navigate(Page.HELP)},copyDiagnostics,introMethod)
                     else when(model.page) {
-                        Page.HOME -> HomeScreen(model,wide,{navigate(Page.PICK)},{showRestoreMenu=true},select,openBackend,{navigate(Page.HISTORY)},hide,editHome,toggleHome,restoreSelected,wirelessExit,{if(openReapplyReview!=null)openReapplyReview() else showReapplyNeeded=true},recheck,openDeveloperOptions=openDeveloperOptions,dismissFirmwareNotice=dismissFirmwareNotice,openUpdate=requestPreview,skipUpdate=skipUpdate,dismissUpgrade=dismissUpgrade,settings={navigate(Page.SETTINGS)},pcStart=pcStart,watchRetry={backgroundWatchChanged(true)},openSecurity=openSecurity,reviewChecks=openReapplyReview!=null)
+                        Page.HOME -> homeState.SaveableStateProvider("home"){HomeScreen(model,wide,{navigate(Page.PICK)},{showRestoreMenu=true},select,openBackend,{navigate(Page.HISTORY)},hide,editHome,toggleHome,restoreSelected,wirelessExit,{if(openReapplyReview!=null)openReapplyReview() else showReapplyNeeded=true},recheck,openDeveloperOptions=openDeveloperOptions,dismissFirmwareNotice=dismissFirmwareNotice,openUpdate=requestPreview,skipUpdate=skipUpdate,dismissUpgrade=dismissUpgrade,settings={navigate(Page.SETTINGS)},pcStart=pcStart,watchRetry={backgroundWatchChanged(true)},openSecurity=openSecurity,reviewChecks=openReapplyReview!=null,sky=sky)}
                         Page.HISTORY -> HistoryScreen(model,hide,openBackend,historyViewChanged,select,refreshHistory)
                         Page.RESTORE -> RestoreScreen(model,toggleHome,restorePickAll,restoreSelected,openBackend)
                         Page.SHOW -> ShowScreen(model,showPick,showPickAll,showSelected)
-                        Page.PICK -> PickerScreen(model,togglePick,addSelected,queryChanged,loadApps,openBackend,filterChanged,pickerViewChanged,toggleAll,sharedInspect)
+                        Page.PICK -> PickerScreen(model,togglePick,addSelected,queryChanged,loadApps,openBackend,filterChanged,pickerViewChanged,toggleAll,sharedInspect,clearPick,scopeChange)
                         Page.DETAIL -> DetailScreen(model,hide,restore,openBackend,{navigate(model.detailBack)},excludeManagement,resumeManagement)
                         Page.REAPPLY -> ReapplyScreen(model,hideAll,openBackend,select)
-                        Page.SETTINGS -> SettingsScreen(model,notificationChanged,openBackend,refresh,{navigate(Page.HELP)},wirelessExit,managementChanged,removeManagementPermission,scopeChange,openShow,beforeUninstall,copyDiagnostics,autoReapplyChanged,backgroundWatchChanged,openDeveloperOptions,openBattery,updateCheckChanged,checkUpdateNow,requestPreview,pcStart,wifiSetup,watchAfterUsb,useShizuku,openExcluded)
+                        Page.SETTINGS -> SettingsScreen(model,settingsScroll,notificationChanged,openBackend,refresh,{navigate(Page.HELP)},wirelessExit,managementChanged,removeManagementPermission,scopeChange,openShow,beforeUninstall,copyDiagnostics,autoReapplyChanged,backgroundWatchChanged,openDeveloperOptions,openBattery,updateCheckChanged,checkUpdateNow,requestPreview,pcStart,wifiSetup,watchAfterUsb,useShizuku,openExcluded,dismissUpgrade)
                         Page.EXCLUDED -> ExcludedScreen(model,{navigate(Page.SETTINGS)},select,resumeManagement)
                         Page.HELP -> Unit
                     }
@@ -335,18 +389,18 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
 @Composable private fun Wizard(m:UiModel,open:()->Unit,begin:()->Unit,help:()->Unit,diagnostics:()->Unit={},introMethod:(String)->Unit) {
     var more by rememberSaveable { mutableStateOf(false) }
     var demoHidden by rememberSaveable { mutableStateOf(false) }
-    val step=when(m.gate){Gate.WELCOME,Gate.UNSUPPORTED->1;Gate.NOT_RUNNING->6;Gate.CHECKING->11;else->8}
+    val step=if(m.gate==Gate.CHECKING)3 else 1
     Box(Modifier.fillMaxSize(),contentAlignment=Alignment.TopCenter) {
     Column(Modifier.widthIn(max=BlueDotAppearance.SETUP_WIDTH.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top=24.dp,bottom=48.dp),verticalArrangement=Arrangement.spacedBy(BlueDotAppearance.SECTION_GAP.dp)) {
         if(m.gate==Gate.WELCOME)Text("연결 → 앱 선택 → 숨기기",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
         else Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
-            Text(BlueDotAppearance.setupProgress(LocalContext.current,step),color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.labelLarge)
+            Text(homeText(if(step==3)"앱 선택" else "기기 연결")+"   $step / 3",translate=false,color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.labelLarge)
             Row(Modifier.fillMaxWidth().height(6.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)){
-                repeat(11){i->Box(Modifier.weight(1f).fillMaxHeight().background(when{i+1==step->BlueDotAppearance.dotBlue;i+1<step->MaterialTheme.colorScheme.primary;else->MaterialTheme.colorScheme.outlineVariant},RoundedCornerShape(2.dp)))}
+                repeat(3){i->Box(Modifier.weight(1f).fillMaxHeight().background(when{i+1==step->BlueDotAppearance.dotBlue;i+1<step->MaterialTheme.colorScheme.primary;else->MaterialTheme.colorScheme.outlineVariant},RoundedCornerShape(2.dp)))}
             }
         }
         Text(when(m.gate){Gate.WELCOME->"믿는 앱의\n파란 점만 숨겨요";Gate.UNSUPPORTED->"이 기기는 지원하지 않아요";Gate.NOT_RUNNING->"연결을 확인해 주세요";Gate.CHECKING->when{m.watchStarting->"백그라운드 감시를 다시 켜고 있어요";m.checkingRegistered->"등록한 앱의 상태를 확인하고 있어요";else->"기기를 확인하고 있어요"};else->"기기를 확인하고 있어요"},style=MaterialTheme.typography.headlineMedium.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading))
-        Text(when(m.gate){Gate.WELCOME->"위치 기능과 사용 기록은 그대로예요. 숨기면 위치를 써도 알아차리기 어려워요.";Gate.UNSUPPORTED->"Samsung One UI 9 이상, Android 17 이상 기기에서 쓸 수 있어요. 지원하지 않는 기기에서는 아무것도 바꾸지 않아요.";Gate.NOT_RUNNING->if(m.shizuku||m.pcOnly)m.compatibility else "연결 설정에서 무선 디버깅을 켜고 기기를 연결해 주세요. 돌아오면 자동으로 확인해요.";Gate.CHECKING->when{m.watchStarting->"감시가 켜지면 앱 상태를 한 번 확인해요.";m.checkingRegistered->"앱 목록은 그대로 사용하고, 등록한 앱의 현재 상태만 확인해요. 설정은 변경하지 않아요.";else->"기기와 앱 상태를 확인만 해요. 아무것도 바꾸지 않아요."};else->"기기와 앱 상태를 확인만 해요. 아무것도 바꾸지 않아요."},style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        ActionLabel(when(m.gate){Gate.WELCOME->"위치 권한은 그대로예요. 숨기면 위치 사용을 알아차리기 어려워요.";Gate.UNSUPPORTED->"Samsung One UI 9 이상, Android 17 이상 기기에서 쓸 수 있어요. 지원하지 않는 기기에서는 아무것도 바꾸지 않아요.";Gate.NOT_RUNNING->if(m.shizuku||m.pcOnly)m.compatibility else "연결 설정에서 무선 디버깅을 켜고 기기를 연결해 주세요. 돌아오면 자동으로 확인해요.";Gate.CHECKING->when{m.watchStarting->"감시가 켜지면 앱 상태를 한 번 확인해요.";m.checkingRegistered->"앱 목록은 그대로 사용하고, 등록한 앱의 현재 상태만 확인해요. 설정은 변경하지 않아요.";else->"기기와 앱 상태를 확인만 해요. 아무것도 바꾸지 않아요."};else->"기기와 앱 상태를 확인만 해요. 아무것도 바꾸지 않아요."},style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
         if(m.gate==Gate.CHECKING){
             val scan=m.scanProgress
             if(scan==null)CircularProgressIndicator()
@@ -370,9 +424,9 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                         }
                     }
                 }
-                Text("다시 시작하거나 업데이트한 뒤에는 파란 점이 잠시 보일 수 있어요.",style=MaterialTheme.typography.bodyMedium.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Paragraph))
+                ActionLabel("다시 시작하거나 업데이트한 뒤에는 파란 점이 잠시 보일 수 있어요.",style=MaterialTheme.typography.bodyMedium.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Paragraph))
                 Column(verticalArrangement=Arrangement.spacedBy(6.dp)){
-                    Text("내가 요청한 연결만 허용하세요. 휴대폰 설정을 바꿀 수 있는 권한이에요.",style=MaterialTheme.typography.bodySmall.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Paragraph),color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    ActionLabel("내가 요청한 연결만 허용하세요. 휴대폰 설정을 바꿀 수 있는 권한이에요.",style=MaterialTheme.typography.bodyMedium.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Paragraph),color=MaterialTheme.colorScheme.onSurfaceVariant)
                     Primary("Wi-Fi로 시작하기",begin)
                     TextButton(onClick={more=!more},modifier=Modifier.fillMaxWidth()){
                         Text(if(more)"다른 연결 방법 접기" else "다른 연결 방법")
@@ -397,14 +451,14 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
     }
 }
 
-@Composable private fun UpdateSummary(m:UiModel) {
+@Composable private fun UpdateSummary(m:UiModel, alreadyShowsOff:Boolean=false) {
     if(m.journalProblem){
         Text("복원 기록을 확인하지 못했어요",color=MaterialTheme.colorScheme.error)
         return
     }
     val count=m.visibleEntries.count{it.enabled}
     Text("등록한 앱 · ${count}개",style=MaterialTheme.typography.bodyMedium)
-    Text(if(m.backgroundWatch)"감시 설정 · 켜짐" else "감시 설정 · 꺼짐",style=MaterialTheme.typography.bodyMedium)
+    if(m.backgroundWatch||!alreadyShowsOff)Text(if(m.backgroundWatch)"감시 설정 · 켜짐" else "감시 설정 · 꺼짐",style=MaterialTheme.typography.bodyMedium)
     Text(if(m.autoReapply)"앱을 열 때 자동 재적용 · 켜짐" else "앱을 열 때 자동 재적용 · 꺼짐",style=MaterialTheme.typography.bodyMedium)
 }
 @Composable internal fun UpdatePreview(m:UiModel,tag:String,close:()->Unit,proceed:()->Unit){
@@ -420,62 +474,110 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
     },confirmButton={DialogAction(onClick=proceed){Text("GitHub에서 보기")}},
       dismissButton={DialogCancel(onClick=close){Text("나중에")}})
 }
-@Composable private fun UpgradeCard(m:UiModel,dismiss:()->Unit){
-    var details by rememberSaveable { mutableStateOf(false) }
-    Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(top=16.dp,bottom=8.dp)){
-            val inset=16.dp
-            val available=constraints.maxWidth - 2 * with(LocalDensity.current){inset.roundToPx()}
-            val titleStyle=MaterialTheme.typography.titleMedium.copy(lineBreak=LineBreak.Heading)
-            val measurer=rememberTextMeasurer()
-            val context=LocalContext.current
-            // Keep the short Korean phrases intact when large text needs a second line.
-            // Other locales keep the platform's line breaking and the original catalog keys.
-            fun fit(source:String,style:TextStyle,afterFirst:Boolean=false):String{
-                val label=UiText.text(context,source)
-                if(label!=source || measurer.measure(label,style,softWrap=false).size.width<=available)return label
-                val split=if(afterFirst)label.indexOf(' ') else label.lastIndexOf(' ')
-                return if(split>0)label.replaceRange(split,split+1,"\n") else label
+internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:Float,shown:Boolean=false):Boolean =
+    afterUpdate && width>=340 && height>=520 && (fontScale<1.75f || width>=480) &&
+        gate==Gate.READY && !journalProblem && !firmwareNotice && !lastCheckFailed &&
+        !readRetryInterrupted && !scopePending && !scopePreview && !pairingExpired && !busy &&
+        (!o.refreshing || shown && rechecking && !autoReapplying) && !o.retrying &&
+        o.direct.isEmpty() && o.manual==0 && reapplyReview==null &&
+        !blockerReminder && !watchStarting && (!backgroundWatch || watchRunning) &&
+        updateCard==null && compatibility!=SetupFlow.OS_CHANGED &&
+        !app.bluedotoff.adb.AutoBlocker.isGuide(compatibility)
+
+@Composable internal fun UpgradeSummary(m:UiModel,updated:Boolean,done:()->Unit){
+    val c=MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal=24.dp,vertical=16.dp),
+        verticalArrangement=Arrangement.spacedBy(14.dp)){
+        Text("bluedotOFF v${BuildConfig.VERSION_NAME}",style=MaterialTheme.typography.titleSmall,color=c.primary,translate=false)
+        Text(if(updated)"앱 업데이트 완료" else "설정 요약",Modifier.semantics{heading()},
+            style=MaterialTheme.typography.headlineSmall.copy(lineBreak=LineBreak.Heading))
+        if(m.journalProblem)Text("복원 기록을 확인하지 못했어요",color=c.error)
+        else{
+            val count=m.visibleEntries.count{it.enabled}
+            if(updated && count>0)Text("기존 설정을 불러왔어요.",style=MaterialTheme.typography.bodyMedium)
+            HorizontalDivider()
+            @Composable fun Setting(label:String,value:String){
+                Row(Modifier.fillMaxWidth().semantics(mergeDescendants=true){},
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)){
+                    ActionLabel(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium.copy(lineBreak=LineBreak.Heading),color=c.onSurfaceVariant)
+                    Text(value,style=MaterialTheme.typography.titleSmall)
+                }
             }
-            Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(6.dp)){
-                Column(Modifier.padding(horizontal=inset),verticalArrangement=Arrangement.spacedBy(6.dp)){
-                    FlowRow(
-                        Modifier.fillMaxWidth().semantics(mergeDescendants=true){heading()},
-                        horizontalArrangement=Arrangement.spacedBy(8.dp),
-                        verticalArrangement=Arrangement.spacedBy(4.dp)
-                    ){
-                        Text(fit("bluedotOFF 업데이트 완료",titleStyle,afterFirst=true),
-                            Modifier.align(Alignment.CenterVertically),style=titleStyle,translate=false)
-                        Surface(Modifier.align(Alignment.CenterVertically),shape=RoundedCornerShape(7.dp),
-                            color=MaterialTheme.colorScheme.surface,contentColor=MaterialTheme.colorScheme.primary){
-                            Text("v${BuildConfig.VERSION_NAME}",Modifier.padding(horizontal=8.dp,vertical=2.dp),
-                                style=MaterialTheme.typography.labelMedium,translate=false)
-                        }
-                    }
-                    val messageStyle=MaterialTheme.typography.bodyMedium.copy(lineBreak=LineBreak.Heading)
-                    if(m.visibleEntries.any{it.enabled})Text(fit("기존 설정을 불러왔어요.",messageStyle),style=messageStyle,translate=false)
-                    Text(when{
-                        !m.backgroundWatch->"백그라운드 감시는 꺼져 있어요."
-                        m.watchRunning->fit("감시가 정상적으로 연결됐어요.",messageStyle)
-                        m.watchStarting||m.rechecking->"감시를 연결하고 있어요. 잠시 파란 점이 보일 수 있어요."
-                        m.shizuku->"Shizuku 연결을 확인해 주세요."
-                        m.pcOnly->"PC에서 다시 시작해 주세요."
-                        !m.wifiConnected->"감시를 다시 켜려면 Wi-Fi에 연결해 주세요."
-                        else->"아래에서 감시 연결을 확인해 주세요."
-                    },style=messageStyle)
-                    if(details)UpdateSummary(m)
+            Setting("등록한 앱","${count}개")
+            Setting("앱을 열 때 자동 재적용",if(m.autoReapply)"켜짐" else "꺼짐")
+            Setting("백그라운드 감시",if(m.backgroundWatch)"켜짐" else "꺼짐")
+        }
+        if(m.backgroundWatch&&!m.watchRunning&&!m.journalProblem){
+            Text(if(m.watchStarting)"감시를 연결하고 있어요. 잠시 파란 점이 보일 수 있어요."
+                else "백그라운드 감시 연결을 확인하지 못했어요",
+                style=MaterialTheme.typography.bodyMedium,color=c.onSurfaceVariant)
+        }
+        Button(onClick=done,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){
+            Text(if(updated)"확인했어요" else "닫기")
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun SettingsSummarySheet(m:UiModel,updated:Boolean,close:()->Unit,done:()->Unit){
+    ModalBottomSheet(onDismissRequest=close,sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)){
+        UpgradeSummary(m,updated,done)
+    }
+}
+
+// Keep short Korean words (including count + unit) intact without changing
+// the accessible name, copy in other languages or the user's font scale.
+@Composable private fun ActionLabel(label:String,modifier:Modifier=Modifier,style:androidx.compose.ui.text.TextStyle,
+                                    textAlign:androidx.compose.ui.text.style.TextAlign?=null,color:Color=Color.Unspecified){
+    val plain=homeText(label)
+    val shown=plain.replace(Regex("(?<=[가-힣0-9])(?=[가-힣])"),"\u2060")
+    val accessible=if(plain==shown)modifier else modifier.semantics {
+        text=androidx.compose.ui.text.AnnotatedString(plain)
+    }
+    androidx.compose.material3.Text(shown,accessible,style=style,textAlign=textAlign,color=color)
+}
+
+@Composable private fun UpdateRow(open:()->Unit,dismiss:()->Unit){
+    val c=MaterialTheme.colorScheme
+    Surface(Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),color=c.surfaceContainer){
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+            Column(Modifier.weight(1f).clickable(role=androidx.compose.ui.semantics.Role.Button,onClick=open)
+                .padding(start=16.dp,top=12.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                Text(homeText("앱 업데이트 완료")+" · v${BuildConfig.VERSION_NAME}",
+                    style=MaterialTheme.typography.titleSmall.copy(lineBreak=LineBreak.Heading),translate=false)
+                Row(verticalAlignment=Alignment.CenterVertically){
+                    Text("설정 요약 보기",Modifier.weight(1f,fill=false),style=MaterialTheme.typography.labelLarge,color=c.primary)
+                    Text("  ›",Modifier.clearAndSetSemantics{},translate=false,color=c.primary)
                 }
-                FlowRow(Modifier.padding(horizontal=4.dp)){
-                    TextButton(onClick={details=!details}){Text(if(details)"접기" else "설정 확인하기")}
-                    TextButton(onClick=dismiss){Text("확인했어요")}
-                }
+            }
+            IconButton(onClick=dismiss,modifier=Modifier.size(48.dp)){
+                Icon(androidx.compose.material.icons.Icons.Default.Close,homeText("업데이트 안내 닫기"),
+                    modifier=Modifier.size(20.dp),tint=c.onSurfaceVariant)
             }
         }
     }
 }
 
-@Composable private fun HomeScreen(m:UiModel,wide:Boolean,add:()->Unit,restoreMenu:()->Unit,select:(String)->Unit,open:()->Unit,history:()->Unit,hide:(String)->Unit,edit:()->Unit,toggle:(String)->Unit,restoreSelected:()->Unit,wirelessExit:()->Unit,showNeeded:()->Unit,recheck:()->Unit={},openDeveloperOptions:()->Unit={},dismissFirmwareNotice:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},watchRetry:()->Unit={},openSecurity:()->Unit={},reviewChecks:Boolean=false,dismissUpgrade:()->Unit={},settings:()->Unit={}) {
+
+@Composable private fun HomeScreen(m:UiModel,wide:Boolean,add:()->Unit,restoreMenu:()->Unit,select:(String)->Unit,open:()->Unit,history:()->Unit,hide:(String)->Unit,edit:()->Unit,toggle:(String)->Unit,restoreSelected:()->Unit,wirelessExit:()->Unit,showNeeded:()->Unit,recheck:()->Unit={},openDeveloperOptions:()->Unit={},dismissFirmwareNotice:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},watchRetry:()->Unit={},openSecurity:()->Unit={},reviewChecks:Boolean=false,dismissUpgrade:()->Unit={},settings:()->Unit={},sky:SeaLight?=null) {
     val overview=remember(m){HomeOverview(m)}
+    val config=androidx.compose.ui.platform.LocalConfiguration.current
+    var rowShown by remember(m.afterUpdate){mutableStateOf(false)}
+    val showUpgrade=m.showUpgrade(overview,config.screenWidthDp,config.screenHeightDp,LocalDensity.current.fontScale,rowShown)
+    SideEffect {rowShown=showUpgrade}
+    var summaryOpen by rememberSaveable { mutableStateOf(false) }
+    if(summaryOpen && m.afterUpdate) SettingsSummarySheet(m,true,{summaryOpen=false}){
+        summaryOpen=false
+        dismissUpgrade()
+    }
+
+    val style=LocalAppearance.current?.style ?: HomeStyle.CLASSIC
+    val modern=style!=HomeStyle.CLASSIC
+    val firstChoice=LocalAppearance.current?.firstChoice==true
+    val offerFirst=firstChoice && !m.journalProblem && !m.busy && !overview.refreshing && !overview.retrying &&
+        !m.pairingExpired && !m.readRetryInterrupted && !m.lastCheckFailed && !m.firmwareNotice &&
+        !(m.backgroundWatch&&!m.watchRunning) && (m.connected||m.automaticReady) &&
+        overview.direct.isEmpty() && overview.manual==0 && m.reapplyReview==null
     val context=LocalContext.current
     val watchPrefs=remember(context){context.getSharedPreferences("ui-state",0)}
     var watchUnconfirmed by remember(context,m.watchDebuggingReady){mutableStateOf(WatchNotification.awaitingContact(context,m.watchDebuggingReady))}
@@ -509,12 +611,16 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
         review=if(reviewChecks&&!overview.refreshing&&!m.busy&&m.otherCheckCount>0)({showCheck=false;showNeeded()}) else null
     ){pkg->showCheck=false;select(pkg)}
     val attention=overview.manual>0||overview.direct.isNotEmpty()
+    val watchTime=style==HomeStyle.CAT && !wide && m.backgroundWatch && m.watchRunning &&
+        overview.total>0 && m.lastCheckedAt>0 && !m.lastCheckFailed && !m.rechecking && !m.busy && LocalDensity.current.fontScale<=1.12f &&
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=366
     /** The whole card opens History; "숨기기" is its own button and only hides (owner + Codex 2026-10-22). The saved
      *  card has the same rows as the live one, so the card keeps its size when the check finishes. */
-    @Composable fun RecentPanel(label:String,time:Long?,saved:Boolean,hideApp:(()->Unit)?) {
+    @Composable fun RecentPanel(label:String,time:Long?,saved:Boolean,hideApp:(()->Unit)?,pkg:String?=null) {
         val ctx=LocalContext.current;val muted=MaterialTheme.colorScheme.onSurfaceVariant
-        Surface(onClick=history,shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.surfaceContainer) {
-            Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+        Surface(onClick=history,shape=RoundedCornerShape(18.dp),
+            color=if(modern)Color.Transparent else MaterialTheme.colorScheme.surfaceContainer) {
+            Column(Modifier.fillMaxWidth().padding(if(modern)10.dp else 16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
                 // The link moves below the title when both don't fit: squeezed beside it, German split
                 // "Standortnutzu-ng" mid-word on the Fold7 cover screen (owner 2026-10-28).
                 FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
@@ -525,6 +631,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     }
                 }
                 Row(Modifier.heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                    if(modern&&pkg!=null)AppIcon(pkg,label,32)
                     Column(Modifier.weight(1f)){
                         Text(label,style=MaterialTheme.typography.titleMedium,translate=false)
                         Text(UiText.text(ctx,accessAge(time))+if(saved)" · "+UiText.text(ctx,"마지막 확인 기준") else "",style=MaterialTheme.typography.bodyMedium,color=muted,translate=false)
@@ -534,12 +641,85 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             }
         }
     }
+    // Keep the current History policy. Only show real, available entries, never pad with samples.
+    @Composable fun IllustratedRecent(apps:List<DiscoveredApp>){
+        val cat=style==HomeStyle.CAT
+        val first=apps.firstOrNull() ?: return
+        val canHide=m.canActFromHistory(first) && m.entries.none{it.enabled &&
+            it.identity.packageName==first.packageName && it.state==TargetState.APPLIED && it.settlingVerified}
+        val colors=MaterialTheme.colorScheme
+        val muted=colors.onSurfaceVariant
+        val title=homeText("최근 위치 사용 앱")
+        val open=homeText("기록 보기")
+        val short=!cat && !canHide && first.label.length<=7 && title.length<=10 &&
+            LocalDensity.current.fontScale<=1.1f && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=370
+        val link=Modifier.clip(RoundedCornerShape(12.dp)).clickable(
+            role=androidx.compose.ui.semantics.Role.Button,onClickLabel=open,onClick=history)
+        Column(Modifier.fillMaxWidth().then(if(canHide)Modifier else link)
+            .padding(vertical=if(cat)4.dp else 0.dp)){
+            if(!short)FlowRow(Modifier.fillMaxWidth().then(if(canHide)link.heightIn(min=48.dp) else Modifier.heightIn(min=39.dp)),
+                horizontalArrangement=Arrangement.SpaceBetween){
+                Text(title,Modifier.align(Alignment.CenterVertically).padding(end=10.dp),
+                    style=MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold),
+                    translate=false)
+                Row(Modifier.align(Alignment.CenterVertically)){
+                    Text(open,color=muted,style=MaterialTheme.typography.labelLarge,translate=false)
+                    Text("  ›",Modifier.clearAndSetSemantics{},color=muted,translate=false)
+                }
+            }
+            apps.forEachIndexed { index,app ->
+                val age=homeText(accessAge(app.access.latest))
+                Row(Modifier.fillMaxWidth().heightIn(min=if(short)54.dp else if(canHide)48.dp else 42.dp).padding(vertical=3.dp),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                    if(short){
+                        androidx.compose.foundation.Canvas(Modifier.size(20.dp)){
+                            val u=size.width/20f
+                            val pin=androidx.compose.ui.graphics.Path().apply{
+                                moveTo(10*u,18*u)
+                                cubicTo(7*u,15*u,3.9f*u,12*u,3.9f*u,8*u)
+                                cubicTo(3.9f*u,0f,16.1f*u,0f,16.1f*u,8*u)
+                                cubicTo(16.1f*u,12*u,13*u,15*u,10*u,18*u); close()
+                            }
+                            drawPath(pin,muted,style=androidx.compose.ui.graphics.drawscope.Stroke(1.6f*u))
+                            drawCircle(muted,2.1f*u,androidx.compose.ui.geometry.Offset(10*u,8*u))
+                        }
+                        Text(title,Modifier.weight(1f),style=MaterialTheme.typography.titleSmall,translate=false)
+                    }
+                    if(short)AppIcon(app.packageName,app.label,25)
+                    if(short){
+                        Text("${app.label} · $age",Modifier.weight(.95f),
+                            textAlign=androidx.compose.ui.text.style.TextAlign.End,
+                            color=muted,style=MaterialTheme.typography.bodyMedium,translate=false)
+                        Text("›",Modifier.clearAndSetSemantics{},color=muted,translate=false)
+                    } else {
+                        Row(Modifier.weight(1f).then(if(canHide)link.heightIn(min=48.dp) else Modifier),
+                            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                            AppIcon(app.packageName,app.label,32)
+                            Column(Modifier.weight(1f)){
+                                Text(app.label,style=MaterialTheme.typography.titleSmall,translate=false)
+                                if(index==0&&canHide) Text(age,color=muted,style=MaterialTheme.typography.bodySmall,translate=false)
+                            }
+                            if(index!=0||!canHide)Text(age,color=muted,style=MaterialTheme.typography.bodyMedium,translate=false)
+                        }
+                        if(index==0&&canHide)Secondary("숨기기",{hide(app.packageName)},enabled=m.canOperate&&!m.busy,fill=false)
+                    }
+                }
+            }
+        }
+    }
     @Composable fun RecentCard() {
+        if(style==HomeStyle.CAT||style==HomeStyle.SEA){
+            val apps=remember(m,style){m.appHistory.take(if(style==HomeStyle.CAT)3 else 1)}
+            if(apps.isNotEmpty()){
+                IllustratedRecent(apps)
+                return
+            }
+        }
         // Before this run has read the location history, or when reading it failed: the last card seen, display only.
         if(m.recentHistoryApp==null&&!(m.historyAvailable&&m.discovered.isNotEmpty()))m.savedRecent?.let{a->RecentPanel(a.label,a.time,true,null)}
         m.recentHistoryApp?.let{a->
             val canHide=m.canActFromHistory(a)&&m.entries.none{it.enabled&&it.identity.packageName==a.packageName&&it.state==TargetState.APPLIED&&it.settlingVerified}
-            RecentPanel(a.label,a.access.latest,false,if(canHide)({hide(a.packageName)}) else null)
+            RecentPanel(a.label,a.access.latest,false,if(canHide)({hide(a.packageName)}) else null,a.packageName)
         }
     }
     @Composable fun AttentionRow(label:String,action:String,onClick:()->Unit) {
@@ -549,8 +729,8 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             Text(" ›",style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.primary)
         }
     }
-    @Composable fun Hero() {
-        Column(Modifier.padding(top=10.dp,bottom=20.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
+    @Composable fun Hero(viewport:androidx.compose.ui.unit.Dp?=null) {
+        Column(Modifier.padding(top=if(modern)0.dp else 10.dp,bottom=if(!modern)20.dp else if(style==HomeStyle.STATUS)8.dp else 0.dp),verticalArrangement=Arrangement.spacedBy(if(modern)11.dp else 18.dp)) {
             if(m.journalProblem){
                 Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.errorContainer,contentColor=MaterialTheme.colorScheme.onErrorContainer){
                     Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
@@ -563,7 +743,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                 }
                 return
             }
-            if(m.afterUpdate)UpgradeCard(m,dismissUpgrade)
+            if(!m.busy)PendingWorkLink(m,select)
             if(m.firmwareNotice)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.tertiaryContainer,contentColor=MaterialTheme.colorScheme.onTertiaryContainer,border=BorderStroke(1.dp,MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha=0.18f))){
                 Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text("확인되지 않은 시스템 안내",style=MaterialTheme.typography.titleMedium)
@@ -573,7 +753,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             }
             m.updateCard?.let{tag->Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
                 Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                    Text("새 버전이 있어요",style=MaterialTheme.typography.titleMedium)
+                    Text("새 버전 받기",style=MaterialTheme.typography.titleMedium)
                     Text("bluedotOFF ${tag}이 나왔어요. GitHub 출시 페이지에서 받을 수 있어요.",style=MaterialTheme.typography.bodyMedium)
                     FlowRow{TextButton(onClick={openUpdate(tag)}){Text("출시 페이지 열기")};TextButton(onClick={skipUpdate(tag)}){Text("이 버전 건너뛰기")}}
                 }
@@ -582,7 +762,15 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             val osChanged=m.compatibility==SetupFlow.OS_CHANGED
             val refused=m.compatibility==app.bluedotoff.adb.AutoBlocker.MESSAGE
             val connectionGuide=app.bluedotoff.adb.AutoBlocker.isGuide(m.compatibility)&&m.wifiConnected&&!m.connected
-            if(osChanged||!m.connected&&(!m.automaticReady||connectionGuide)&&!m.journalProblem)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.tertiaryContainer,contentColor=MaterialTheme.colorScheme.onTertiaryContainer,border=BorderStroke(1.dp,MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha=0.18f))){
+            val showConnection=osChanged || (!m.connected && (!m.automaticReady || connectionGuide))
+            // Ordinary setup help belongs with the last known result. Keep explicit refusals and
+            // incompatible-system warnings prominent on every theme.
+            val inlineConnection=showConnection && !osChanged && !refused
+            val illustratedGuide=inlineConnection && (style==HomeStyle.CAT || style==HomeStyle.SEA)
+            // Fitting the actions must not depend on whether last time's result was successful.
+            val offlineArt=illustratedGuide && style==HomeStyle.SEA && !connectionGuide && m.canShowLastSea(overview)
+            val compactGuide=illustratedGuide && viewport!=null && LocalDensity.current.fontScale>=1.25f
+            if(showConnection && !inlineConnection)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.tertiaryContainer,contentColor=MaterialTheme.colorScheme.onTertiaryContainer,border=BorderStroke(1.dp,MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha=0.18f))){
                 Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text(if(osChanged)"휴대폰 업데이트로 내부 구조가 바뀌었어요" else if(refused)app.bluedotoff.adb.AutoBlocker.TITLE else "설정을 변경하려면 연결이 필요해요",style=MaterialTheme.typography.titleMedium)
                     Text(m.compatibility,style=MaterialTheme.typography.bodyMedium)
@@ -624,9 +812,12 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     if(!m.shizuku||m.shizukuInstalled)TextButton(onClick=pcStart){Text(if(m.shizuku)"Shizuku 열기" else if(m.pcOnly)"PC로 시작하는 방법" else "Wi-Fi가 없나요? PC로 시작하기")}
                 }
             }
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.semantics{liveRegion=LiveRegionMode.Polite}){
-                Text(overview.headline,Modifier.fillMaxWidth(),style=if(LocalDensity.current.fontScale>=1.5f)MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium)
-                overview.summary?.let{Text(it,style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)}
+            if(modern)Box(if(!wide && style!=HomeStyle.STATUS)Modifier.edgeArtwork() else Modifier.fillMaxWidth()){
+                IllustratedStatus(style,m,overview,sky,offlineArt,if(compactGuide) viewport else null)
+            }
+            if(!modern||overview.retrying||m.readRetryInterrupted)Column(verticalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.semantics{liveRegion=LiveRegionMode.Polite}){
+                if(!modern)Text(overview.headline,Modifier.fillMaxWidth(),style=if(LocalDensity.current.fontScale>=1.5f)MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium)
+                if(!modern)overview.summary?.let{Text(it,style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)}
                 if(overview.retrying){
                     if(overview.waiting>0&&overview.current&&overview.total>0)
                         LinearProgressIndicator(progress={overview.confirmed.toFloat()/overview.total},modifier=Modifier.fillMaxWidth())
@@ -644,32 +835,235 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
             if(attention)Column{
                 if(overview.direct.isNotEmpty())AttentionRow("직접 확인할 앱 ${overview.direct.size}개","이유 보기",{showCheck=true})
                 if(overview.manual>0&&overview.direct.isNotEmpty())HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
-                if(overview.manual>0)AttentionRow("다시 적용할 앱 ${overview.manual}개","재적용",showNeeded)
+                if(overview.manual>0){
+                    if(modern&&style!=HomeStyle.STATUS)Button(onClick=showNeeded,enabled=!m.busy,
+                        modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),contentPadding=PaddingValues(12.dp),shape=RoundedCornerShape(16.dp)){
+                        Spacer(Modifier.width(18.dp))
+                        ActionLabel("다시 적용할 앱 ${overview.manual}개",Modifier.weight(1f),
+                            textAlign=androidx.compose.ui.text.style.TextAlign.Center,
+                            style=MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold))
+                        Text("›",Modifier.width(18.dp).clearAndSetSemantics{},fontSize=23.sp,translate=false)
+                    }
+                    else if(modern)Primary("다시 적용할 앱 ${overview.manual}개",showNeeded,enabled=!m.busy)
+                    else AttentionRow("다시 적용할 앱 ${overview.manual}개","재적용",showNeeded)
+                }
             }
-            if(overview.total>0)CheckLine(m,recheck)
-            if(m.backgroundWatch&&m.watchRunning)AttentionRow("백그라운드 감시 중","상태 보기",{watchInfo=true})
+            if(overview.total>0&&!modern)CheckLine(m,recheck)
+            if(overview.total>0&&modern&&!watchTime&&(m.lastCheckFailed||(style==HomeStyle.CAT&&!wide)||LocalDensity.current.fontScale>1.12f||androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp<366))
+                CheckLine(m,recheck,withRefresh=false)
+            if(inlineConnection){
+                Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    @Composable fun GuideTitle(){
+                        ArtworkText("설정을 변경하려면 연결이 필요해요",MaterialTheme.colorScheme.onSurface,
+                            androidx.compose.ui.text.style.TextAlign.Start,MaterialTheme.typography.titleSmall.copy(lineBreak=LineBreak.Heading))
+                    }
+                    @Composable fun Connect(){
+                        val enabled=!connectionGuide||(!m.busy&&!m.rechecking)
+                        FilledTonalButton(onClick=open,enabled=enabled,
+                            modifier=if(compactGuide) Modifier.heightIn(min=48.dp) else Modifier,
+                            contentPadding=if(compactGuide) PaddingValues(horizontal=14.dp,vertical=8.dp) else ButtonDefaults.ContentPadding
+                        ){Text("연결 준비")}
+                        if(connectionGuide)TextButton(onClick=openSecurity,enabled=enabled){Text("보안 설정 열기")}
+                    }
+                    if(compactGuide){
+                        GuideTitle()
+                        // Share a line only if both fit. Long instructions can still wrap.
+                        FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                            verticalArrangement=Arrangement.spacedBy(4.dp)){
+                            if(!connectionGuide) Text(m.compatibility,Modifier.align(Alignment.CenterVertically).padding(end=8.dp),
+                                style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                            Connect()
+                        }
+                        // The optional troubleshooting paragraph is long. Keep both
+                        // destinations together, with the complete explanation directly below.
+                        if(connectionGuide) Text(m.compatibility,style=MaterialTheme.typography.bodyMedium,
+                            color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }else FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                        verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Column(Modifier.align(Alignment.CenterVertically).padding(end=10.dp),
+                            verticalArrangement=Arrangement.spacedBy(3.dp)){
+                            GuideTitle()
+                            Text(m.compatibility,style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        FlowRow(Modifier.align(Alignment.CenterVertically),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                            Connect()
+                        }
+                    }
+                    if(LocalDensity.current.fontScale<1.5f)
+                        HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+            if(showUpgrade)UpdateRow({summaryOpen=true},dismissUpgrade)
+            if(!modern&&m.backgroundWatch&&m.watchRunning)AttentionRow("백그라운드 감시 중","상태 보기",{watchInfo=true})
             // Owner choice (2026-10-17): when apps need attention the list comes first, so this card moves below it.
-            if(wide||!attention)RecentCard()
-            Primary("앱 추가",add)
+            if(!modern&&!m.welcomeHome(overview)&&(wide||!attention))RecentCard()
+            if(!modern)Primary("앱 추가",add,enabled=!m.busy)
+            if(offerFirst)FirstThemeChoice()
+            if(!modern&&m.welcomeHome(overview)&&!wide)RecentCard()
             // Not with background watch: it connects over USB debugging, wireless debugging may be off (owner 2026-10-21).
             if(m.successToken>0&&!m.busy&&m.connected&&!m.autoManagement&&!m.backgroundWatch){Text("작업을 마쳤다면 무선 디버깅을 꺼두세요.",style=MaterialTheme.typography.bodySmall);TextButton(onClick=wirelessExit){Text("무선 디버깅 끄기")}}
-            if(m.visibleEntries.any{it.enabled})Secondary("앱 복원",restoreMenu,enabled=!m.busy)
+            if(!modern&&m.visibleEntries.any{it.enabled})Secondary("앱 복원",restoreMenu,enabled=!m.busy)
         }
     }
     @Composable fun Registered() {
-        if(m.journalProblem)return
+        if(m.journalProblem||m.visibleEntries.isEmpty())return
+        if(modern){
+            ThemeEntries(style,m,overview,select,edit){pkg,label,size->AppIcon(pkg,label,size)}
+            return
+        }
         Column(Modifier.fillMaxWidth().padding(top=20.dp)) {
-            if(m.connected&&m.visibleEntries.isEmpty()){Text("준비 완료",color=MaterialTheme.colorScheme.onSurface);Spacer(Modifier.height(16.dp))}
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text("등록한 앱 · ${m.visibleEntries.count{it.enabled}}개",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f));if(m.visibleEntries.isNotEmpty())TextButton(onClick=edit){Text("편집")}}
             Spacer(Modifier.height(12.dp))
-            if(m.visibleEntries.isEmpty())Text("아직 등록한 앱이 없어요.",Modifier.padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
-            else Surface(shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceContainerLow,border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant)) { Box { val list=rememberLazyListState();val rows=m.registeredDisplayEntries
+            Surface(shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceContainerLow,border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant)) { Box { val list=rememberLazyListState();val rows=m.registeredDisplayEntries
                 LazyColumn(Modifier.heightIn(max=460.dp).padding(start=12.dp,end=ScrollbarWidth),state=list) { items(rows,key={it.identity.packageName}) { e -> AppRow(e.identity.packageName,e.label,overview.status(e),{select(e.identity.packageName)});HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.55f)) } }
                 ListScrollbar(list,rows.size,Modifier.matchParentSize()) } }
-            Text("총 ${m.visibleEntries.count{it.enabled}}개 앱 등록",Modifier.padding(top=12.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            if(m.visibleEntries.size>8)Text("총 ${m.visibleEntries.count{it.enabled}}개 앱 등록",Modifier.padding(top=12.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    if(wide) Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(44.dp)) { Box(Modifier.weight(1f)){Hero()};Box(Modifier.weight(1.15f)){Registered()} }
+    @Composable fun ContextRows(showWatch:Boolean=true,showRecent:Boolean=true){
+        if(m.journalProblem)return
+        val watch=showWatch && modern&&m.backgroundWatch&&m.watchRunning
+        val recent=showRecent && (m.recentHistoryApp!=null || !(m.historyAvailable&&m.discovered.isNotEmpty()) && m.savedRecent!=null)
+        if(!watch&&!recent)return
+        val status=style==HomeStyle.STATUS
+        val colors=MaterialTheme.colorScheme
+        Surface(shape=RoundedCornerShape(if(status)18.dp else 0.dp),
+            color=if(status)colors.surfaceContainer else Color.Transparent){
+            Column(Modifier.fillMaxWidth().padding(horizontal=if(status)5.dp else 0.dp)){
+                if(watch)Row(Modifier.fillMaxWidth().heightIn(min=54.dp).clip(RoundedCornerShape(14.dp))
+                    .clickable(role=androidx.compose.ui.semantics.Role.Button,onClickLabel=homeText("상태 보기")){watchInfo=true}
+                    .padding(horizontal=if(status)10.dp else 1.dp,vertical=9.dp),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                    val cat=style==HomeStyle.CAT
+                    val ink=if(status)colors.primary else colors.onSurface
+                    val badge=if(cat)Modifier.size(36.dp).background(colors.secondaryContainer,CircleShape).padding(9.dp) else Modifier.size(20.dp)
+                    androidx.compose.foundation.Canvas(badge){
+                        val p=androidx.compose.ui.graphics.Path()
+                        p.moveTo(0f,center.y);p.lineTo(size.width*.25f,center.y);p.lineTo(size.width*.39f,size.height*.14f)
+                        p.lineTo(size.width*.58f,size.height*.85f);p.lineTo(size.width*.72f,center.y);p.lineTo(size.width,center.y)
+                        drawPath(p,ink,style=androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+                    }
+                    FlowRow(Modifier.weight(1f),horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.spacedBy(4.dp)){
+                        Text("백그라운드 감시 중",Modifier.align(Alignment.CenterVertically).padding(end=10.dp),
+                            style=(if(status)MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium).copy(lineBreak=LineBreak.Heading))
+                        Row(Modifier.align(Alignment.CenterVertically),verticalAlignment=Alignment.CenterVertically){
+                            if(watchTime){
+                                val ctx=LocalContext.current
+                                Text(UiText.text(ctx,"전체 확인")+" "+UiText.text(ctx,lastCheckAge(m.lastCheckedAt)),Modifier.weight(1f,fill=false),
+                                    color=colors.onSurfaceVariant,style=MaterialTheme.typography.labelLarge,translate=false)
+                            } else Text("상태 보기",Modifier.weight(1f,fill=false),color=if(status)colors.primary else colors.onSurfaceVariant,style=MaterialTheme.typography.labelLarge)
+                            Text("›",Modifier.padding(start=8.dp).clearAndSetSemantics{},color=colors.onSurfaceVariant,translate=false)
+                        }
+                    }
+                }
+                if(watch&&recent)HorizontalDivider(Modifier.padding(start=if(style==HomeStyle.SEA)30.dp else 0.dp),color=colors.outlineVariant.copy(alpha=.58f))
+                if(recent)RecentCard()
+                if(!status)HorizontalDivider(color=colors.outlineVariant.copy(alpha=.65f))
+            }
+        }
+    }
+    @Composable fun HomeActions(){
+        val restore=m.visibleEntries.any{it.enabled}
+        val enlarged=LocalDensity.current.fontScale>=1.25f
+        @Composable fun Add(){
+            Button(onClick=add,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),
+                colors=if(attention && style!=HomeStyle.STATUS)ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors(),
+                contentPadding=PaddingValues(horizontal=10.dp,vertical=10.dp),shape=RoundedCornerShape(15.dp)){
+                Icon(androidx.compose.material.icons.Icons.Filled.Add,null,Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("앱 추가",style=if(style==HomeStyle.STATUS)MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold))
+            }
+        }
+        @Composable fun Restore(){
+            FilledTonalButton(onClick=restoreMenu,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),
+                contentPadding=PaddingValues(horizontal=8.dp,vertical=10.dp),shape=RoundedCornerShape(15.dp)){
+                if(style!=HomeStyle.STATUS){
+                    val ink=LocalContentColor.current
+                    androidx.compose.foundation.Canvas(Modifier.size(18.dp)){
+                        val u=size.width/18f
+                        val cap=androidx.compose.ui.graphics.StrokeCap.Round
+                        fun line(x:Float,y:Float,a:Float,b:Float)=drawLine(ink,
+                            androidx.compose.ui.geometry.Offset(x*u,y*u),androidx.compose.ui.geometry.Offset(a*u,b*u),1.7f*u,cap)
+                        drawArc(ink,192f,306f,false,androidx.compose.ui.geometry.Offset(3f*u,2.75f*u),
+                            androidx.compose.ui.geometry.Size(12.5f*u,12.5f*u),style=androidx.compose.ui.graphics.drawscope.Stroke(1.7f*u,cap=cap))
+                        line(1.6f,5f,2.7f,8.5f);line(2.7f,8.5f,6f,7.5f)
+                        line(9f,6.5f,9f,9.3f);line(9f,9.3f,11.5f,10.5f)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text("앱 복원",style=if(style==HomeStyle.STATUS)MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold))
+            }
+        }
+        if(enlarged && restore && style!=HomeStyle.STATUS && !wide){
+            LargeIllustratedActions({Add()},{Restore()})
+        }
+        else if(enlarged&&restore)Column(verticalArrangement=Arrangement.spacedBy(6.dp)){Add();Restore()}
+        else Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
+            if(restore&&style!=HomeStyle.STATUS)Box(Modifier.weight(1f)){Restore()}
+            Box(Modifier.weight(1.32f)){Add()}
+            if(restore&&style==HomeStyle.STATUS)Box(Modifier.weight(1f)){Restore()}
+        }
+    }
+    if(modern){
+        val status=style==HomeStyle.STATUS
+        val narrowHeight=androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp<520
+        val firstIllustration=!status && !wide && m.welcomeHome(overview)
+        val cat=style==HomeStyle.CAT
+        BoxWithConstraints(Modifier.fillMaxSize()){
+        // A fixed footer can cover the guide when a review row or longer labels
+        // need extra space. Let those buttons scroll with the page instead.
+        val flowAfterGuide=!status && !wide && !m.connected &&
+            LocalDensity.current.fontScale>=1.25f && (attention || !homeActionsFit(constraints.maxWidth))
+        val inline=firstIllustration || flowAfterGuide || status || wide || narrowHeight ||
+            (LocalDensity.current.fontScale>=1.5f && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp<680)
+        Column(Modifier.fillMaxSize()){
+            if(wide){
+                Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(26.dp)){
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom=18.dp)){
+                        Hero();ContextRows()
+                    }
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical=8.dp),
+                        verticalArrangement=Arrangement.spacedBy(14.dp)){
+                        if(!m.journalProblem)HomeActions()
+                        Registered()
+                    }
+                }
+            }else{
+                val page=rememberScrollState()
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()){
+                val viewport=maxHeight
+                Column(Modifier.fillMaxWidth().verticalScroll(page).heightIn(min=viewport).padding(bottom=12.dp),
+                    verticalArrangement=Arrangement.spacedBy(12.dp)){
+                    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(if(status)10.dp else 0.dp)){
+                        Hero(if(flowAfterGuide)minOf(viewport,580.dp) else viewport)
+                        if(firstIllustration){
+                            Spacer(Modifier.height(if(narrowHeight)10.dp else 22.dp))
+                            Text("위치 권한이나 앱의 사용 기록은 바꾸지 않아요.",Modifier.fillMaxWidth(),
+                                textAlign=androidx.compose.ui.text.style.TextAlign.Center,
+                                color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.height(16.dp))
+                            HomeActions()
+                            Spacer(Modifier.height(14.dp))
+                        }
+                        if(!attention)ContextRows()
+                        else if(!status)ContextRows(showRecent=false)
+                        if(!firstIllustration && !m.journalProblem && inline){
+                            if(!status)Spacer(Modifier.height(20.dp))
+                            HomeActions()
+                        }
+                    }
+                    Registered()
+                    if(attention)ContextRows(showWatch=status)
+                }
+                }
+            }
+            if(!m.journalProblem&&!inline)Column(Modifier.fillMaxWidth().bottomActions()){
+                HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.65f))
+                Box(Modifier.padding(vertical=8.dp)){HomeActions()}
+            }
+        }
+        }
+    } else if(wide) Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(44.dp)) { Box(Modifier.weight(1f)){Hero()};Box(Modifier.weight(1.15f)){if(m.welcomeHome(overview))RecentCard() else Registered()} }
     else Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom=36.dp)) { Hero();Registered();if(attention)Box(Modifier.padding(top=20.dp)){RecentCard()} }
 }
 
@@ -691,11 +1085,12 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
             val searchHeight=(32f+20f*LocalDensity.current.fontScale).coerceAtLeast(52f).dp
             OutlinedTextField(query,{query=it},modifier=Modifier.weight(1f).height(searchHeight),singleLine=true,placeholder={Text("앱 검색",style=MaterialTheme.typography.bodyMedium)},textStyle=MaterialTheme.typography.bodyMedium,shape=RoundedCornerShape(14.dp))
-            Row(verticalAlignment=Alignment.CenterVertically){
+        }
+        Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
+                Text("${rows.size}개",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
                 val picked=names.count{it in m.showPicked}
-                Text("전체 선택",Modifier.clickable(enabled=!m.busy&&names.isNotEmpty()){toggleAll(names)},style=MaterialTheme.typography.bodySmall)
+                Text(if(query.isBlank())"전체 선택" else "검색 결과 모두 선택",Modifier.clickable(enabled=!m.busy&&names.isNotEmpty()){toggleAll(names)},style=MaterialTheme.typography.bodySmall)
                 TriStateCheckbox(state=when{picked==0->androidx.compose.ui.state.ToggleableState.Off;picked==names.size->androidx.compose.ui.state.ToggleableState.On;else->androidx.compose.ui.state.ToggleableState.Indeterminate},onClick={toggleAll(names)},enabled=!m.busy&&names.isNotEmpty())
-            }
         }
         LazyColumn(Modifier.weight(1f)) {
             items(rows,key={it.packageName}){a->
@@ -731,7 +1126,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top=16.dp,bottom=48.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
         BackLink(back)
         Text("제외한 앱",style=MaterialTheme.typography.headlineLarge)
-        Text("관리에서 제외해도 권한은 바뀌지 않아요. 원래 기록은 보관되며 복원이 확인된 것은 아니에요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        if(m.excludedEntries.isNotEmpty())Text("관리에서 제외해도 권한은 바뀌지 않아요. 원래 기록은 보관되며 복원이 확인된 것은 아니에요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
         if(m.excludedEntries.isEmpty())Text("제외한 앱이 없어요.",style=MaterialTheme.typography.bodyMedium)
         m.excludedEntries.groupBy{m.selectionGroup(it.identity.packageName).distinct().sorted().joinToString("\u001f")}.values.forEach{group->
             val e=group.first()
@@ -763,11 +1158,12 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
             val searchHeight=(32f+20f*LocalDensity.current.fontScale).coerceAtLeast(52f).dp
             OutlinedTextField(query,{query=it},modifier=Modifier.weight(1f).height(searchHeight),singleLine=true,placeholder={Text("앱 검색",style=MaterialTheme.typography.bodyMedium)},textStyle=MaterialTheme.typography.bodyMedium,shape=RoundedCornerShape(14.dp))
-            Row(verticalAlignment=Alignment.CenterVertically){
+        }
+        Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
+                Text("${rows.size}개",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
                 val picked=names.count{it in m.homePicked}
-                Text("전체 선택",Modifier.clickable(enabled=!m.busy&&names.isNotEmpty()){toggleAll(names)},style=MaterialTheme.typography.bodySmall)
+                Text(if(query.isBlank())"전체 선택" else "검색 결과 모두 선택",Modifier.clickable(enabled=!m.busy&&names.isNotEmpty()){toggleAll(names)},style=MaterialTheme.typography.bodySmall)
                 TriStateCheckbox(state=when{picked==0->androidx.compose.ui.state.ToggleableState.Off;picked==names.size->androidx.compose.ui.state.ToggleableState.On;else->androidx.compose.ui.state.ToggleableState.Indeterminate},onClick={toggleAll(names)},enabled=!m.busy&&names.isNotEmpty())
-            }
         }
         LazyColumn(Modifier.weight(1f)) {
             items(rows,key={it.identity.packageName}){e->
@@ -796,16 +1192,37 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
     a.block.isNotEmpty()->a.block
     else->"지금 설정에서는 안전하게 바꿀 수 있는지 확인할 수 없어요."
 }
-@Composable private fun PickerScreen(m:UiModel,toggle:(String)->Unit,add:()->Unit,queryChanged:(String)->Unit,load:()->Unit,open:()->Unit,filterChanged:(AppFilter)->Unit,viewChanged:(PickerView)->Unit,toggleAll:()->Unit,sharedInspect:(String)->Unit) {
+@Composable private fun PickerScreen(m:UiModel,toggle:(String)->Unit,add:()->Unit,queryChanged:(String)->Unit,load:()->Unit,open:()->Unit,filterChanged:(AppFilter)->Unit,viewChanged:(PickerView)->Unit,toggleAll:()->Unit,sharedInspect:(String)->Unit,clearPick:()->Unit,scopeChange:()->Unit) {
     Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-            Text("앱 추가",Modifier.weight(1f),style=MaterialTheme.typography.titleLarge)
-            Text("${m.picked.size}개 선택됨",color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
+        // Do not squeeze a translated title into a few characters beside a wide action.
+        FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+            Text("앱 추가",Modifier.align(Alignment.CenterVertically).padding(end=8.dp),style=MaterialTheme.typography.titleLarge)
+            if(m.picked.isEmpty())Text("0개 선택됨",Modifier.align(Alignment.CenterVertically),color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
+            else TextButton(modifier=Modifier.align(Alignment.CenterVertically),onClick=clearPick,enabled=!m.busy&&!m.loadingApps){Text("선택 지우기")}
         }
-        if(m.picked.isNotEmpty())LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){items(m.displayApps.filter{it.packageName in m.picked},key={it.packageName}){a->SuggestionChip(onClick={toggle(a.packageName)},label={Text(a.label)})}}
-        // The selected chip is scrolled into view (long English labels at large text pushed it off a narrow screen).
-        // Wraps instead of scrolling sideways: no chip is cut off in long languages or large text (owner 2026-10-22).
-        FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){AppFilter.entries.forEach{f->FilterChip(m.filter==f,{filterChanged(f)},label={Text(f.label)})}}
+        // Only the intersection of the original draft that is still picked is carried in.
+        // Re-picking a dismissed choice is a new selection, even in the same session.
+        var carry by remember { mutableStateOf(m.picked) }
+        val previous=carry.intersect(m.picked)
+        if(previous!=carry)SideEffect{carry=previous}
+        val resumed=previous.isNotEmpty()
+        val rows = if(m.filteringPicker)emptyList() else m.pickerApps
+        val outside = if(m.picked.isEmpty()||m.filteringPicker)0 else (m.picked-rows.mapTo(hashSetOf()){it.packageName}).size
+        if(m.picked.isNotEmpty())FlowRow(horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            if(resumed)Text("이전에 고른 앱 ${previous.size}개",style=MaterialTheme.typography.bodySmall)
+            if((!resumed || previous.size!=m.picked.size) && outside<m.picked.size)
+                Text("${m.picked.size}개 선택됨",style=MaterialTheme.typography.bodySmall)
+            if(outside>0)Text("목록 밖에 ${outside}개 선택됨",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
+        }
+        val compact = LocalDensity.current.fontScale>=1.5f ||
+            androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 560
+        @Composable fun Filters() {
+            if(m.picked.isNotEmpty())LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){items(m.displayApps.filter{it.packageName in m.picked},key={it.packageName}){a->SuggestionChip(onClick={toggle(a.packageName)},label={Text(a.label)})}}
+            FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){AppFilter.entries.forEach{f->FilterChip(m.filter==f,{filterChanged(f)},label={Text(f.label)},
+                colors=FilterChipDefaults.filterChipColors(selectedContainerColor=MaterialTheme.colorScheme.primary,
+                    selectedLabelColor=MaterialTheme.colorScheme.onPrimary))}}
+        }
+        if(!compact)Filters()
         if(m.journalProblem){
             Text("복원 기록을 확인하지 못했어요",color=MaterialTheme.colorScheme.error)
             Text("앱이나 데이터를 지우지 마세요. 원래 설정으로 되돌릴 기록도 사라져요.")
@@ -813,19 +1230,19 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
         }
         // On first registration, review the whole selection, including filtered-out group members.
         // A changed selection, disconnected backend or a new scan invalidates this preview.
-        val firstAdd=m.entries.isEmpty()
-        var reviewing by remember(m.picked,m.approvedGroups,m.discovered,m.entries,m.canOperate,m.loadingApps,m.busy,m.journalProblem){mutableStateOf(false)}
-        val canAdd=m.picked.isNotEmpty()&&!m.busy&&!(m.loadingApps&&m.discovered.isEmpty())
-        if(reviewing&&firstAdd&&canAdd&&m.canOperate){
+        val needReview=m.entries.isEmpty() || resumed || outside>0
+        var reviewing by remember(m.picked,m.approvedGroups,m.discovered,m.entries,m.canOperate,m.loadingApps,m.busy,m.journalProblem,m.query,m.filter,m.filteringPicker,needReview){mutableStateOf(false)}
+        val canAdd=m.picked.isNotEmpty()&&!m.busy&&!m.loadingApps&&!m.filteringPicker
+        if(reviewing&&needReview&&canAdd&&m.canOperate){
             // displayApps is the full inventory, pickerApps would omit hidden search results.
             val labels=m.displayApps.associate{it.packageName to it.label}
             val selected=m.picked.flatMap{m.selectionGroup(it)}.distinct()
             PanelAlert(onDismissRequest={reviewing=false},title={Text("선택한 앱 확인")},text={
                 Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                    Text("위치 기능과 사용 기록은 그대로예요. 숨기면 위치를 써도 알아차리기 어려워요.")
+                    Text("위치 권한은 그대로예요. 숨기면 위치 사용을 알아차리기 어려워요.")
                     selected.forEach{pkg->Text(labels[pkg]?:pkg,style=MaterialTheme.typography.titleSmall,translate=false)}
                 }
-            },confirmButton={DialogAction(onClick={reviewing=false;add()}){Text("${selected.size}개 앱만 숨기기")}},
+            },confirmButton={DialogAction(onClick={reviewing=false;add()}){Text("앱 ${selected.size}개의 파란 점 숨기기")}},
             dismissButton={DialogCancel(onClick={reviewing=false}){Text("선택 바꾸기")}})
         }
         var missingHelp by rememberSaveable{mutableStateOf(false)}
@@ -836,13 +1253,23 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
                 else{
                     Text("목록에서 ‘전체’를 고르고 앱 이름을 검색하세요. 숨길 수 없는 앱은 아래에 이유가 나와요.")
                     Text("‘정확한 위치’를 이미 허용한 앱만 숨길 수 있어요. 새로 권한을 줄 필요는 없어요.")
-                    Text("다른 앱과 묶여 있다면 설정에서 적용 범위를 확인하세요.")
+                    Text("다른 앱과 묶여 있다면 설정에서 ‘선택할 수 있는 앱’을 확인하세요.")
+                    FlowRow {
+                        if(m.filter!=AppFilter.ALL || m.query.isNotBlank())TextButton(onClick={
+                            missingHelp=false
+                            queryChanged("")
+                            filterChanged(AppFilter.ALL)
+                        },enabled=!m.busy){Text("필터 초기화")}
+                        TextButton(onClick={missingHelp=false;scopeChange()},enabled=!m.busy && !m.loadingApps){
+                            Text("선택할 수 있는 앱")
+                        }
+                    }
                 }
             }
         },confirmButton={DialogAction(onClick={missingHelp=false;if(unavailableNow)open()}){Text(if(unavailableNow)"연결 설정 열기" else "목록으로 돌아가기")}})
         val scopeNote=@Composable{
             FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.Center){
-                Text(m.applicationScope.title,Modifier.align(Alignment.CenterVertically),style=MaterialTheme.typography.bodySmall)
+                Text(m.applicationScope.listLabel,Modifier.align(Alignment.CenterVertically),style=MaterialTheme.typography.bodySmall)
                 TextButton(onClick={missingHelp=true}){Text("찾는 앱이 안 보여요")}
             }
             Text(when{
@@ -852,12 +1279,14 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
             },style=MaterialTheme.typography.bodySmall)
         }
         // With very large text the fixed header left room for one or two apps; the note then scrolls with the list.
-        val noteScrolls=LocalDensity.current.fontScale>=1.5f
+        val noteScrolls=compact
         if(!noteScrolls)scopeNote()
         if(!m.canOperate&&m.discovered.isEmpty()){if(noteScrolls)scopeNote();Primary("연결 설정 열기",open);return}
-        if(m.loadingApps)LinearProgressIndicator(Modifier.fillMaxWidth())
+        // Keep the search box and all filter targets stable as scanning finishes.
+        Box(Modifier.fillMaxWidth().height(4.dp)){
+            if(m.loadingApps)LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
         var reason by remember{mutableStateOf<String?>(null)}
-        val rows=m.pickerApps
         val unmanagedNotSensitive=rows.any{m.leftOff(it)}
         // Only rows the user can act on: selectable apps and shared groups first, then already applied ones.
         // Apps that need checking or cannot be changed are left out; nothing can be done with them here.
@@ -866,17 +1295,35 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
         // While searching, a matching app that cannot be hidden is listed after them with the reason, so the
         // user does not think the search or the scan missed it. Nothing about it can be selected.
         // Picked apps are not "unavailable": a chosen shared group leaves the list and shows as chips above.
+        val bulk=m.pickerBulk(rows)
+        val canToggle=!m.busy&&!m.loadingApps&&!m.filteringPicker&&bulk.enabled
+        val toggleState=when(bulk.state){
+            SelectionState.NONE->androidx.compose.ui.state.ToggleableState.Off
+            SelectionState.SOME->androidx.compose.ui.state.ToggleableState.Indeterminate
+            SelectionState.ALL->androidx.compose.ui.state.ToggleableState.On
+        }
         val unavailable=if(m.query.isBlank())emptyList() else available.toHashSet().let{shown->rows.filterNot{it in shown||it.packageName in m.picked}}
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
             // Keep normal text-field padding while allowing larger accessibility text to grow.
             val searchHeight=(32f+20f*LocalDensity.current.fontScale).coerceAtLeast(52f).dp
             OutlinedTextField(m.query,queryChanged,modifier=Modifier.weight(1f).height(searchHeight),singleLine=true,placeholder={Text("앱 검색",style=MaterialTheme.typography.bodyMedium)},textStyle=MaterialTheme.typography.bodyMedium,shape=RoundedCornerShape(14.dp))
-            Row(verticalAlignment=Alignment.CenterVertically){
-                Text("전체 선택",Modifier.clickable(enabled=!m.busy&&!m.loadingApps&&available.any{m.canSelectAll(it)||m.canPickGroup(it)},onClick=toggleAll),style=MaterialTheme.typography.bodySmall)
-                TriStateCheckbox(state=when(PickerSelection.state(available.filter{m.canSelectAll(it)},m.picked)){SelectionState.NONE->androidx.compose.ui.state.ToggleableState.Off;SelectionState.SOME->androidx.compose.ui.state.ToggleableState.Indeterminate;SelectionState.ALL->androidx.compose.ui.state.ToggleableState.On},onClick=toggleAll,enabled=!m.busy&&!m.loadingApps&&available.any{m.canSelectAll(it)||m.canPickGroup(it)})
+        }
+        Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
+            Text(if(m.filteringPicker||m.loadingApps)"확인 중…" else "${available.size+unavailable.size}개",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium)
+            Row(Modifier.heightIn(min=48.dp).triStateToggleable(state=toggleState,enabled=canToggle,
+                role=androidx.compose.ui.semantics.Role.Checkbox,onClick=toggleAll),verticalAlignment=Alignment.CenterVertically){
+                Box(Modifier.padding(horizontal=4.dp),contentAlignment=Alignment.Center){
+                    val action=when{
+                        bulk.clears->if(m.query.isBlank())"목록 선택 해제" else "검색 결과 선택 해제"
+                        m.query.isBlank()->"전체 선택"
+                        else->"검색 결과 모두 선택"
+                    }
+                    Text(action,style=MaterialTheme.typography.bodySmall,
+                        color=if(canToggle)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TriStateCheckbox(state=toggleState,onClick=null,enabled=canToggle,modifier=Modifier.size(48.dp))
             }
         }
-        if(m.loadingApps)Text("앱 확인 중…",style=MaterialTheme.typography.bodySmall)
         LazyColumn(Modifier.weight(1f)) {
             fun androidx.compose.foundation.lazy.LazyListScope.appRows(apps:List<DiscoveredApp>){items(apps,key={it.packageName}){a->
                 val safe=m.canAct(a);val group=m.canPickGroup(a);val selectable=m.canSelect(a)||group
@@ -884,7 +1331,7 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
                     AppIcon(a.packageName,a.label,32)
                     if(safe){
                         Text(a.label,translate=false,modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis)
-                        Text(when{m.restorePending(a.packageName)->"등록한 앱";m.isApplied(a.packageName)->"적용 중";a.packageName in m.managedPackages->"등록한 앱";m.leftOff(a)->"숨김 남음 · 기록 없음";else->"적용 가능"},style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(when{m.restorePending(a.packageName)->"등록한 앱";m.isApplied(a.packageName)->"숨김 적용됨";a.packageName in m.managedPackages->"등록한 앱";m.leftOff(a)->"숨김 남음 · 기록 없음";else->"적용 가능"},style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }else{
                         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){Text(a.label,translate=false,style=MaterialTheme.typography.titleSmall);Text(if(unavailableNow)"마지막 확인 기준" else pickerReason(a,m.applicationScope),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}
                     }
@@ -896,7 +1343,20 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
                 }
                 HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.35f))
             }}
+            if(compact)item(key="picker-filters"){Column(Modifier.fillMaxWidth()){Filters()}}
+            if(available.isEmpty()&&unavailable.isEmpty()&&!m.loadingApps&&!m.filteringPicker&&!unavailableNow)
+                item(key="picker-empty"){
+                    FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                        Text("조건에 맞는 앱이 없어요.",Modifier.align(Alignment.CenterVertically).padding(vertical=8.dp),
+                            style=MaterialTheme.typography.bodyMedium)
+                        if(m.filter!=AppFilter.ALL || m.query.isNotBlank()) TextButton(onClick={
+                            queryChanged("")
+                            filterChanged(AppFilter.ALL)
+                        },enabled=!m.busy){Text("필터 초기화")}
+                    }
+                }
             if(noteScrolls)item(key="scope-note"){Column(Modifier.padding(bottom=8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){scopeNote()}}
+            if(m.loadingApps)item(key="scan"){Text("앱 확인 중…",style=MaterialTheme.typography.bodySmall)}
             appRows(available)
             if(unavailable.isNotEmpty()){
                 item(key="unavailable-header"){Text("숨길 수 없는 앱",Modifier.padding(top=16.dp,bottom=4.dp),style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)}
@@ -904,10 +1364,9 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
             }
         }
         reason?.let{message->PanelAlert(onDismissRequest={reason=null},title={Text("앱 확인 결과")},text={Text(message)},confirmButton={DialogAction(onClick={reason=null}){Text("확인")}})}
-        if(available.isEmpty()&&unavailable.isEmpty()&&!m.loadingApps&&!unavailableNow)Text("조건에 맞는 앱이 없어요.",style=MaterialTheme.typography.bodySmall)
         Column(Modifier.fillMaxWidth().bottomActions().padding(bottom=8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text(if(unmanagedNotSensitive)"‘숨김 남음 · 기록 없음’은 기록 없이 이미 숨겨진 앱이에요. 추가하면 다시 등록해서 계속 숨겨요. 기본 앱은 원래 꺼져 있었을 수 있어서 ‘전체 선택’에서 빠져요." else "선택한 앱을 등록하고 파란 위치 표시를 숨겨요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant);// Waits while the app list loads after a rotation: without it a leftover app would be registered with OFF (Codex review).
-            Primary(if(firstAdd&&m.picked.isNotEmpty())"선택한 앱 확인" else "${m.picked.size}개 추가",
-                {if(firstAdd){if(m.canOperate)reviewing=true else missingHelp=true}else add()},enabled=canAdd)}
+            Primary(if(needReview&&m.picked.isNotEmpty())"선택한 앱 확인" else "${m.picked.size}개 추가",
+                {if(needReview){if(m.canOperate)reviewing=true else missingHelp=true}else add()},enabled=canAdd)}
     }
 }
 
@@ -917,7 +1376,9 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
     val color=LocalContentColor.current
     Box(Modifier.size(24.dp),contentAlignment=Alignment.Center){
         when(page){
-            Page.HOME->Box(Modifier.size(20.dp).background(DotBlue,CircleShape))
+            Page.HOME->if((LocalAppearance.current?.style ?: HomeStyle.CLASSIC)==HomeStyle.CLASSIC)
+                Box(Modifier.size(20.dp).background(DotBlue,CircleShape))
+            else Icon(androidx.compose.material.icons.Icons.Outlined.Home,contentDescription=null)
             Page.HISTORY->androidx.compose.foundation.Canvas(Modifier.size(20.dp)){
                 val w=2.dp.toPx()
                 drawCircle(color,radius=size.minDimension/2-w/2,style=androidx.compose.ui.graphics.drawscope.Stroke(w))
@@ -938,7 +1399,7 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
 }
 /** Home's one status line: the last check, or the running check or re-apply in the same place, so nothing above or
  *  below moves (owner 2026-10-22). Counts only when the total is known. */
-@Composable private fun CheckLine(m:UiModel,recheck:()->Unit){
+@Composable private fun CheckLine(m:UiModel,recheck:()->Unit,withRefresh:Boolean=true){
     val ctx=LocalContext.current;val style=MaterialTheme.typography.bodySmall;val color=MaterialTheme.colorScheme.onSurfaceVariant
     val auto=m.busy&&m.autoReapplying
     val shown=delayedShown(auto||m.rechecking)
@@ -956,18 +1417,18 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
                 // and this part is never cut by the ellipsis above.
                 count?.let{(done,total)->Text("${if(text!=null)" · " else ""}${done.toString().padStart(total.toString().length,'\u2007')} / $total",style=style.copy(fontFeatureSettings="tnum"),color=color,maxLines=1,translate=false)}
             }else if(m.lastCheckedAt>0L)
-                // Mid-sentence in English: "Last checked just now", not "Just now".
-                Text("${UiText.text(ctx,"마지막 확인")} ${UiText.text(ctx,accessAge(m.lastCheckedAt)).replaceFirstChar{it.lowercase()}}"+(if(m.lastCheckFailed)" · "+UiText.text(ctx,"최근 확인 실패") else ""),style=style,color=color,maxLines=1,overflow=TextOverflow.Ellipsis,translate=false)
+                // Use a lower-case time phrase after the full check label.
+                Text("${UiText.text(ctx,"전체 확인")} ${UiText.text(ctx,lastCheckAge(m.lastCheckedAt)).replaceFirstChar{it.lowercase()}}"+(if(m.lastCheckFailed)" · "+UiText.text(ctx,"최근 확인 실패") else ""),style=style,color=color,maxLines=if(m.lastCheckFailed)Int.MAX_VALUE else 1,overflow=TextOverflow.Ellipsis,translate=false)
             // No finished check yet (e.g. the watch stopped right after the update): not a lone ⟳.
-            else Text(if(m.lastCheckFailed)"최근 확인 실패" else if(m.lastVerifiedAppliedCount>0)"마지막 확인 기준" else "아직 확인 전",style=style,color=color,maxLines=1,overflow=TextOverflow.Ellipsis)
+            else Text(if(m.lastCheckFailed)"최근 확인 실패" else if(m.lastVerifiedAppliedCount>0)"마지막 확인 기준" else "아직 확인 전",style=style,color=color,maxLines=if(m.lastCheckFailed)Int.MAX_VALUE else 1,overflow=TextOverflow.Ellipsis)
         }
-        RefreshButton(shown,!m.busy&&m.canOperate,recheck,modifier=Modifier.offset(x=14.dp))
+        if(withRefresh)RefreshButton(shown,!m.busy&&m.canOperate,recheck,modifier=Modifier.offset(x=if(LocalAppearance.current?.style in listOf(HomeStyle.STATUS, HomeStyle.SEA, HomeStyle.CAT))0.dp else 14.dp))
     }
 }
 @Composable private fun RefreshButton(spinning:Boolean,enabled:Boolean,onClick:()->Unit,label:String="다시 확인",modifier:Modifier=Modifier){
     val ctx=LocalContext.current;val color=MaterialTheme.colorScheme.primary
     IconButton(onClick=onClick,enabled=enabled&&!spinning,modifier=modifier.semantics{contentDescription=UiText.text(ctx,label)}){
-        if(spinning)CircularProgressIndicator(Modifier.size(18.dp),strokeWidth=2.dp)
+        if(spinning)CircularProgressIndicator(Modifier.size(18.dp),color=color,trackColor=color.copy(alpha=.24f),strokeWidth=2.dp)
         else androidx.compose.foundation.Canvas(Modifier.size(20.dp).alpha(if(enabled)1f else 0.38f)){
             val stroke=2.dp.toPx();val r=size.minDimension/2f-stroke*1.5f;val c=center
             drawArc(color,startAngle=-60f,sweepAngle=290f,useCenter=false,topLeft=androidx.compose.ui.geometry.Offset(c.x-r,c.y-r),size=androidx.compose.ui.geometry.Size(r*2,r*2),style=androidx.compose.ui.graphics.drawscope.Stroke(stroke,cap=androidx.compose.ui.graphics.StrokeCap.Round))
@@ -977,11 +1438,33 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
         }
     }
 }
+/** Display only. Resume immediately and tick at the next relative minute, with no background timer. */
+@Composable
+internal fun lastCheckAge(time:Long,now:()->Long=System::currentTimeMillis):String {
+    if(time<=0)return accessAge(time,now())
+    val lifecycle=LocalLifecycleOwner.current.lifecycle
+    var text by remember(time){mutableStateOf(accessAge(time,now()))}
+    val clock by rememberUpdatedState(now)
+    LaunchedEffect(time,lifecycle){
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED){
+            while(true){
+                val current=clock()
+                text=accessAge(time,current)
+                kotlinx.coroutines.delay(60_000L-(current-time).coerceAtLeast(0L)%60_000L)
+            }
+        }
+    }
+    return text
+}
+
 fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     if(time==null)return "위치 기록 없음"
     val seconds=((now-time).coerceAtLeast(0)/1000)
     return when{seconds<60->"방금 전";seconds<3600->"${seconds/60}분 전";seconds<86400->"${seconds/3600}시간 전";else->"${seconds/86400}일 전"}
 }
+@Composable private fun pageTitle()=(if(LocalDensity.current.fontScale>1.6f)MaterialTheme.typography.titleLarge
+    else MaterialTheme.typography.headlineMedium).copy(
+    fontWeight=androidx.compose.ui.text.font.FontWeight.Bold,lineBreak=LineBreak.Heading)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun HistoryScreen(m:UiModel,hide:(String)->Unit,open:()->Unit,viewChanged:(HistoryView)->Unit,select:(String)->Unit={},refresh:()->Unit={}) {
     val refreshing=m.rechecking||m.checkingRegistered||m.loadingApps||m.busy||m.reapplyHistoryLoading
@@ -989,13 +1472,13 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     val canRefresh=!refreshing&&(reapply||m.canOperate)
     Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(12.dp)){
         Row(verticalAlignment=Alignment.CenterVertically){
-            Text(if(reapply)"재적용 기록" else "최근 위치 사용",Modifier.weight(1f),style=MaterialTheme.typography.headlineMedium)
+            Text(if(reapply)"재적용 기록" else "최근 위치 사용",Modifier.weight(1f).semantics{heading()},style=pageTitle())
             RefreshButton(refreshing,canRefresh,refresh)
+            HistoryTools(m)
         }
-        if(!reapply)Text(if(m.historyView==HistoryView.APPS)"최근 위치를 쓴 앱이에요. 시스템 서비스까지 보려면 ‘전체 위치 사용’을 누르세요." else "시스템 서비스까지 포함한 위치 사용 기록이에요. 파란 위치 표시가 뜬 것과는 다를 수 있어요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
         // One sliding row, not wrapped (owner 2026-10-22: two lines on the phone looked worse).
         val viewRow=rememberLazyListState();LaunchedEffect(m.historyView){viewRow.animateScrollToItem(HistoryView.entries.indexOf(m.historyView))}
-        LazyRow(state=viewRow,horizontalArrangement=Arrangement.spacedBy(8.dp)){items(HistoryView.entries){view->FilterChip(selected=m.historyView==view,onClick={viewChanged(view)},label={Text(view.label)})}}
+        LazyRow(state=viewRow,horizontalArrangement=Arrangement.spacedBy(8.dp)){items(HistoryView.entries){view->FilterChip(selected=m.historyView==view,onClick={viewChanged(view)},label={Text(view.label)},shape=RoundedCornerShape(15.dp),colors=FilterChipDefaults.filterChipColors(selectedContainerColor=MaterialTheme.colorScheme.primary,selectedLabelColor=MaterialTheme.colorScheme.onPrimary))}}
         // With automatic management the app connects by itself when the tab opens; only manual users must connect first.
         if(!reapply&&!m.connected&&!m.automaticReady){Text(if(m.shizuku)"Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요." else if(m.pcOnly)"PC에서 bluedotOFF를 다시 시작해주세요." else "현재 기록을 확인하려면 무선 디버깅으로 연결해 주세요.");TextButton(onClick=open){Text("연결 설정 열기")}}
         // One progress line only: the app-wide "앱 상태 확인 중…" bar already covers a re-check, and the pull spinner
@@ -1014,8 +1497,17 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         val pull=androidx.compose.material3.pulltorefresh.rememberPullToRefreshState();val pullScope=rememberCoroutineScope()
         PullToRefreshBox(isRefreshing=false,onRefresh={if(canRefresh)refresh();pullScope.launch{pull.animateToHidden()}},modifier=Modifier.weight(1f),state=pull) {
         LazyColumn(Modifier.fillMaxSize()){
+            if(!refreshing && (reapply && m.reapplyHistoryFailed ||
+                !reapply && m.historyReadFailed && m.canOperate))item("history-read-failed"){
+                Column(Modifier.fillMaxWidth().padding(vertical=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    Text(if(reapply)"재적용 기록을 읽지 못했어요." else "사용 기록을 확인하지 못했어요.",
+                        color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(onClick=refresh,enabled=canRefresh,modifier=Modifier.heightIn(min=48.dp)){Text("다시 확인")}
+                }
+            }
+            if(!reapply)item("explanation"){Text(if(m.historyView==HistoryView.APPS)"최근 위치를 쓴 앱이에요. 시스템 서비스까지 보려면 ‘전체 위치 사용’을 누르세요." else "시스템 서비스까지 포함한 위치 사용 기록이에요. 파란 위치 표시가 뜬 것과는 다를 수 있어요.",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}
             if(reapply){
-                m.reapplySummary?.let{summary->item("reapply-summary"){ReapplySummaryCard(summary)}}
+                m.reapplySummary?.takeIf{it.count>0||m.reapplyHistory.isNotEmpty()}?.let{summary->item("reapply-summary"){ReapplySummaryCard(summary)}}
                 val q=reapplyQuery.trim()
                 val retired=m.entries.filter{it.locationRetired&&!it.enabled&&!failedOnly&&(q.isEmpty()||it.label.contains(q,true)||it.identity.packageName.contains(q,true))}
                 if(retired.isNotEmpty())item("location-retired"){
@@ -1026,8 +1518,8 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
                     }
                 }
                 val rows=m.reapplyHistory.filter{(!failedOnly||!it.success)&&(q.isEmpty()||reapplyLabel(it).contains(q,true)||it.packageName.contains(q,true))}
-                if(m.reapplyHistory.isEmpty())item("reapply-empty"){Text("아직 재적용 기록이 없어요.",Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
-                else if(rows.isEmpty())item("reapply-none"){Text("조건에 맞는 기록이 없어요.",Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
+                if(m.reapplyHistory.isEmpty()&&!m.reapplyHistoryFailed&&!m.reapplyHistoryLoading)item("reapply-empty"){Text("아직 재적용 기록이 없어요.",Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
+                else if(rows.isEmpty()&&!m.reapplyHistoryFailed&&!m.reapplyHistoryLoading)item("reapply-none"){Text("조건에 맞는 기록이 없어요.",Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
                 items(rows.sortedByDescending{it.at},key={it.id}){item->
                     val label=reapplyLabel(item)
                     // Like the location tab: a registered app opens its detail page (Back returns here).
@@ -1039,7 +1531,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
                     HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.35f))
                 }
             }else{
-            if(m.historyApps.isEmpty()&&!m.loadingApps)item(key="location-empty"){Text(if(m.historyAvailable)"최근 위치 사용 기록이 없어요." else "사용 기록을 확인하지 못했어요.",Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
+            if(m.historyApps.isEmpty()&&!m.loadingApps&&m.historyAvailable&&!m.historyReadFailed)item(key="location-empty"){Text("최근 위치 사용 기록이 없어요.",Modifier.fillMaxWidth().padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
             items(m.historyApps,key={it.packageName}){a->
             val status=m.historyStatus(a)
             val applied=m.entries.any{it.enabled&&it.identity.packageName==a.packageName&&it.state==TargetState.APPLIED&&it.settlingVerified}
@@ -1079,8 +1571,9 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top=8.dp,bottom=60.dp),verticalArrangement=Arrangement.spacedBy(20.dp)) {
         BackLink(back)
         AppIcon(pkg,s?.label?:e?.label?:"앱",72)
-        Text(s?.label?:e?.label?:"앱 정보를 확인해 주세요",translate=s==null&&e==null,style=MaterialTheme.typography.headlineLarge)
+        Text(s?.label?:e?.label?:"앱 정보를 확인해 주세요",translate=s==null&&e==null,style=MaterialTheme.typography.headlineLarge.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading))
         Text(if(e?.managementExcluded==true)"관리에서 제외됨" else if(changedSinceVerification&&e?.restoreRequested!=true)"재적용 필요" else e?.let{m.status(it)}?:"bluedotOFF 미적용",style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurface)
+        if(e?.restoreRequested==true)Text("복원 요청이 남아 있어요",style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.error)
         if(e?.managementExcluded==true){Text("관리에서 제외된 상태예요. 권한은 바뀌지 않았고 원래 기록과 잠금이 보관돼요. 원래 상태로 복원됐는지는 확인되지 않았어요.",style=MaterialTheme.typography.bodyMedium);Secondary("다시 관리",{resumeConfirm=true},enabled=!m.busy)}
         // A locked restore retry uses current comparisons; the original record is never discarded or relearned.
         e?.takeUnless{it.managementExcluded}?.reviewReason()?.let { reason ->
@@ -1172,7 +1665,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         dismissButton={DialogCancel(onClick=dismiss){Text("취소")}})
 }
 
-@Composable private fun SettingsScreen(m:UiModel,notificationChanged:(Boolean)->Unit,open:()->Unit,refresh:()->Unit,help:()->Unit,wirelessExit:()->Unit,managementChanged:(Boolean)->Unit,removeManagementPermission:()->Unit,scopeChange:()->Unit,openShow:()->Unit={},beforeUninstall:()->Unit={},copyDiagnostics:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},useShizuku:()->Unit={},openExcluded:()->Unit={}) {
+@Composable private fun SettingsScreen(m:UiModel,scroll:androidx.compose.foundation.ScrollState,notificationChanged:(Boolean)->Unit,open:()->Unit,refresh:()->Unit,help:()->Unit,wirelessExit:()->Unit,managementChanged:(Boolean)->Unit,removeManagementPermission:()->Unit,scopeChange:()->Unit,openShow:()->Unit={},beforeUninstall:()->Unit={},copyDiagnostics:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},useShizuku:()->Unit={},openExcluded:()->Unit={},dismissUpgrade:()->Unit={}) {
     var uninstallConfirm by remember{mutableStateOf(false)}
     val toRestore=m.outstandingBeforeUninstall
     val dismissUninstall={uninstallConfirm=false}
@@ -1211,43 +1704,59 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         confirmButton={DialogAction(onClick={usbNeeded=false;watchAfterUsb()}){Text(if(m.shizuku)"디버깅 설정 열기" else "USB 디버깅 켜러 가기")}},dismissButton={DialogCancel(onClick={usbNeeded=false}){Text("취소")}})
     if(watchConsent)WatchRiskDialog({watchConsent=false;if(m.watchDebuggingReady)backgroundWatchChanged(true) else usbNeeded=true},{watchConsent=false},shizuku=m.shizuku)
     var advancedSettings by rememberSaveable{mutableStateOf(false)}
+    BackHandler(enabled=advancedSettings&&!m.busy){advancedSettings=false}
+    val appearance=LocalAppearance.current
+    var themePicker by rememberSaveable { mutableStateOf(false) }
+    if(themePicker && appearance!=null)ThemePickerDialog(appearance){themePicker=false}
+    var showCoffee by rememberSaveable { mutableStateOf(false) }
+    if(showCoffee) CoffeeDialog(CoffeeEntry.current) { showCoffee=false }
     var showLicenses by rememberSaveable{mutableStateOf(false)}
     if(showLicenses)OpenSourceLicenses{showLicenses=false}
     if(autoConsent)PanelAlert(onDismissRequest={autoConsent=false},title={Text("무선 디버깅 자동 관리")},text={Text("bluedotOFF를 쓰는 동안만 무선 디버깅을 켜 두고, 앱을 나가면 잠시 후 꺼요. 이를 위해 시스템 설정 변경 권한을 처음 한 번 받고, 무선 디버깅을 켜고 끄는 데, 페어링이 7일 뒤 저절로 풀리지 않게 하는 데, ‘앱 삭제 전 복원’으로 모든 앱을 되돌린 뒤 USB·무선 디버깅을 끄는 데만 써요. 이 7일 만료 설정은 이 폰에서 디버깅을 허락한 PC에도 똑같이 적용되고, 자동 관리를 끄면 원래대로 돌아가요. 다른 무선 디버깅 연결도 함께 끊길 수 있어요.")},confirmButton={DialogAction(onClick={autoConsent=false;managementChanged(true)}){Text("자동 관리 사용")}},dismissButton={DialogCancel(onClick={autoConsent=false}){Text("취소")}})
-    @Composable fun LinkRow(label:String,detail:String="",onClick:()->Unit){
+    @Composable fun LinkRow(label:String,detail:String="",marker:String="›",onClick:()->Unit){
         Row(Modifier.fillMaxWidth().heightIn(min=52.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick=onClick).padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
-            Text(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyLarge)
+            ActionLabel(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyLarge)
             if(detail.isNotEmpty())Text(detail,style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,translate=false)
-            else Text("›",Modifier.padding(start=12.dp),style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,translate=false)
+            Text(marker,Modifier.padding(start=12.dp),style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurfaceVariant,translate=false)
         }
     }
     // A group title sits close to its first item: the page's 22 dp gap is shared with the item below. Lines only between
     // groups, not between the items of a group (Android settings guideline; owner 2026-10-22 chose this over cards).
     // Blue text is for things to tap (owner 2026-10-22): titles use the plain text color, and a larger size.
-    @Composable fun SettingsGroup(title:String)=Text(title,Modifier.padding(top=6.dp).offset(y=8.dp),style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.onSurface)
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top=16.dp,bottom=48.dp),verticalArrangement=Arrangement.spacedBy(22.dp)) {
-        Text("설정",style=MaterialTheme.typography.headlineLarge)
-        Text("안전망 특별빌드 · ${BuildConfig.VERSION_NAME}",style=MaterialTheme.typography.titleMedium,translate=false)
-        Text("감시가 켜져 있을 때 Android에 15분 주기의 추가 확인을 예약해요. 절전 상태에서는 늦어지거나 실행되지 않을 수 있어요. 연락이 확인되지 않으면 제한된 횟수 안에서 다시 시작을 시도해요. 살아 있지만 응답하지 않는 도우미를 강제로 종료하지는 않아요. 배터리 영향은 아직 측정 중이에요.",style=MaterialTheme.typography.bodySmall,translate=false)
+    @Composable fun SettingsGroup(title:String)=Text(title,Modifier.padding(top=6.dp).semantics{heading()},
+        style=MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold),
+        color=MaterialTheme.colorScheme.onSurfaceVariant)
+    Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(bottom=48.dp),verticalArrangement=Arrangement.spacedBy(14.dp)) {
+        Text("설정",Modifier.heightIn(min=48.dp).semantics{heading()},style=pageTitle())
         SettingsGroup("적용")
         // One line when both fit; otherwise the scope goes under the title instead of squeezing it (long languages).
-        FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.spacedBy(4.dp)){
-            Text("현재 적용 범위",Modifier.align(Alignment.CenterVertically).padding(end=12.dp),style=MaterialTheme.typography.titleMedium)
-            // The scope name itself opens the scope choice (owner request 1.1.4; was a separate scope-change button).
+        FlowRow(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(enabled=!m.busy,role=androidx.compose.ui.semantics.Role.Button,onClick=scopeChange),
+            horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.spacedBy(4.dp)){
+            Text("선택할 수 있는 앱",Modifier.align(Alignment.CenterVertically).padding(end=12.dp),style=MaterialTheme.typography.titleMedium)
+            // Keep the value and title in one accessible target.
             // "›" like Home's "기록 보기 ›" says it opens something; it replaced the "…을 누르면" hint (owner 2026-10-22).
             val scopeColor=if(m.busy)MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
             Row(Modifier.align(Alignment.CenterVertically).heightIn(min=48.dp).clip(RoundedCornerShape(12.dp))
-                .clickable(enabled=!m.busy,role=androidx.compose.ui.semantics.Role.Button,onClick=scopeChange).padding(start=8.dp),verticalAlignment=Alignment.CenterVertically){
-                Text(m.applicationScope.title,style=MaterialTheme.typography.bodyLarge,color=scopeColor)
+                .padding(start=8.dp),verticalAlignment=Alignment.CenterVertically){
+                Text(m.applicationScope.listLabel,style=MaterialTheme.typography.bodyLarge,color=scopeColor)
                 Text(" ›",style=MaterialTheme.typography.bodyLarge,color=scopeColor,translate=false)
             }
         }
-        Text(m.applicationScope.description,style=MaterialTheme.typography.bodySmall)
+        ActionLabel(if(m.applicationScope==ApplicationScope.NORMAL)"위치 설정을 따로 쓰는 앱만 선택해요. 조건을 통과한 기본 설치 앱도 포함해요." else "공유 앱과 핵심 시스템 앱도 목록에 보여줘요.",style=MaterialTheme.typography.bodySmall.copy(lineBreak=LineBreak.Heading))
+        if(m.applicationScope!=ApplicationScope.NORMAL)ActionLabel("묶인 앱은 함께 바뀌어요. 시스템 앱을 고르면 다른 기능의 위치 표시도 달라질 수 있어요.",style=MaterialTheme.typography.bodySmall.copy(lineBreak=LineBreak.Heading))
         if(m.scopePending)Text("범위 변경이 완료되지 않았어요. 제외되는 앱을 복원해야 범위를 낮출 수 있어요.",color=MaterialTheme.colorScheme.error)
-        Row(Modifier.toggleable(value=m.autoReapply,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=autoReapplyChanged),verticalAlignment=Alignment.CenterVertically){Text("앱을 열 때 자동 재적용",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=m.autoReapply,onCheckedChange=null)}
-        Text("숨김이 풀린 앱을 앱을 열 때 자동으로 다시 적용해요. 무선 디버깅 자동 관리나 백그라운드 감시를 켠 경우에 동작해요.",style=MaterialTheme.typography.bodySmall)
+        HorizontalDivider()
+        SettingsGroup("자동 관리")
+        Row(Modifier.heightIn(min=48.dp).toggleable(value=m.autoReapply,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=autoReapplyChanged),verticalAlignment=Alignment.CenterVertically){ActionLabel("앱을 열 때 자동 재적용",Modifier.weight(1f).padding(end=8.dp),style=MaterialTheme.typography.titleMedium.copy(lineBreak=LineBreak.Heading));Switch(checked=m.autoReapply,onCheckedChange=null)}
+        Text("bluedotOFF를 열면 다시 나타난 파란 점을 자동으로 숨겨요. 무선 디버깅 자동 관리나 백그라운드 감시가 켜져 있어야 해요.",style=MaterialTheme.typography.bodySmall)
+        // Third section (owner request): the first switch-on shows the risks with a 5-second wait.
+        Row(Modifier.heightIn(min=48.dp).toggleable(value=m.backgroundWatch,enabled=!m.busy,role=androidx.compose.ui.semantics.Role.Switch,onValueChange={if(it&&!m.watchAcknowledged)watchConsent=true else if(it&&!m.watchDebuggingReady)usbNeeded=true else backgroundWatchChanged(it)}),verticalAlignment=Alignment.CenterVertically){ActionLabel("백그라운드 감시",Modifier.weight(1f).padding(end=8.dp),style=MaterialTheme.typography.titleMedium.copy(lineBreak=LineBreak.Heading));Switch(checked=m.backgroundWatch,onCheckedChange=null,enabled=!m.busy)}
+        Text(if(m.shizuku)"Shizuku 방식에서는 USB 디버깅이나 무선 디버깅 중 하나를 켜 두면 bluedotOFF를 열지 않아도 숨김이 풀린 앱을 감지하는 대로 다시 적용해요. 둘 다 끄면 감시가 멈춰요." else "USB 디버깅을 켜 두면 bluedotOFF를 열지 않아도 숨김이 풀린 앱을 감지하는 대로 다시 적용해요.",style=MaterialTheme.typography.bodySmall)
+        Text("감시가 켜져 있으면 약 15분마다 연결을 확인하도록 예약해요. 절전 중에는 늦어질 수 있어요.",style=MaterialTheme.typography.bodySmall)
+        if(m.backgroundWatch&&!m.watchDebuggingReady)OutlinedButton(onClick=openDeveloperOptions,modifier=Modifier.heightIn(min=48.dp)){Text(if(m.shizuku)"USB 또는 무선 디버깅 켜기" else "USB 디버깅 켜러 가기")}
         val notifyOn=m.notifications&&m.reapplyNotify
-        Row(Modifier.toggleable(value=notifyOn,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=notificationChanged),verticalAlignment=Alignment.CenterVertically){Text("재적용 알림",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=notifyOn,onCheckedChange=null)}
+        Row(Modifier.heightIn(min=48.dp).toggleable(value=notifyOn,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=notificationChanged),verticalAlignment=Alignment.CenterVertically){ActionLabel("재적용 알림",Modifier.weight(1f).padding(end=8.dp),style=MaterialTheme.typography.titleMedium.copy(lineBreak=LineBreak.Heading));Switch(checked=notifyOn,onCheckedChange=null)}
         Text("휴대폰 재시작이나 앱 업데이트로 숨김이 풀리면 알려드려요. 절전 모드에서는 알림이 오지 않을 수 있어요.",style=MaterialTheme.typography.bodySmall)
         HorizontalDivider()
         SettingsGroup("연결")
@@ -1273,20 +1782,20 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
                 else->DialogAction(onClick={methodDialog=false}){Text("닫기")}}},
             dismissButton={if(m.shizuku||m.shizukuInstalled)DialogCancel(onClick={methodDialog=false}){Text("취소")}})
         if(!m.shizuku||m.autoManagement){
-        Row(Modifier.toggleable(value=m.autoManagement,enabled=!m.busy||(m.autoManagement&&!m.autoReapplying),role=androidx.compose.ui.semantics.Role.Switch,onValueChange={if(m.backgroundWatch){if(it)watchAutoOn=true else watchAutoOff=true} else if(it)autoConsent=true else managementChanged(false)}),verticalAlignment=Alignment.CenterVertically){Text("무선 디버깅 자동 관리",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=m.autoManagement,onCheckedChange=null,enabled=!m.busy||m.autoManagement)}
+        Row(Modifier.heightIn(min=48.dp).toggleable(value=m.autoManagement,enabled=!m.busy||(m.autoManagement&&!m.autoReapplying),role=androidx.compose.ui.semantics.Role.Switch,onValueChange={if(m.backgroundWatch){if(it)watchAutoOn=true else watchAutoOff=true} else if(it)autoConsent=true else managementChanged(false)}),verticalAlignment=Alignment.CenterVertically){ActionLabel("무선 디버깅 자동 관리",Modifier.weight(1f).padding(end=8.dp),style=MaterialTheme.typography.titleMedium.copy(lineBreak=LineBreak.Heading));Switch(checked=m.autoManagement,onCheckedChange=null,enabled=!m.busy||(m.autoManagement&&!m.autoReapplying))}
         Text(when{!m.backgroundWatch->"앱을 사용하는 동안 연결을 유지하고, 앱을 나가면 잠시 후 무선 디버깅을 꺼요.";m.shizuku->"Shizuku로 시작해요. 감시 중에는 USB 디버깅 또는 무선 디버깅 중 하나가 켜져 있어야 해요. 둘 다 끄면 감시가 멈춰요.";m.pcOnly->"PC에서 시작했어요. 재부팅이나 업데이트 뒤에는 PC에서 시작 명령을 다시 실행해주세요.";m.autoManagement->"백그라운드 감시를 쓰는 동안에는 평소에 무선 디버깅을 켜지 않아요. 재부팅이나 업데이트 뒤 감시를 다시 켤 때만 잠깐 켜요.";else->"백그라운드 감시를 다시 켜려면 Wi-Fi에 연결하고 무선 디버깅을 직접 켠 뒤 앱을 열어주세요."},style=MaterialTheme.typography.bodySmall)
+        }
+        if(!m.backgroundWatch && m.autoManagement && m.autoPermission && !m.shizuku && !m.pcOnly &&
+            !m.watchRunning && android.os.Build.VERSION.SDK_INT>=34 && m.automaticReady){
+            Text("감시를 끈 상태에서도 Wi-Fi에 연결하면 위젯의 새로고침으로 한 번씩 확인할 수 있어요.", style=MaterialTheme.typography.bodySmall)
         }
         // Only while it is actually connected over wireless debugging (owner 2026-10-21: shown with it off).
         if(!m.autoManagement&&!m.backgroundWatch&&m.connected){
             Text("작업이 끝나면 무선 디버깅을 꺼두세요. 적용 상태와 복원 기록은 유지돼요.",style=MaterialTheme.typography.bodySmall)
             TextButton(onClick=wirelessExit,enabled=!m.busy){Text("무선 디버깅 끄기")}
         }
-        // Third section (owner request): the first switch-on shows the risks with a 5-second wait.
-        Row(Modifier.toggleable(value=m.backgroundWatch,enabled=!m.busy,role=androidx.compose.ui.semantics.Role.Switch,onValueChange={if(it&&!m.watchAcknowledged)watchConsent=true else if(it&&!m.watchDebuggingReady)usbNeeded=true else backgroundWatchChanged(it)}),verticalAlignment=Alignment.CenterVertically){Text("백그라운드 감시",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=m.backgroundWatch,onCheckedChange=null,enabled=!m.busy)}
-        Text(if(m.shizuku)"Shizuku 방식에서는 USB 디버깅이나 무선 디버깅 중 하나를 켜 두면 bluedotOFF를 열지 않아도 숨김이 풀린 앱을 감지하는 대로 다시 적용해요. 둘 다 끄면 감시가 멈춰요." else "USB 디버깅을 켜 두면 bluedotOFF를 열지 않아도 숨김이 풀린 앱을 감지하는 대로 다시 적용해요.",style=MaterialTheme.typography.bodySmall)
-        if(m.backgroundWatch&&!m.watchDebuggingReady)TextButton(onClick=openDeveloperOptions){Text(if(m.shizuku)"USB 또는 무선 디버깅 켜기" else "USB 디버깅 켜러 가기")}
         val batteryOn=m.batteryUnrestricted==true
-        Row(Modifier.toggleable(value=batteryOn,enabled=!m.busy&&m.batteryUnrestricted!=null,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=openBattery),verticalAlignment=Alignment.CenterVertically){Text(BatteryOptimization.TITLE,Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=batteryOn,onCheckedChange=null,enabled=!m.busy&&m.batteryUnrestricted!=null)}
+        Row(Modifier.heightIn(min=48.dp).toggleable(value=batteryOn,enabled=!m.busy&&m.batteryUnrestricted!=null,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=openBattery),verticalAlignment=Alignment.CenterVertically){Text(BatteryOptimization.TITLE,Modifier.weight(1f),style=MaterialTheme.typography.titleMedium);Switch(checked=batteryOn,onCheckedChange=null,enabled=!m.busy&&m.batteryUnrestricted!=null)}
         Text(BatteryOptimization.DESCRIPTION,style=MaterialTheme.typography.bodySmall)
         if(batteryOn)Text("끄려면 앱 정보 → 배터리에서 ‘최적화’를 선택해주세요.",style=MaterialTheme.typography.bodySmall)
         if(m.batteryUnrestricted==null)TextButton(onClick={openBattery(false)},enabled=!m.busy){Text("배터리 설정 상태를 확인할 수 없어요. 설정 열기")}
@@ -1308,23 +1817,30 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
         }
         HorizontalDivider()
         SettingsGroup("정보 및 지원")
-        Row(Modifier.toggleable(value=m.updateCheck,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=updateCheckChanged),verticalAlignment=Alignment.CenterVertically){
+        Row(Modifier.heightIn(min=48.dp).toggleable(value=m.updateCheck,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=updateCheckChanged),verticalAlignment=Alignment.CenterVertically){
             // Check now: the refresh icon next to the title (owner request 1.1.4; was a text button).
             Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){Text("업데이트 확인",Modifier.weight(1f,fill=false),style=MaterialTheme.typography.titleMedium);if(m.updateCheck)RefreshButton(m.updateChecking,true,checkUpdateNow,"지금 확인")}
             Switch(checked=m.updateCheck,onCheckedChange=null)}
         Text("켜면 하루에 한 번 GitHub에서 새 버전이 있는지만 확인해요. 다운로드나 설치는 하지 않아요. 끄면 bluedotOFF는 인터넷을 쓰지 않아요.",style=MaterialTheme.typography.bodySmall)
         if(m.updateCheck){
             val latest=m.latestVersion
-            Text(if(latest==null)"설치된 버전 ${BuildConfig.VERSION_NAME} · GitHub 공개 버전은 아직 확인 전" else "설치된 버전 ${BuildConfig.VERSION_NAME} · GitHub 공개 버전 $latest",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            if(latest==null || UpdatePolicy.newer(latest,BuildConfig.VERSION_NAME))Text(if(latest==null)"GitHub 공개 버전은 아직 확인 전" else "GitHub 공개 버전 $latest",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
             if(latest!=null&&UpdatePolicy.newer(latest,BuildConfig.VERSION_NAME))TextButton(onClick={openUpdate(latest)}){Text("출시 페이지 열기")}
             if(m.updateStatus.isNotEmpty()&&!m.updateChecking)Text(m.updateStatus,style=MaterialTheme.typography.bodySmall)
         }
         Column(verticalArrangement=Arrangement.spacedBy(2.dp)){
             LanguageRow()
+            if(appearance!=null)LinkRow("홈 테마",homeText(appearance.style.label)){themePicker=true}
+            val transfer=LocalImportChoice.current
+            if(transfer!=null) {
+                var opened by rememberSaveable{mutableStateOf(false)}
+                LinkRow("선택 목록 옮기기"){opened=true}
+                if(opened)TransferPanel(m,transfer){opened=false}
+            }
             LinkRow("도움말 · 문제 해결",onClick=help)
             LinkRow("친구에게 bluedotOFF 알려주기"){ShareText.send(context,ShareText.app(context))}
             LinkRow("진단 정보 복사 및 보내기",onClick=copyDiagnostics)
-            LinkRow(if(advancedSettings)"고급 설정 닫기" else "고급 설정"){advancedSettings=!advancedSettings}
+            LinkRow(if(advancedSettings)"고급 설정 닫기" else "고급 설정",marker=if(advancedSettings)"⌃" else "⌄"){advancedSettings=!advancedSettings}
             if(advancedSettings)Column(Modifier.padding(start=12.dp,bottom=8.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
                 Text("기기 호환성",style=MaterialTheme.typography.titleSmall);Text(m.compatibility,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick=refresh){Text("읽기 전용으로 다시 확인")}
@@ -1337,7 +1853,19 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
                 if(BuildConfig.DEBUG)TextButton(onClick={context.startActivity(android.content.Intent(context,app.bluedotoff.adb.LocalAdbSetupActivity::class.java).putExtra("diagnostics",true))}){Text("읽기 전용 연결 진단")}
             }
             LinkRow("오픈소스 라이선스"){showLicenses=true}
-            LinkRow("버전",BuildConfig.VERSION_NAME){}
+            LinkRow(CoffeeEntry.current.label){showCoffee=true}
+            var versionSummary by rememberSaveable{mutableStateOf(false)}
+            if(versionSummary)SettingsSummarySheet(m,m.afterUpdate,{versionSummary=false}){
+                versionSummary=false
+                if(m.afterUpdate)dismissUpgrade()
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min=52.dp).clickable(role=androidx.compose.ui.semantics.Role.Button){
+                versionSummary=true
+            },verticalAlignment=Alignment.CenterVertically){
+                Text("버전",Modifier.weight(1f))
+                Text(BuildConfig.VERSION_NAME,translate=false,color=MaterialTheme.colorScheme.primary)
+                Text("  ›",Modifier.clearAndSetSemantics{},translate=false,color=MaterialTheme.colorScheme.primary)
+            }
         }
     }
 }
@@ -1388,7 +1916,7 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
             else "은행 앱이 개발자 옵션 자체를 검사하면 USB 디버깅만 꺼서는 안 될 수 있어요. 그럴 때는 개발자 옵션을 잠시 끄고, 다시 쓸 때 개발자 옵션과 USB 디버깅을 켠 뒤 Wi-Fi에서 bluedotOFF를 열어주세요. PC로 시작했다면 Wi-Fi 대신 PC에서 시작 명령을 다시 실행하세요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
         Topic("적용이 안 될 때")
         Text("기기 연결과 정확한 위치 권한을 확인하세요. 다른 앱과 위치 설정을 공유하는 앱과 핵심 시스템 앱은 따로 숨길 수 없어요. 기본 설치 앱도 조건을 통과하면 선택할 수 있어요. 휴대폰마다 쓸 수 있는지 확인하며, 일부 지역이나 소프트웨어 버전에서는 쓸 수 없을 수 있어요. 업데이트 후에는 다시 확인해요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("위치 설정을 공유하는 앱은 구성원 목록을 확인하고 묶음 전체를 선택할 수 있어요. 핵심 시스템 앱은 전체 적용에서 선택할 수 있어요. 묶음 전체의 설치 정보와 위치 권한 상태를 확인하지 못하면 변경하지 않아요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("위치 설정을 함께 쓰는 앱은 묶음으로 선택해요. ‘시스템 앱 포함’을 고르면 핵심 시스템 앱도 보여요. 묶음 전체의 설치 정보와 위치 권한 상태를 확인하지 못하면 변경하지 않아요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
         Topic("복원 확인이 필요할 때")
         Text("실패 기록을 지우려고 앱 데이터를 초기화하거나 앱을 삭제하지 마세요. 기기를 연결해 현재 상태를 읽은 뒤, GitHub의 bluedotOFF 저장소 Issues에 문의해 주세요. 상태가 확실하지 않은 앱은 bluedotOFF가 스스로 다시 바꾸지 않아요.",color=MaterialTheme.colorScheme.onSurfaceVariant)
         Topic("bluedotOFF를 지웠다가 다시 설치했을 때")
@@ -1415,9 +1943,9 @@ private val LocalBottomActions=staticCompositionLocalOf<(Int)->Unit>{{}}
         Text(label,style=MaterialTheme.typography.titleSmall,color=MaterialTheme.colorScheme.primary)
     }
 }
-private val ScrollbarWidth=20.dp
+internal val ScrollbarWidth=20.dp
 /** The registered list's scroll bar: shows where you are and can be tapped or dragged to move (owner 2026-10-22). */
-@Composable private fun ListScrollbar(state:androidx.compose.foundation.lazy.LazyListState,count:Int,modifier:Modifier){
+@Composable internal fun ListScrollbar(state:androidx.compose.foundation.lazy.LazyListState,count:Int,modifier:Modifier){
     val visible=state.layoutInfo.visibleItemsInfo.size
     if(count==0||visible==0||visible>=count)return
     val scope=rememberCoroutineScope();val color=MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha=0.5f)
@@ -1445,7 +1973,10 @@ private val ScrollbarWidth=20.dp
     LaunchedEffect(pkg){bitmap=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){runCatching{context.packageManager.getApplicationIcon(pkg).toBitmap(128,128).asImageBitmap()}.getOrNull()}}
     val icon=bitmap
     if(icon!=null)Image(icon,contentDescription=UiText.text(context,"$label 아이콘"),modifier=Modifier.size(size.dp).clip(RoundedCornerShape((size/4).dp)))
-    else Box(Modifier.size(size.dp).background(MaterialTheme.colorScheme.secondaryContainer,RoundedCornerShape((size/4).dp)),contentAlignment=Alignment.Center){Text(label.take(1),translate=false,style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.onSecondaryContainer)}
+    else Box(Modifier.size(size.dp).background(MaterialTheme.colorScheme.secondaryContainer,RoundedCornerShape((size/4).dp)),contentAlignment=Alignment.Center){
+        Text(label.substring(0,label.offsetByCodePoints(0,if(label.isEmpty())0 else 1)),translate=false,style=MaterialTheme.typography.titleSmall, maxLines=1,
+            fontSize=(size*.52f/LocalDensity.current.fontScale).sp,color=MaterialTheme.colorScheme.onSecondaryContainer)
+    }
 }
 
 private fun demo(applied:Boolean=false,gate:Gate=Gate.READY,page:Page=Page.HOME):UiModel {
@@ -1509,7 +2040,7 @@ private val APP_LANGUAGES=listOf("" to "시스템 기본값","en" to "English","
         .format(java.time.Instant.ofEpochMilli(s.since).atZone(java.time.ZoneId.systemDefault()))
     Surface(Modifier.fillMaxWidth().padding(bottom=8.dp),shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.surfaceContainer){
         Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
-            Text("bluedotOFF와 함께한 지 ${s.days}일",style=MaterialTheme.typography.titleMedium)
+            Text("설치한 지 ${s.days}일",style=MaterialTheme.typography.titleMedium)
             Text("${since}부터 자동 재적용 ${s.count}회 완료",style=MaterialTheme.typography.bodyMedium)
             s.topLabel?.let{Text("최근 기록에서 가장 자주 다시 적용한 앱: $it",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)}
         }

@@ -319,4 +319,191 @@ class RestartRecoveryJobTest {
             assertEquals("Some apps still need their location indicator settings checked. Open the app to see why.",shown.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString())
         } finally{c.unregisterReceiver(receiver)}
     }
+
+    private val ordinary get()=c.getSystemService(JobScheduler::class.java).getPendingJob(RestartRecoveryJob.ID)
+    private fun seedBoot(shizuku:Boolean=false) {
+        ForegroundState.stopped()
+        Settings.Global.putInt(c.contentResolver,Settings.Global.BOOT_COUNT,7)
+        eligible()
+        if(shizuku)ShizukuStart.choose(c,true)
+        c.getSharedPreferences("restart-follow-up",0).edit().putLong("start",SystemClock.elapsedRealtime())
+            .putString("boot",BootSession.current(c)).putString("mode",WatchRecoveryJob.mode(c)).commit()
+        assertNotNull(BootFollowUp.active(c))
+    }
+    private fun autoCycle(){
+        val ui=c.getSharedPreferences("ui-state",0)
+        ui.edit().putBoolean("autoReapply",false).apply()
+        BootFollowUp.cancel(c);UpdateRecheck.cancel(c)
+        ui.edit().putBoolean("autoReapply",true).apply()
+    }
+    @Test fun cancelledBootCannotSwallowNewUpdateOrSecondUpdate(){
+        seedBoot()
+        assertTrue(RestartRecoveryJob.schedule(c).getOrThrow())
+        val old=requireNotNull(ordinary)
+        val ui=c.getSharedPreferences("ui-state",0)
+        ui.edit().putInt("restartRecoveryTries",2).commit()
+        val history=c.getSharedPreferences("watch-recovery",0)
+        val before=history.all.toMap()
+        autoCycle()
+        assertFalse(RestartRecoveryJob.accepts(c,old.extras))
+        repeat(2) {
+            val info=c.packageManager.getPackageInfo(c.packageName,0)
+            info.lastUpdateTime+=3500
+            shadowOf(c.packageManager).installPackage(info)
+            replacedBroadcast()
+            val job=requireNotNull(ordinary)
+            assertNotSame(old,job)
+            assertTrue(RestartRecoveryJob.accepts(c,job.extras))
+            assertEquals(requireNotNull(UpdateRecheck.key(c)),job.extras.getString(UpdateRecheck.KEY))
+            assertFalse(job.extras.containsKey("recoveryBoot"))
+            assertEquals(2,ui.getInt("restartRecoveryTries",0))
+            assertEquals(before,history.all)
+        }
+    }
+    @Test fun readyWillNotJoinTaggedButCancelledWork(){
+        seedBoot(true)
+        replacedBroadcast()
+        val old=requireNotNull(ordinary)
+        assertTrue(old.extras.containsKey("recoveryBoot"))
+        autoCycle()
+        assertFalse(RestartRecoveryJob.accepts(c,old.extras))
+        assertTrue(RestartRecoveryJob.schedule(c,resetTries=false).getOrThrow())
+        assertNotSame(old,ordinary)
+        assertTrue(RestartRecoveryJob.usablePending(c))
+    }
+    @Test fun normalRecoverySurvivesExpiryWithoutLosingItsOwner(){
+        seedBoot(true)
+        replacedBroadcast()
+        val old=requireNotNull(ordinary)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(46))
+        assertNull(BootFollowUp.active(c))
+        assertTrue(RestartRecoveryJob.accepts(c,old.extras))
+        assertTrue(RestartRecoveryJob.schedule(c,resetTries=false).getOrThrow())
+        assertSame(old,ordinary)
+    }
+    @Test fun delayedRecheckReplacesInertBootAndNeverRearmsOptOut(){
+        seedBoot()
+        RestartRecoveryJob.schedule(c).getOrThrow()
+        val old=requireNotNull(ordinary)
+        autoCycle()
+        val key=requireNotNull(UpdateRecheck.key(c))
+        assertEquals(UpdateRecheck.Result.WAITING,UpdateRecheck.defer(c,key,SystemClock.elapsedRealtime()+5000){false})
+        val retry=requireNotNull(c.getSystemService(JobScheduler::class.java).getPendingJob(UpdateRecheck.ID))
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(6))
+        UpdateRecheck.deliver(c,retry.extras)
+        assertNotSame(old,ordinary)
+        val submitted=requireNotNull(ordinary)
+        assertTrue(RestartRecoveryJob.accepts(c,submitted.extras))
+        BackgroundWatch.set(c,false)
+        BackgroundWatch.set(c,true)
+        assertFalse(RestartRecoveryJob.accepts(c,submitted.extras))
+        UpdateRecheck.deliver(c,retry.extras)
+        assertFalse(RestartRecoveryJob.usablePending(c))
+    }
+
+    @Test fun legacyJobOnlyBelongsToTheInitialGeneration(){
+        eligible()
+        val legacy=PersistableBundle()
+        assertTrue(RestartRecoveryJob.accepts(c,legacy))
+        autoCycle()
+        assertFalse(RestartRecoveryJob.accepts(c,legacy))
+        assertFalse(service().onStartJob(jobParams()))
+        assertTrue(RestartRecoveryJob.schedule(c,resetTries=false).getOrThrow())
+        assertTrue(RestartRecoveryJob.usablePending(c))
+    }
+
+    @Test fun switchToDirectKeepsOnlyAnEligibleExistingRequest(){
+        seedBoot(true)
+        replacedBroadcast()
+        val old=requireNotNull(ordinary)
+        val ui=c.getSharedPreferences("ui-state",0)
+        ui.edit().putInt("restartRecoveryTries",2).commit()
+        val history=c.getSharedPreferences("watch-recovery",0)
+        val before=history.all.toMap()
+        ShizukuStart.choose(c,false)
+        val next=requireNotNull(ordinary)
+        assertNotSame(old,next)
+        assertTrue(RestartRecoveryJob.usablePending(c))
+        assertFalse(RestartRecoveryJob.accepts(c,old.extras))
+        assertNotNull(next.requiredNetwork)
+        assertFalse(next.extras.containsKey("recoveryBoot"))
+        assertFalse(next.extras.containsKey(UpdateRecheck.KEY))
+        assertEquals(2,ui.getInt("restartRecoveryTries",0))
+        assertEquals(before,history.all)
+        ShizukuStart.choose(c,true)
+        assertFalse(RestartRecoveryJob.usablePending(c))
+        ShizukuStart.choose(c,false)
+        assertFalse(RestartRecoveryJob.usablePending(c))
+    }
+
+    @Test fun switchAfterRevocationCannotStartFromOldWork(){
+        seedBoot(true)
+        replacedBroadcast()
+        val old=requireNotNull(ordinary)
+        val prior=requireNotNull(RestartRecoveryJob.leavingShizuku(c))
+        autoCycle()
+        ShizukuStart.choose(c,false)
+        RestartRecoveryJob.directModeSelected(c,prior)
+        assertSame(old,ordinary)
+        assertFalse(RestartRecoveryJob.usablePending(c))
+    }
+
+    @Test fun sameRulesAcrossCancellationAndExpiryBoundaries(){
+        seedBoot()
+        assertTrue(RestartRecoveryJob.schedule(c).getOrThrow())
+        val original=requireNotNull(ordinary)
+        val ticket=requireNotNull(BootFollowUp.active(c))
+        val g=BootFollowUp.generation(c)
+        // Model the 115 share decision, bounded active repair and the independent
+        // intent comparison. The comparison itself must never launch or schedule.
+        fun compare(expectOld:Boolean,expectShare:Boolean,needFollowUp:Boolean){
+            val pending=requireNotNull(ordinary)
+            val old=pending.extras.getString(UpdateRecheck.KEY)?.let{it==UpdateRecheck.key(c)}?:true
+            val shared=RestartRecoveryJob.usablePending(c)
+            val wanted=BootFollowUp.active(c)!=null && !shared && RestartRecoveryJob.eligible(c)
+            assertEquals(expectOld,old)
+            assertEquals(expectShare,shared)
+            assertEquals(needFollowUp,wanted)
+            assertSame(pending,ordinary)
+        }
+        compare(true,true,false)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(46))
+        compare(true,true,false)
+        BootFollowUp.cancel(c,ticket)
+        assertEquals(g,BootFollowUp.generation(c))
+        compare(true,false,false)
+        autoCycle()
+        compare(true,false,false)
+        RestartRecoveryJob.schedule(c,resetTries=false).getOrThrow()
+        assertNotSame(original,ordinary)
+        compare(true,true,false)
+    }
+
+    @Test fun retiringCompletedScanDoesNotRetireCurrentUpdate(){
+        seedBoot()
+        replacedBroadcast()
+        val info=requireNotNull(ordinary)
+        assertNotNull(info.extras.getString(UpdateRecheck.KEY))
+        BootFollowUp.cancel(c,requireNotNull(BootFollowUp.active(c)))
+        assertNull(BootFollowUp.active(c))
+        assertTrue(RestartRecoveryJob.accepts(c,info.extras))
+        autoCycle()
+        assertFalse(RestartRecoveryJob.accepts(c,info.extras))
+    }
+
+    @Test fun oldDelayedDeliveryCannotStealOrScheduleAfterGenerationChange(){
+        seedBoot()
+        val key=requireNotNull(UpdateRecheck.key(c))
+        val g=BootFollowUp.generation(c)
+        assertEquals(UpdateRecheck.Result.WAITING,UpdateRecheck.defer(c,key,SystemClock.elapsedRealtime()+5000){false})
+        val info=requireNotNull(c.getSystemService(JobScheduler::class.java).getPendingJob(UpdateRecheck.ID))
+        // Stop between the two cancellation steps and replay the captured delivery.
+        BootFollowUp.cancel(c)
+        assertFalse(UpdateRecheck.pending(c,key))
+        UpdateRecheck.deliver(c,info.extras)
+        assertNull(ordinary)
+        assertFalse(RestartRecoveryJob.schedule(c,resetTries=false,update=key,onlyIfMissing=true,expectedGeneration=g).getOrThrow())
+        assertNull(ordinary)
+        UpdateRecheck.cancel(c)
+    }
 }

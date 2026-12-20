@@ -12,8 +12,8 @@ import app.bluedotoff.core.*
 @Composable fun GuideCard(selection:GuideSelection){
     val c=GuideContent.load(LocalContext.current,selection)
     Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)){
-        Text("${selection.step.number}  ${c.title}",style=MaterialTheme.typography.titleMedium)
+        Text("${selection.step.number}  ${c.title}",style=MaterialTheme.typography.titleMedium.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading))
         AndroidView(factory={GuideArtwork(it,selection)},modifier=Modifier.fillMaxWidth().heightIn(min=180.dp,max=304.dp))
-        Text(c.body,style=MaterialTheme.typography.bodyMedium)
+        Text(c.body,style=MaterialTheme.typography.bodyLarge.copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Paragraph))
     }
 }

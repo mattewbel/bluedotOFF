@@ -51,7 +51,8 @@ private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Un
     val context = LocalContext.current
     fun t(value: String) = UiText.text(context, value)
     val eligible = rows.indices.filter { rows[it].reason.isBlank() && rows[it].packages.isNotEmpty() }.toSet()
-    var selected by remember { mutableStateOf(eligible) }
+    val ordinary = eligible.filterNot { rows[it].restoreRequested }.toSet()
+    var selected by remember { mutableStateOf(ordinary) }
     var confirming by remember { mutableStateOf(false) }
     var acknowledged by remember { mutableStateOf(false) }
     val chosen = selected.sorted().map { rows[it] }
@@ -64,10 +65,10 @@ private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Un
                 Text(t("확인된 앱을 골라 한 번에 다시 숨겨요."), style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(12.dp))
                 if (eligible.isEmpty()) Text(t("지금 다시 적용할 수 있는 앱이 없어요."))
-                else {
-                    Row(Modifier.fillMaxWidth().toggleable(value = selected == eligible, role = Role.Checkbox, onValueChange = { selected = if (it) eligible else emptySet() }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(t("선택 가능한 앱 모두 선택"), Modifier.weight(1f))
-                        Checkbox(checked = selected == eligible, onCheckedChange = null)
+                else if(ordinary.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().toggleable(value = ordinary.isNotEmpty() && ordinary.all { it in selected }, role = Role.Checkbox, onValueChange = { selected = if (it) selected + ordinary else selected - ordinary }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(t(if(ordinary==eligible)"전체 선택" else "복원 요청 외 모두 선택"), Modifier.weight(1f))
+                        Checkbox(checked = ordinary.isNotEmpty() && ordinary.all { it in selected }, onCheckedChange = null)
                     }
                 }
                 rows.forEachIndexed { index, row ->
@@ -93,6 +94,20 @@ private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Un
                 Text(t("원래 상태 기록은 그대로 보관해요."), style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(12.dp))
                 chosen.forEach { row -> Text(row.label, Modifier.padding(vertical = 6.dp)) }
+                val blockedCount = rows.filter { it.reason.isNotBlank() }.flatMap { it.packages }.distinct().size
+                if (blockedCount > 0) {
+                    var showBlocked by remember { mutableStateOf(false) }
+                    TextButton(onClick = { showBlocked = !showBlocked }) {
+                        Text(t("이번에 적용할 수 없는 앱 ${blockedCount}개"))
+                    }
+                    if (showBlocked) rows.filter { it.reason.isNotBlank() }.forEach { row ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                            Text(row.label, style = MaterialTheme.typography.titleSmall)
+                            Text(t(row.reason), style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
                 if (hasRestore) {
                     Text(t("이전에 요청한 원래 상태로 복원을 취소하고 다시 숨겨요."), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                     Row(Modifier.fillMaxWidth().toggleable(value = acknowledged, role = Role.Checkbox, onValueChange = { acknowledged = it }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {

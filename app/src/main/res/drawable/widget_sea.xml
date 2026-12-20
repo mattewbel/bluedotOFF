@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="54dp" android:height="48dp" android:viewportWidth="54" android:viewportHeight="48">
+    <!-- The horizon, low sun and whale from Sunlit Sea, redrawn for a single row. -->
+    <path android:fillColor="@color/widget_sun" android:pathData="M36,5 A9,9 0,1 0,36,23 A9,9 0,1 0,36,5" />
+    <path android:strokeColor="#BDFFFFFF" android:strokeLineCap="round" android:strokeWidth="1.3"
+        android:pathData="M36,14.5 H49 M39,18 H46" />
+    <path android:strokeColor="@color/widget_whale" android:strokeWidth="1.3" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M8,13 Q11,12 13,15 Q14,11.5 17,11 M17,9 Q19,8 20.5,10 Q21.5,7.5 23.5,7.5" />
+    <path android:fillColor="#6ABECB" android:pathData="M3,30 Q10,25 23,28 C36,32 41,19 52,25 L48,32 Q27,41 3,30" />
+    <path android:fillColor="@color/widget_wave" android:pathData="M4,32 C16,25 21,36 38,30 Q47,27 52,30 C46,40 18,44 4,32" />
+    <path android:fillColor="#FBFFFF" android:strokeColor="#7598B8" android:strokeWidth=".65" android:strokeLineJoin="round"
+        android:pathData="M15,29 Q14,23.5 8,20 Q15,19 17,24 Q18.5,19.5 23,19 Q22.5,23.5 19,26 Q23,27 29,22 C36,16 44,18 46,25 Q42,34 30,34 Q20,35 15,29" />
+    <path android:fillColor="#C0D9F4" android:pathData="M15,29 Q25,33 34,28 Q40,25 46,25 Q41,34 29,34 Q21,34 15,29 M27,29 Q27,34 21,36 Q29,36 32,31" />
+    <path android:fillColor="@color/widget_sea_line" android:pathData="M39.7,22.6 a1.35,1.35 0,1 0,0,2.7 a1.35,1.35 0,1 0,0,-2.7" />
+    <path android:strokeColor="#07899E" android:strokeWidth="2.4" android:strokeLineCap="round"
+        android:pathData="M7,35 C15,39 20,42 35,38 Q43,36 47,37" />
+    <path android:strokeColor="#8AE7DF" android:strokeWidth="1.6" android:strokeLineCap="round"
+        android:pathData="M11,33 Q17,36 21,36 M34,34 Q41,31 47,32 M22,42 Q27,43 33,41" />
+</vector>

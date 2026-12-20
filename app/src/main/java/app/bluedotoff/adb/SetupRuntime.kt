@@ -68,7 +68,7 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
         // Existing paired users have completed the old flow; fresh sessions record
         // false before pairing. Clearing app data also clears this choice.
         if(!ui.contains("finalCheckResolved"))check(ui.edit().putBoolean("finalCheckResolved",paired&&app.bluedotoff.ScopePreferences(context).resolved).commit())
-        if(!ui.contains("managementChoiceResolved"))check(ui.edit().putBoolean("managementChoiceResolved",paired||WirelessControls(context).consent).commit())
+        if(!ui.contains("managementChoiceResolved"))check(ui.edit().putBoolean("managementChoiceResolved",(paired && finalCheckResolved)||WirelessControls(context).consent).commit())
     }
     override val finalCheckResolved get()=ui.getBoolean("finalCheckResolved",false)
     override val batteryChoiceRequired get()=app.bluedotoff.BackgroundWatch.enabled(context)
@@ -86,19 +86,34 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
         }
     }
     override val managementChoiceResolved get()=ui.getBoolean("managementChoiceResolved",false)||WirelessControls(context).consent
-    override fun skipManagement(){check(ui.edit().putBoolean("managementChoiceResolved",true).commit())}
+    // Record an explicit choice for a new installation. Never overwrite a returning user's own setting.
+    private fun finishManagement(automatic:Boolean) {
+        val choice=ui.edit().putBoolean("managementChoiceResolved",true)
+        if(!ui.contains("autoReapply") && !finalCheckResolved && !ui.getBoolean("managementChoiceResolved",false))
+            choice.putBoolean("autoReapply",automatic)
+        check(choice.commit())
+    }
+    override fun skipManagement()=finishManagement(false)
     override fun enableManagement(port:Int){
         check(app.bluedotoff.ForegroundState.active&&developer&&wifiConnected&&paired&&wireless&&!busy)
         val controls=WirelessControls(context)
-        controls.setConsent(true) // Only the explicit final-step action calls this.
+        val previousConsent=controls.consent
         try {
             // Self-permission changes are deliberately forbidden on the resident helper.
             WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=true,standalone=!pcStart,onCleanup={notice->
                 if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
-            }){backend->if(!controls.granted)backend.grantSelfAutomaticPermission()}
+            }){backend->
+                if(!controls.granted)backend.grantSelfAutomaticPermission()
+                // Only the explicit choice reaches this point. Commit after verification, before lease cleanup.
+                check(controls.granted)
+                if(!previousConsent)controls.setConsent(true)
+            }
             check(controls.granted)
-            skipManagement()
-        }catch(error:Exception){controls.setConsent(false);throw error}
+            finishManagement(true)
+        }catch(error:Exception){
+            if(!previousConsent && controls.consent)controls.setConsent(false)
+            throw error
+        }
     }
     override val intentionalExit get()=ending
     override fun observeWifi(changed:()->Unit)=app.bluedotoff.WifiConnection.observe(context){changed()}

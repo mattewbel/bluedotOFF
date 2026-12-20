@@ -47,8 +47,51 @@ data class Entry(val identity: Identity, val label: String, val originalBit: Int
 }
 
 /** An automatic batch may finish a registered unit, including its already-applied shared peers. */
-class AutomaticReapply(private val selected: Map<String, Identity>, private val pinned:Map<String,Entry> = emptyMap()) {
-    fun requireRegistered(pkg: String, record: Entry?, before:Snapshot?=null, firmware:String?=null) {
+class AutomaticReapply(private val selected: Map<String, Identity>, private val pinned:Map<String,Entry> = emptyMap(),
+                       private val backgroundRestart:Boolean=false, private val onOpen:Map<String,OpenRecheck> = emptyMap()) {
+    init {
+        if(onOpen.isNotEmpty()){
+            require(!backgroundRestart)
+            // A late foreground check can contain both kinds of proof. Never let an
+            // exception for one package replace or waive another package's exact pin.
+            if(pinned.isNotEmpty()){
+                require(pinned.keys.none { it in onOpen } && selected.keys==pinned.keys+onOpen.keys)
+                require(pinned.all { (pkg,e) -> e.identity==selected[pkg] && e.identity.packageName==pkg &&
+                    e.state==TargetState.NEEDS_REAPPLY_POLICY && OpenRecheck.candidate(e) })
+            }
+        }
+    }
+    // Only a previously verified singleton with the exact pinned install and unchanged permissions.
+    // The stored boot marker is already a durable retry point if this read-only verification stops.
+    internal fun canVerifyInPlace(old:Entry,before:Snapshot,pending:Entry):Boolean {
+        val pkg=before.identity.packageName
+        return backgroundRestart && old.state==TargetState.NEEDS_REAPPLY_BOOT &&
+            pinned[pkg]==old && selected[pkg]==old.identity && old.identity==before.identity &&
+            old.identity.userId==0 && old.settlingVerified && !old.retryHide && old.holdUpdateKnown &&
+            old.lastFailure==null && old.error.isEmpty() && old.groupIdentities.isEmpty() &&
+            old.sharedUserId==null && before.sharedUserId==null && before.peers==listOf(pkg) &&
+            before.peersAuthoritative && before.singletonVerified && before.bit==0 &&
+            old.firmware==pending.firmware && old.invariantDigest==pending.invariantDigest &&
+            old.bootSession!=pending.bootSession && old.bootSession.startsWith("count:") &&
+            pending.bootSession.startsWith("count:")
+    }
+
+    internal fun maySettleAgain(old:Entry, before:Snapshot, pending:Entry):Boolean {
+        val pkg=before.identity.packageName
+        return !backgroundRestart && pinned.isEmpty() && !checksAtOpen(pkg) &&
+            old.state==TargetState.NEEDS_REAPPLY_POLICY && old.settlingVerified && old.changedByUs &&
+            old.originalBit==SENSITIVITY_BIT && !old.retryHide && old.groupIdentities.isEmpty() &&
+            old.identity==before.identity && selected[pkg]==old.identity && old.identity.userId==0 &&
+            old.firmware==pending.firmware && old.bootSession==pending.bootSession &&
+            old.invariantDigest==pending.invariantDigest && before.peersAuthoritative && before.peers==listOf(pkg)
+    }
+    internal fun checksAtOpen(pkg:String) = pkg in onOpen
+    fun requireRegistered(pkg: String, record: Entry?, before:Snapshot?=null, firmware:String?=null, boot:String?=null) {
+        onOpen[pkg]?.let { proof ->
+            if (record==null || !OpenRecheck.candidate(record) || proof.held.identity.packageName != pkg || selected[pkg] != proof.held.identity ||
+                !proof.permits(record,before,firmware,boot)) throw SafetyException("확인한 뒤 앱 상태나 기록이 바뀌었어요. 다시 확인해 주세요.")
+            return
+        }
         pinned[pkg]?.let { expected->
             if(expected!=record || (before!=null && expected.state==TargetState.NEEDS_REAPPLY_POLICY &&
                 (expected.identity!=before.identity||expected.firmware!=firmware||expected.invariantDigest!=before.invariantDigest())))
@@ -77,14 +120,28 @@ interface TargetPort {
     }
 }
 interface Journal { fun entries(): List<Entry>; fun commit(entry: Entry): Boolean; fun commitGroup(entries:List<Entry>):Boolean=false
+    /** A store that cannot atomically record several units must reject that request. */
+    fun requestRestores(expected:List<Entry>):Boolean {
+        val next=expected.map{it.copy(retryHide=false,restoreRequested=true)}
+        if(next.size==1 && next.first().groupIdentities.isEmpty())return commit(next.single())
+        val group=expected.firstOrNull()?.groupIdentities?:return false
+        if(group.isEmpty() || expected.any{it.groupIdentities!=group} ||
+            group.size!=expected.size || group.toSet()!=expected.map{it.identity}.toSet())return false
+        return commitGroup(next)
+    }
     fun changeManagement(expected:List<Entry>,exclude:Boolean):Boolean=false }
+/** Replace only the exact boot marker under the journal lock, including on verification failure. */
+interface BootVerificationJournal : Journal {
+    fun finishUnchanged(expected:Entry, result:Entry):Boolean
+}
 open class SafetyException(message: String) : Exception(message)
 internal class JournalPersistenceException : SafetyException("원래 상태 기록이 저장됐는지 확인하지 못해서 더 바꾸지 않았어요.")
 internal class AlreadyOffAtRegistration(val snapshot: Snapshot) : Exception()
 class OwnershipChangedException : SafetyException("이 앱과 묶인 앱이 바뀌어서 안전을 위해 멈췄어요.")
 
 /** All target writes use this durable preflight/settling/rollback path (user actions or explicit opt-in WatchEngine). */
-class SafetyEngine(private val port: TargetPort, private val journal: Journal, private val now: () -> Long, private val boot: () -> String, private val wait: (Long) -> Unit = { Thread.sleep(it) }, private val observe: (String, Snapshot, Boolean) -> Unit = { _, _, _ -> }, private val automaticReapply: AutomaticReapply? = null, private val skipNewAlreadyOff: Boolean = false, private val assumeOn: Map<String, Int> = emptyMap()) {
+class SafetyEngine(private val port: TargetPort, private val journal: Journal, private val now: () -> Long, private val boot: () -> String, private val wait: (Long) -> Unit = { Thread.sleep(it) }, private val observe: (String, Snapshot, Boolean) -> Unit = { _, _, _ -> }, private val automaticReapply: AutomaticReapply? = null, private val skipNewAlreadyOff: Boolean = false, private val assumeOn: Map<String, Int> = emptyMap(),
+    private val imported:Map<String,Snapshot> = emptyMap()) {
     companion object {
         internal val writeLock = Any()
         /** Finish any in-flight verification/rollback before recording the user's new intent. No system writes. */
@@ -94,10 +151,8 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
                 throw SafetyException("관리에서 제외한 앱이에요. 제외한 앱 목록에서 다시 관리하도록 바꿔 주세요.")
             val units=entries.filter{it.enabled&&(it.identity.packageName in packages||it.groupIdentities.any{p->p.packageName in packages})}
                 .map{e->if(e.groupIdentities.isEmpty())listOf(e) else entries.filter{it.groupIdentities==e.groupIdentities}}.distinct()
-            for(unit in units.filter{group->group.any{!it.restoreRequested||it.retryHide}}) {
-                val changed=unit.map{it.copy(retryHide=false,restoreRequested=true)}
-                if(!(if(changed.size==1)journal.commit(changed.single()) else journal.commitGroup(changed)))throw JournalPersistenceException()
-            }
+            val changed=units.filter{group->group.any{!it.restoreRequested||it.retryHide}}
+            if(changed.isNotEmpty() && !journal.requestRestores(changed.flatten()))throw JournalPersistenceException()
         }
     }
     fun userHide(packageName: String): Entry = synchronized(writeLock) { execute(packageName, hide = true) }
@@ -120,7 +175,7 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         return entry
     }
     private fun records():List<Entry> = try{journal.entries()}catch(_:Exception){throw JournalPersistenceException()}
-    private fun prepare(pkg: String, hide: Boolean, canStart: () -> Boolean = { true }, inFlightUids: Set<Int> = emptySet(), show: Boolean = false, locked:LockedRestore.Request?=null,reviewed:ReviewedReapply.Request?=null): Started {
+    private fun prepare(pkg: String, hide: Boolean, canStart: () -> Boolean = { true }, inFlightUids: Set<Int> = emptySet(), show: Boolean = false, locked:LockedRestore.Request?=null,reviewed:ReviewedReapply.Request?=null,returned:ReturnedHide?=null): Started {
         if(!hide&&!show)requestRestore(journal,setOf(pkg))
         val firmware = port.compatibleFirmware()
         if (!firmware.osSupported || firmware.abiProfile.isBlank()) throw SafetyException("이 휴대폰에서는 안전하게 바꿀 수 있는지 확인할 수 없어요. 아무것도 바꾸지 않았어요.")
@@ -128,8 +183,21 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         observe("before", before, false)
         if (before.identity.uid in inFlightUids) throw OwnershipChangedException()
         val registered = records().lastOrNull { it.identity.packageName == pkg && it.identity.userId == 0 }
+        if(returned!=null && (registered!=returned.failed || firmware.key!=returned.failed.firmware ||
+                boot()!=returned.failed.bootSession || !returned.same(before) || !canStart()))
+            return Started.Finished(returned.failed)
         if(registered?.managementExcluded==true)throw SafetyException("관리에서 제외한 앱이에요. 제외한 앱 목록에서 다시 관리하도록 바꿔 주세요.")
-        automaticReapply?.requireRegistered(pkg, registered,before,firmware.key)
+        // Imported choices never authorize re-registration, inherited originals or new peers.
+        // The confirmation is bound to the exact locally observed installation and flags.
+        if(imported.isNotEmpty()){
+            val expected=imported[pkg]
+            if(!hide || show || registered!=null || expected==null || expected.bit==0 ||
+                expected.sharedUserId!=null || expected.peers!=listOf(pkg) || !expected.safe() ||
+                expected.applicationScope!=before.applicationScope || !expected.invariantEquals(before,expected.bit))
+                throw SafetyException("선택한 앱이 바뀌었어요. 다시 확인해 주세요.")
+        }
+        val opening = automaticReapply?.checksAtOpen(pkg)==true
+        automaticReapply?.requireRegistered(pkg, registered,before,firmware.key,if(opening)boot() else null)
         val old = registered?.takeUnless { !it.enabled && (it.state == TargetState.INACTIVE_INSTALL || ((hide || show) && it.state == TargetState.NOT_APPLIED)) }
         if(old?.groupIdentities?.isNotEmpty()==true)throw SafetyException("이 앱은 묶음 앱이라 묶음 전체를 함께 바꿔야 해요.")
         if(show&&old!=null)throw SafetyException("bluedotOFF 기록이 있는 앱이에요. 숨김 풀기 대신 원래대로 복원을 써주세요.")
@@ -174,12 +242,18 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         // ON, so Restore turns it on again (owner decision, 1.3.6 build 85). Recorded only once verified (Codex review).
         val leftover = hide && !show && registered == null && before.bit == 0 && assumeOn[pkg] == before.identity.uid
         val wanted = if (hide) 0 else if (show) SENSITIVITY_BIT else original
-        val retry = lockedHide==null && hide && !show && old != null && old.enabled && (old.changedByUs || old.retryHide)
+        // Interrupted foreground exceptions must not grant a later background retry.
+        val retry = !opening && lockedHide==null && hide && !show && old != null && old.enabled && (old.changedByUs || old.retryHide)
         // An unfinished locked retry must remain a lock after process loss, including for older readers.
         // Durable restore intent and the original evidence precede writes; only verified completion ends the lock.
-        val pending = if(locked!=null||lockedHide!=null)old!!.copy(state=TargetState.FAILED_ROLLBACK,lastVerifiedTime=now(),bootSession=boot(),settlingVerified=false,retryHide=false,restoreRequested=locked!=null) else Entry(before.identity, before.label, original, true, if (hide) TargetState.PENDING_HIDE else if (show) TargetState.PENDING_SHOW else TargetState.PENDING_RESTORE, now(), firmware.key, boot(), old?.changedByUs ?: false, error = "", invariantDigest=before.invariantDigest(),sharedUserId=before.sharedUserId,restoreRequested=!hide&&!show,retryHide=retry,lastFailure=old?.lastFailure,managementRevision=registered?.managementRevision?:0)
+        val pending = if(locked!=null||lockedHide!=null)old!!.copy(state=TargetState.FAILED_ROLLBACK,lastVerifiedTime=now(),bootSession=boot(),settlingVerified=false,retryHide=false,restoreRequested=locked!=null) else Entry(before.identity, before.label, original, true, if (hide) TargetState.PENDING_HIDE else if (show) TargetState.PENDING_SHOW else TargetState.PENDING_RESTORE, now(), firmware.key, boot(), !opening && old?.changedByUs == true, error = "", invariantDigest=before.invariantDigest(),sharedUserId=before.sharedUserId,restoreRequested=!hide&&!show,retryHide=retry,lastFailure=old?.lastFailure,managementRevision=registered?.managementRevision?:0)
+        if(hide && !show && wanted==before.bit && old!=null && reviewed==null && locked==null &&
+            journal is BootVerificationJournal && automaticReapply?.canVerifyInPlace(old,before,pending)==true) {
+            // No setter, preflight write or rollback. All three settling reads remain mandatory.
+            return Started.Checking(Verification(before,pending,wanted,hide,wrote=false,retry=retry,retained=old))
+        }
         durable(pending) // Mandatory before the first possible system mutation.
-        val operation = Verification(before, pending, wanted, hide, before.bit != wanted, show, retry, leftover,locked=locked?.entry?:lockedHide)
+        val operation = Verification(before, pending, wanted, hide, before.bit != wanted, show, retry, leftover,locked=locked?.entry?:lockedHide,prior=old)
         if (!operation.wrote && reviewed==null) return Started.Checking(operation)
         // Close the window opened by durable IO; never write against an outdated preflight.
         val immediate = try { port.read(pkg).also{observe("preflight",it,false)} }
@@ -192,7 +266,7 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
             durable(reviewed.entry)
             throw SafetyException("확인한 뒤 앱 상태가 바뀌었거나 작업을 멈췄어요. 다시 확인해 주세요.")
         }
-        if (!before.invariantEquals(immediate, before.bit)) {
+        if (!before.invariantEquals(immediate, before.bit) || opening && before.applicationScope!=immediate.applicationScope) {
             if(locked!=null||lockedHide!=null)return Started.Finished(durable(old!!.copy(restoreRequested=locked!=null,retryHide=false)))
             val failed = pending.copy(state = TargetState.FAILED_SAFE, retryHide = operation.retry, error = "바꾸기 직전에 앱 상태가 바뀌어서 그대로 두었어요. 상태를 확인한 뒤 다시 시도해 주세요.")
             val held = if (failed.manualHold && before.identity.sameInstall(immediate.identity)) failed.recordHoldUpdate(immediate.identity) else failed
@@ -214,12 +288,21 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         } catch (failure: Exception) { Started.Finished(failed(operation,failure)) }
     }
     private data class Verification(val before:Snapshot,val pending:Entry,val wanted:Int,val hide:Boolean,val wrote:Boolean,val show:Boolean=false,val retry:Boolean=false,val leftover:Boolean=false,val locked:Entry?=null,
-        var phase:FailureEvidence.Phase=FailureEvidence.Phase.UNKNOWN,var setter:FailureEvidence.Setter=FailureEvidence.Setter.NOT_INVOKED)
+        var phase:FailureEvidence.Phase=FailureEvidence.Phase.UNKNOWN,var setter:FailureEvidence.Setter=FailureEvidence.Setter.NOT_INVOKED,val retained:Entry?=null,val prior:Entry?=null) {
+        val checkpoint get()=retained ?: pending
+    }
+    private fun complete(operation:Verification,result:Entry):Entry {
+        val expected=operation.retained ?: return durable(result)
+        val saved=try{(journal as BootVerificationJournal).finishUnchanged(expected,result)}catch(_:Exception){false}
+        if(!saved)throw JournalPersistenceException()
+        return result
+    }
     private sealed interface Started {
         data class Finished(val entry:Entry):Started
         data class Checking(val operation:Verification):Started
     }
-    private fun execute(pkg:String,hide:Boolean,canStart:()->Boolean={true},show:Boolean=false,locked:LockedRestore.Request?=null,reviewed:ReviewedReapply.Request?=null):Entry = when(val started=prepare(pkg,hide,canStart,show=show,locked=locked,reviewed=reviewed)) {
+    private fun execute(pkg:String,hide:Boolean,canStart:()->Boolean={true},show:Boolean=false,locked:LockedRestore.Request?=null,reviewed:ReviewedReapply.Request?=null,
+                        returned:ReturnedHide?=null):Entry = when(val started=prepare(pkg,hide,canStart,show=show,locked=locked,reviewed=reviewed,returned=returned)) {
         is Started.Finished -> started.entry
         is Started.Checking -> try {
             val operation=started.operation
@@ -228,12 +311,15 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         } catch(failure:Exception) { failed(started.operation,failure) }
     }
     // A verified "표시 켜기" leaves the app unregistered; ON, its actual state now, is what a later hide restores to.
-    private fun finished(operation:Verification):Entry = durable(if(operation.show)operation.pending.copy(enabled=false,state=TargetState.NOT_APPLIED,
+    private fun finished(operation:Verification):Entry = complete(operation,if(operation.show)operation.pending.copy(enabled=false,state=TargetState.NOT_APPLIED,
         originalBit=SENSITIVITY_BIT,changedByUs=false,lastVerifiedTime=now(),settlingVerified=true) else (if(operation.locked!=null&&operation.hide)operation.pending.recordHoldUpdate(operation.before.identity) else operation.pending).copy(
         originalBit=if(operation.leftover)SENSITIVITY_BIT else operation.pending.originalBit,enabled=operation.hide,state=if(operation.hide)TargetState.APPLIED else TargetState.NOT_APPLIED,
         // A retry can verify an earlier managed write that finished just before the process stopped.
         changedByUs=operation.hide && (operation.wrote || operation.pending.changedByUs || operation.retry),lastVerifiedTime=now(),settlingVerified=true,retryHide=false,error=""))
-    private fun failed(operation:Verification,failure:Exception):Entry {
+    private data class ReturnedHide(val before:Snapshot,val failed:Entry) {
+        fun same(current:Snapshot)=before.copy(lastLocationAccess=current.lastLocationAccess)==current
+    }
+    private fun failed(operation:Verification,failure:Exception,onReturn:((ReturnedHide)->Unit)?=null):Entry {
         // A storage fault leaves durable PENDING records intact. No additional setter
         // or optimistic success is allowed when a final journal commit fails.
         if(failure is JournalPersistenceException)throw failure
@@ -246,8 +332,8 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
                 retryHide=operation.retry&&!ownershipChanged,
                 lastFailure=evidence.copy(rollbackResult=FailureEvidence.RollbackResult.NOT_NEEDED),
                 error=if(ownershipChanged)failure.message!! else "표시 상태가 유지되는지 확인하지 못했어요. 다시 확인해 주세요.")
-            val observed=(failure as? SettlingMismatch)?.observed
-            return durable(when {
+            val observed=(failure as? SettlingMismatch)?.observed?.identity
+            return complete(operation,when {
                 !failed.manualHold -> failed
                 observed != null && failed.identity.sameInstall(observed) -> failed.recordHoldUpdate(observed)
                 else -> failed.copy(holdUpdateKnown=false)
@@ -255,6 +341,7 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         }
         // Never use an old install's bit on a replaced package. Rollback touches only 0x100.
         var ownershipChanged=failure is OwnershipChangedException
+        var unchangedReturn=false
         var rollbackPhase=FailureEvidence.RollbackPhase.READ
         val restored = try {
             val current = port.read(before.identity.packageName)
@@ -267,7 +354,17 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
                     port.writeFineBitChecked(current,original)
                 }
                 rollbackPhase=FailureEvidence.RollbackPhase.VERIFY
-                before.invariantEquals(port.read(before.identity.packageName), original)
+                val verified=port.read(before.identity.packageName)
+                // Positive evidence in THIS operation only. No rollback setter and no other drift.
+                if(onReturn!=null && operation.retry && operation.prior!=null && failure is SettlingMismatch &&
+                    (operation.phase==FailureEvidence.Phase.VERIFY_500MS || operation.phase==FailureEvidence.Phase.VERIFY_1500MS) &&
+                    operation.setter==FailureEvidence.Setter.RETURNED && before.bit==original && current.bit==original &&
+                    automaticReapply?.maySettleAgain(operation.prior,before,pending)==true){
+                    unchangedReturn=listOf(failure.observed,current,verified).all {
+                        it==before.copy(lastLocationAccess=it.lastLocationAccess)
+                    }
+                }
+                before.invariantEquals(verified, original)
             }
         } catch (rollbackFailure: Exception) {
             if(rollbackFailure is OwnershipChangedException)ownershipChanged=true
@@ -278,14 +375,16 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         return durable(pending.copy(state=if(ownershipChanged)TargetState.NEEDS_REVIEW else if(operation.locked!=null&&operation.hide)TargetState.FAILED_ROLLBACK else if(restored)TargetState.FAILED_SAFE else TargetState.FAILED_ROLLBACK,
             lastFailure=evidence,
             error=if(ownershipChanged)"이 앱과 묶인 앱이 바뀌어서 안전을 위해 멈췄어요." else if(restored)"변경 후 상태를 확인하지 못해 원래 표시 상태로 되돌렸어요. 다시 확인해 주세요." else "원래대로 되돌렸는지 확인하지 못했어요. 안전을 위해 이 앱은 더 바꾸지 않아요.",changedByUs=!restored,
-            retryHide=operation.retry&&restored&&!ownershipChanged))
+            retryHide=operation.retry&&restored&&!ownershipChanged)).also {
+            if(unchangedReturn && WatchPolicy.retrying(it))onReturn?.invoke(ReturnedHide(before,it))
+        }
     }
-    private class SettlingMismatch(val observed:Identity):SafetyException("바꾼 뒤 표시 설정이 유지되는지 확인하지 못했어요.")
+    private class SettlingMismatch(val observed:Snapshot):SafetyException("바꾼 뒤 표시 설정이 유지되는지 확인하지 못했어요.")
     private fun checkSettled(before:Snapshot,wanted:Int,wrote:Boolean,phase:String) {
         val current=port.read(before.identity.packageName)
         observe(phase,current,wrote)
         if(before.peers!=current.peers || before.sharedUserId!=current.sharedUserId)throw OwnershipChangedException()
-        if(!before.invariantEquals(current,wanted) || (wrote && (before.fineFlags xor current.fineFlags)!=SENSITIVITY_BIT))throw SettlingMismatch(current.identity)
+        if(!before.invariantEquals(current,wanted) || (wrote && (before.fineFlags xor current.fineFlags)!=SENSITIVITY_BIT))throw SettlingMismatch(current)
     }
     private fun checkSettled(operation:Verification,phase:String) {
         operation.phase=when(phase) {
@@ -310,8 +409,44 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         require(names.distinct().size==names.size)
         return userWindow(names,true,canStart,elapsed,onResult,reviewed=requests.associateBy{it.entry.identity.packageName})
     }
+    /** Only the last complete window of a foreground reconnect. Drain all in-flight
+     * checks before considering one retry. No retry ticket survives this invocation. */
+    fun reconnectHideWindow(packages:List<String>,canStart:()->Boolean,canRetry:()->Boolean,
+                            elapsed:()->Long,onResult:(BatchResult)->Unit):HideWindowOutcome = synchronized(writeLock) {
+        require(automaticReapply!=null)
+        val returned=mutableMapOf<String,ReturnedHide>()
+        val first=userWindow(packages,true,canStart,elapsed,{result->
+            // Only defer rows with positive return evidence until the window drains.
+            if(result.packageName !in returned)onResult(result)
+        },onReturn={returned[it.failed.identity.packageName]=it})
+        val failures=first.results.filterNot{it.success}
+        val only=failures.singleOrNull()
+        val proof=only?.let{returned[it.packageName]}
+        if(only==null || proof==null || only.entry!=proof.failed || !first.stopped || first.started!=packages.size ||
+            first.infrastructureFailure || first.reason!=only.error || !canStart() || !runCatching(canRetry).getOrDefault(false)){
+            failures.filter { it.packageName in returned }.forEach(onResult)
+            return@synchronized first
+        }
+        // The first failed result is already durable. Re-read it and every precondition
+        // under the same lock and helper. The ordinary engine still owns all writes.
+        val pkg=only.packageName
+        val allowed={canStart() && runCatching(canRetry).getOrDefault(false)}
+        val final=try {
+            this@SafetyEngine.wait.invoke(750L)
+            if(!allowed())only else BatchResult.of(pkg,execute(pkg,true,allowed,returned=proof))
+        }catch(error:Exception){
+            if(error is InterruptedException)Thread.currentThread().interrupt()
+            val failure=BatchResult(pkg,error=error.message?.takeIf{error is SafetyException}?:only.error)
+            onResult(failure)
+            return@synchronized first.copy(results=first.results.map{if(it===only)failure else it},
+                infrastructureFailure=true,reason=failure.error)
+        }
+        onResult(final)
+        first.copy(results=first.results.map{if(it===only)final else it},stopped=!final.success,reason=final.error)
+    }
+
     private fun userWindow(packages:List<String>,hide:Boolean,canStart:()->Boolean,elapsed:()->Long,onResult:(BatchResult)->Unit,show:Boolean=false,
-        reviewed:Map<String,ReviewedReapply.Request> = emptyMap()):HideWindowOutcome = synchronized(writeLock) {
+        reviewed:Map<String,ReviewedReapply.Request> = emptyMap(),onReturn:((ReturnedHide)->Unit)?=null):HideWindowOutcome = synchronized(writeLock) {
         require(packages.isNotEmpty() && packages.size<=BatchWindow.MAX_TARGETS && packages.distinct()==packages)
         data class Scheduled(val operation:Verification,var phase:Int=1,var due:Long)
         val waiting=mutableListOf<Scheduled>()
@@ -323,13 +458,13 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
             if(!callbackFailed)try{onResult(result)}catch(_:Exception){callbackFailed=true;stopped=true;reason="작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요."}
         }
         fun failure(operation:Verification,error:Exception) {
-            try { publish(BatchResult.of(operation.before.identity.packageName,failed(operation,error))) }
-            catch(storage:JournalPersistenceException){storageFailed=true;publish(BatchResult(operation.before.identity.packageName,operation.pending,storage.message!!))}
+            try { publish(BatchResult.of(operation.before.identity.packageName,failed(operation,error,onReturn))) }
+            catch(storage:JournalPersistenceException){storageFailed=true;publish(BatchResult(operation.before.identity.packageName,operation.checkpoint,storage.message!!))}
         }
         while(cursor<packages.size || waiting.isNotEmpty()) {
             if(!stopped && cursor<packages.size && !canStart()){stopped=true;reason="화면을 떠나서 남은 앱은 바꾸지 않았어요. 이미 끝난 적용과 등록 기록은 그대로예요."}
             if(storageFailed){
-                waiting.toList().forEach{publish(BatchResult(it.operation.before.identity.packageName,it.operation.pending,JournalPersistenceException().message!!))}
+                waiting.toList().forEach{publish(BatchResult(it.operation.before.identity.packageName,it.operation.checkpoint,JournalPersistenceException().message!!))}
                 waiting.clear();break
             }
             val due=waiting.minByOrNull{it.due}
@@ -364,7 +499,7 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
             catch(error:Exception){
                 stopped=true;reason="작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요."
                 waiting.toList().forEach{
-                    if(storageFailed)publish(BatchResult(it.operation.before.identity.packageName,it.operation.pending,JournalPersistenceException().message!!))
+                    if(storageFailed)publish(BatchResult(it.operation.before.identity.packageName,it.operation.checkpoint,JournalPersistenceException().message!!))
                     else {it.operation.phase=FailureEvidence.Phase.WAIT;failure(it.operation,error)}
                 }
                 waiting.clear()

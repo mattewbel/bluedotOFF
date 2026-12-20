@@ -46,8 +46,8 @@ class WidgetCheckService:Service() {
          *  the watch has its own refresh, and a stopped watch keeps showing "감시 꺼짐" so its user opens the app to restart it. */
         fun eligible(c:Context)=Build.VERSION.SDK_INT>=34&&!BackgroundWatch.enabled(c)&&!WatchClient.available(c)&&WirelessControls(c).let{it.consent&&it.granted}&&
             c.getSharedPreferences("local-adb",0).getString("pairedGuid",null)!=null&&AdbHostIdentity(c).exists
-        /** False when Android refuses the start; the widget then only redraws. */
-        fun start(c:Context)=runCatching{c.startForegroundService(Intent(c,WidgetCheckService::class.java).putExtra("at",SystemClock.elapsedRealtime()));true}.getOrDefault(false)
+        /** False when Android refuses the start; the widget gives one brief notice. */
+        fun start(c:Context)=runCatching{c.startForegroundService(Intent(c,WidgetCheckService::class.java).putExtra("at",SystemClock.elapsedRealtime()))!=null}.getOrDefault(false)
         /** Home's read and journal update of the registered apps. A cancel stops between apps and returns false without
          *  saving the partial reads: the helper still ends in order, so the lease closes and turns wireless debugging off
          *  under its usual rules (an exception would leave it on; Codex follow-up 2026-11-06). */

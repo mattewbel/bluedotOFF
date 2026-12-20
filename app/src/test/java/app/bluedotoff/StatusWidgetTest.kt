@@ -70,20 +70,46 @@ class StatusWidgetTest {
     }
     @Test fun withoutTheWatchButWithAutomaticManagementTheRefreshChecksOverWirelessDebugging(){
         val v=render(state(false).copy(wireless=true))
-        assertEquals("2개 앱 숨김 유지",v.text(R.id.widget_title))
-        assertEquals(StatusWidget.time(context,1_000_000L),v.text(R.id.widget_status))
+        assertEquals("2개 앱 숨김",v.text(R.id.widget_title))
+        assertEquals("마지막 확인 · ${StatusWidget.time(context,1_000_000L)}",v.text(R.id.widget_status))
         assertTrue(v.shown(R.id.widget_refresh))
-        assertEquals("확인하고 필요한 앱 재적용",v.findViewById<View>(R.id.widget_refresh).contentDescription)
+        assertEquals("확인 및 재적용",v.findViewById<View>(R.id.widget_refresh).contentDescription)
         assertEquals("확인 중…",render(state(false).copy(wireless=true,refreshing=true)).text(R.id.widget_status))
         // Not eligible here (no automatic management, no pairing): the stored state never offers the refresh.
         assertFalse(state(false).wireless)
+    }
+    @Test fun wirelessWithoutARealCheckOffersRefreshEvenInOneLine(){
+        val s=state(false).copy(wireless=true,checkedAt=0)
+        for(height in listOf(48,90)){
+            val v=render(s,height)
+            assertEquals(if(height==48)"새로고침으로 확인" else "감시 꺼짐",v.text(R.id.widget_title))
+            if(height==90)assertEquals("새로고침으로 확인",v.text(R.id.widget_status))
+            assertTrue(v.shown(R.id.widget_refresh))
+        }
+        val checked=render(s.copy(checkedAt=1_000_000L),48)
+        assertEquals("마지막 확인 때 2개 숨김",checked.text(R.id.widget_title))
+        assertEquals("확인 중…",render(s.copy(refreshing=true),48).text(R.id.widget_title))
+        assertEquals("확인 필요",render(s.copy(unconfirmed=true),48).text(R.id.widget_title))
+        assertEquals("다시 적용할 앱 1개",render(s.copy(reapply=1),48).text(R.id.widget_title))
+        assertEquals("앱 1개 재적용 완료",render(s.copy(completed=1),48).text(R.id.widget_title))
+    }
+    @Test fun lastKnownCountsAndTimestampsAreTranslated(){
+        val config=android.content.res.Configuration(context.resources.configuration).apply{
+            setLocale(java.util.Locale.US)
+        }
+        val en=context.createConfigurationContext(config)
+        val s=state(false).copy(wireless=true)
+        fun at(height:Int)=StatusWidget.views(en,s,height).apply(en,FrameLayout(en))
+        assertEquals("2 apps hidden",at(90).text(R.id.widget_title))
+        assertEquals("Last checked · ${StatusWidget.time(en,s.checkedAt)}",at(90).text(R.id.widget_status))
+        assertEquals("Hidden at last check · 2",at(48).text(R.id.widget_title))
     }
     @Test fun watchingItSaysHowManyStayHiddenAndWhenTheyWereChecked(){
         val v=render(state(true))
         assertEquals("2개 앱 숨김 유지",v.text(R.id.widget_title))
         assertEquals("감시 중 · ${StatusWidget.time(context,1_000_000L)}",v.text(R.id.widget_status))
         assertTrue(v.shown(R.id.widget_refresh))
-        assertEquals("확인하고 필요한 앱 재적용",v.findViewById<View>(R.id.widget_refresh).contentDescription)
+        assertEquals("확인 및 재적용",v.findViewById<View>(R.id.widget_refresh).contentDescription)
         assertEquals("확인 중…",render(state(true).copy(refreshing=true)).text(R.id.widget_status))
     }
     @Test fun theWatchIsTheLiveConnectionNotAStoredFlag(){
@@ -189,7 +215,7 @@ class StatusWidgetTest {
     @Test @Config(qualifiers="en-rUS") fun completionIsTranslated(){
         assertEquals("Reapplied to 3 apps",render(state(true).copy(completed=3)).text(R.id.widget_title))
         assertEquals("Reapplied to 1 app",render(state(true).copy(completed=1)).text(R.id.widget_title))
-        assertEquals("Check and reapply to apps as needed",render(state(true)).findViewById<View>(R.id.widget_refresh).contentDescription)
+        assertEquals("Check and reapply",render(state(true)).findViewById<View>(R.id.widget_refresh).contentDescription)
     }
     private fun layout(s:StatusWidget.State,widthDp:Int,heightDp:Int):View{
         val density=context.resources.displayMetrics.density

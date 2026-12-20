@@ -137,6 +137,18 @@ class WatchEvidenceTest {
         assertFalse(external.contains("sensitive info"))
     }
 
+    @Test fun admissionAndPreviousPauseSurviveLaterConnectionAndUnrelatedBlock() {
+        WatchEvidence.blocked(context,"AUTO_RECOVERY_PAUSED",WatchRecoveryJob.Block(WatchRecoveryJob.Reason.HOUR,android.os.SystemClock.elapsedRealtime()+1000))
+        WatchEvidence.admitted(context,first,WatchEvidence.Origin.VISIT,false,false)
+        WatchEvidence.attached(context,first)
+        WatchEvidence.blocked(context,"WIFI_DISCONNECTED")
+        WatchEvidence.admitted(context,second,WatchEvidence.Origin.RECHECK,true,true)
+        val report=WatchEvidence.report(context)
+        assertTrue(report.contains("Recent automatic hold:") && report.contains("HOUR"))
+        assertTrue(report.contains("VISIT direct | auto slot charged=false"))
+        assertTrue(report.contains("RECHECK Shizuku | auto slot charged=true"))
+        assertFalse(report.contains(first) || report.contains(second))
+    }
     @Test fun automaticBlockKeepsLegacyTextAndNeverPrintsUnknownPersistedDetail() {
         WatchEvidence.blocked(context, "AUTO_RECOVERY_PAUSED")
         assertTrue(WatchEvidence.report(context).contains("AUTO_RECOVERY_PAUSED"))
@@ -152,5 +164,92 @@ class WatchEvidenceTest {
         WatchEvidence.blocked(context, "USB_OFF")
         assertTrue(WatchEvidence.report(context).contains("USB_OFF"))
         assertFalse(WatchEvidence.report(context).contains("Automatic start pause"))
+    }
+
+    @Test fun obsoleteEligibilityCannotDisplaceAGenuinePauseOrReturnThroughOldHistory() {
+        val prefs=context.getSharedPreferences("watch-evidence",0)
+        val expired=WatchRecoveryJob.Block(WatchRecoveryJob.Reason.INELIGIBLE)
+        WatchEvidence.blocked(context,"AUTO_RECOVERY_PAUSED",WatchRecoveryJob.Block(WatchRecoveryJob.Reason.DAY))
+        val before=prefs.all
+        WatchEvidence.blocked(context,"AUTO_RECOVERY_PAUSED",expired)
+        assertEquals(before,prefs.all)
+        val old=org.json.JSONArray(prefs.getString("pauses","[]"))
+        old.put(org.json.JSONObject().put("when",1234).put("reason","INELIGIBLE"))
+        prefs.edit().putString("gateReason","INELIGIBLE").putString("pauses",old.toString()).commit()
+        val report=WatchEvidence.report(context)
+        assertFalse(report,report.contains("INELIGIBLE") || report.contains("AUTO_RECOVERY_PAUSED"))
+        assertTrue(report,report.contains("Recent automatic hold:") && report.contains("DAY"))
+    }
+
+    @Test fun oldSamplesAndExactClockTimesAreNotSharedEvenWhenOtherReportsHaveMatchingEvents() {
+        val prefs=context.getSharedPreferences("watch-evidence",0)
+        val at=1_700_000_000_000L
+        val row=org.json.JSONObject().put("id",first).put("at",at).put("sampleAt",at)
+            .put("interactive",true).put("wifi",true).put("attached",true).put("linkedAt",at)
+        val saved=org.json.JSONArray().put(row).toString()
+        prefs.edit().putString("starts",saved).putString("exits",saved).commit()
+        WatchEvidence.blocked(context,"AUTO_RECOVERY_PAUSED",WatchRecoveryJob.Block(WatchRecoveryJob.Reason.HOUR))
+        WatchDiagnostics.record(context, WatchDiagnostics.Event.ATTACH_NEW)
+        WatchDiagnostics.watchWork(context,checked=3,rewritten=1)
+        val text=WatchDiagnostics.report(context)
+        assertTrue(text,text.contains("Binder linked") && text.contains("Helper exit:") && text.contains("HOUR"))
+        for (item in listOf("interactive=", "Wi-Fi=", "sampleAt", "times UTC", at.toString(),first))
+            assertFalse(text,text.contains(item))
+        assertFalse(text,Regex("""\d{4}-\d{2}-\d{2}T\d{2}:""").containsMatchIn(text))
+    }
+
+    @Test fun pauseHistoryIsBoundedAndRepeatedDecisionsCoalesce() {
+        val prefs=context.getSharedPreferences("watch-evidence",0)
+        for(reason in listOf("SPACING","DAY","HOUR","EPISODE","STORAGE")) repeat(2) {
+            WatchEvidence.blocked(context,"AUTO_RECOVERY_PAUSED",WatchRecoveryJob.Block(WatchRecoveryJob.Reason.valueOf(reason)))
+        }
+        val entries=org.json.JSONArray(prefs.getString("pauses","[]"))
+        assertEquals(4,entries.length())
+        assertEquals("DAY",entries.getJSONObject(0).getString("reason"))
+        assertEquals(prefs.getString("gateReason",null),entries.getJSONObject(3).getString("reason"))
+        assertEquals(prefs.getLong("gateAt",-1),entries.getJSONObject(3).getLong("when"))
+    }
+
+    @Test fun diagnosticAgesAreCoarseAndInvalidClocksRevealNoDates() {
+        val now=1_800_000_000_000L
+        assertEquals("unknown time",WatchDiagnostics.age(Long.MIN_VALUE,now))
+        assertEquals("unknown time",WatchDiagnostics.age(now+1,now))
+        assertEquals("under 1 min ago",WatchDiagnostics.age(now-59_999L,now))
+        assertEquals("1-4 min ago",WatchDiagnostics.age(now-60_000L,now))
+        assertEquals("at least 1 day ago",WatchDiagnostics.age(now-86_400_000L,now))
+    }
+
+    @Test fun delaysStillDistinguishEventsInTheSameAgeBucketWithoutGivingClockTimes() {
+        val at=1_700_000_000_000L
+        val start=org.json.JSONObject().put("id",first).put("at",at).put("attached",true)
+            .put("linkedAt",at+12_800).put("INITIAL_REPLY",at+13_500)
+            .put("FIRST_HEARTBEAT",at+61_050).put("TARGET_REPLY",at-1)
+        val exit=org.json.JSONObject().put("id",second).put("at",at+7_200_000)
+            .put("launch",first).put("died",true)
+        context.getSharedPreferences("watch-evidence",0).edit()
+            .putString("starts",org.json.JSONArray().put(start).toString())
+            .putString("exits",org.json.JSONArray().put(exit).toString()).commit()
+        val text=WatchEvidence.report(context)
+        assertTrue(text,text.contains("Binder linked +12 s") && text.contains("INITIAL_REPLY +13 s"))
+        assertTrue(text,text.contains("FIRST_HEARTBEAT +1 min") && text.contains("start #1 +120 min"))
+        assertFalse(text,text.contains("TARGET_REPLY +") || text.contains("2023-") || text.contains(at.toString()))
+        assertFalse(text,text.contains(first) || text.contains(second))
+    }
+
+    @Test fun obsoletePausesCannotEvictTheLastGenuineHoldDuringAnUpgrade() {
+        val prefs=context.getSharedPreferences("watch-evidence",0)
+        val entries=org.json.JSONArray()
+        for (reason in listOf("DAY","INELIGIBLE","INELIGIBLE","INELIGIBLE")) {
+            entries.put(org.json.JSONObject().put("when",1000L).put("reason",reason))
+        }
+        prefs.edit().putString("pauses",entries.toString()).commit()
+        WatchEvidence.blocked(context,"AUTO_RECOVERY_PAUSED",WatchRecoveryJob.Block(WatchRecoveryJob.Reason.HOUR))
+        val after=org.json.JSONArray(prefs.getString("pauses","[]"))
+        assertEquals(2,after.length())
+        assertEquals("DAY",after.getJSONObject(0).getString("reason"))
+        assertEquals("HOUR",after.getJSONObject(1).getString("reason"))
+        val report=WatchEvidence.report(context)
+        assertTrue(report,report.contains("DAY") && report.contains("HOUR"))
+        assertFalse(report,report.contains("INELIGIBLE"))
     }
 }

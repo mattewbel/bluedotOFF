@@ -3,6 +3,9 @@ import android.app.Application
 
 import androidx.test.core.app.ApplicationProvider
 import android.content.Context
+import app.bluedotoff.core.Entry
+import app.bluedotoff.core.Identity
+import app.bluedotoff.core.TargetState
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -21,13 +24,62 @@ class WatchDiagnosticsTest {
         context.getSharedPreferences("ui-state", Context.MODE_PRIVATE).edit().remove("watchRunning").commit()
     }
 
-    @Test fun ringKeepsOnlyTenWhitelistedEventsAndEnglishTimestamps() {
+    private fun entry(name:String,state:TargetState=TargetState.APPLIED)=Entry(
+        Identity(name,0,10001,listOf("private.signer"),1,1,1),"private label",256,true,state,1,"private firmware","private boot",true,
+        error="private error",settlingVerified=true)
+
+    @Test fun holdsAreAnonymousAndNormalEntriesStayQuiet() {
+        val normal=entry("private.package")
+        WatchDiagnostics.openHolds(context,listOf(normal,normal.copy(enabled=false),normal.copy(managementExcluded=true)),emptySet())
+        WatchDiagnostics.watchHolds(context,mapOf("stillHidden" to 7,"private.reason" to 9))
+        assertFalse(WatchDiagnostics.report(context).contains("App-open holds"))
+        assertFalse(WatchDiagnostics.report(context).contains("Watch skips"))
+        WatchDiagnostics.openHolds(context,listOf(normal.copy(state=TargetState.UNSUPPORTED_STATE),
+            normal.copy(state=TargetState.FAILED_ROLLBACK),normal.copy(restoreRequested=true),normal),emptySet())
+        val prefs=context.getSharedPreferences("watch-diagnostics",0)
+        val stored=prefs.getString("last_open_holds",null)!!
+        assertFalse(stored.contains("private"))
+        val report=WatchDiagnostics.report(context)
+        assertTrue(report.contains("permissionState=1"))
+        assertTrue(report.contains("locked=1"))
+        assertTrue(report.contains("restore=1"))
+        assertFalse(report.contains("private"))
+        WatchDiagnostics.openHolds(context,listOf(normal),setOf(normal.identity.packageName))
+        assertTrue(WatchDiagnostics.report(context).contains("pending=1"))
+    }
+
+    @Test fun latestNonemptyIsAgeLabeledAndCountsAreBounded() {
+        WatchDiagnostics.watchHolds(context,mapOf("otherPermissionState" to Int.MAX_VALUE,"permission" to -2,"private.reason" to 3))
+        WatchDiagnostics.watchHolds(context,emptyMap())
+        val prefs=context.getSharedPreferences("watch-diagnostics",0)
+        val row=org.json.JSONObject(prefs.getString("last_watch_holds",null)!!)
+        assertTrue(row.keys().asSequence().toSet()==setOf("at","otherPermissionState"))
+        assertTrue(row.getInt("otherPermissionState")==9999)
+        row.put("at",1L)
+        prefs.edit().putString("last_watch_holds",row.toString()).commit()
+        val report=WatchDiagnostics.report(context)
+        assertTrue(report.contains("last nonempty observation, at least 1 day ago"))
+        assertFalse(report.contains("private.reason"))
+    }
+
+    @Test fun corruptHoldDataNeverLeaksText() {
+        val prefs=context.getSharedPreferences("watch-diagnostics",0)
+        prefs.edit().putString("last_watch_holds","""{"at":"private.time","otherPermissionState":"private.value","private.key":42}""")
+            .putString("last_open_holds","private.invalid").commit()
+        val report=WatchDiagnostics.report(context)
+        assertFalse(report.contains("private."))
+        WatchDiagnostics.watchHolds(context,mapOf("permission" to 1))
+        assertTrue(WatchDiagnostics.report(context).contains("permission=1"))
+    }
+
+    @Test fun ringKeepsOnlyTenWhitelistedEventsWithApproximateAges() {
         repeat(12) { WatchDiagnostics.record(context, WatchDiagnostics.Event.USB_OFF) }
 
         val text = WatchDiagnostics.report(context)
         assertTrue(text.contains("latest 10 events"))
         assertTrue(text.contains("USB debugging reported off"))
-        assertTrue(text.contains("T"))
+        assertTrue(text.contains("approximate ages"))
+        assertTrue(text.lines().count { it.contains("ago  USB debugging reported off") }==10)
         assertFalse(text.contains("latest 12 events"))
         assertFalse(text.contains("package"))
     }
@@ -38,7 +90,7 @@ class WatchDiagnosticsTest {
 
         val text = WatchDiagnostics.report(context)
         assertTrue(text.contains("37 apps read; 4 successful writes"))
-        assertTrue(text.contains("New helper connection confirmed"))
+        assertTrue(text.contains("New helper Binder linked"))
         assertTrue(text.contains("latest 10 events"))
     }
 

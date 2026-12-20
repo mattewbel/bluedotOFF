@@ -53,8 +53,12 @@ object PcStart {
     /** Choosing (or leaving) PC start also ends Shizuku mode (Gemini review: a PC choice made during the switch back to the standalone connection). */
     fun choose(c:Context,on:Boolean){
         val changed=chosen(c)!=on||ShizukuStart.chosen(c)
+        val carry=if(changed && !on)app.bluedotoff.RestartRecoveryJob.leavingShizuku(c) else null
         check(prefs(c).edit().putBoolean("pcStart",on).putBoolean("shizukuStart",false).commit())
-        if(changed)app.bluedotoff.WatchRecoveryJob.cancel(c)
+        if(changed){
+            app.bluedotoff.WatchRecoveryJob.cancel(c)
+            app.bluedotoff.RestartRecoveryJob.directModeSelected(c,carry)
+        }
     }
     fun mac(c:Context)=prefs(c).getBoolean("pcMac",false)
     fun setMac(c:Context,on:Boolean){prefs(c).edit().putBoolean("pcMac",on).apply()}

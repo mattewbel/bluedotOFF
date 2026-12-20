@@ -28,33 +28,71 @@ class RestartRecoveryJob:JobService() {
          * Never invent a helper-death episode, reset budgets or replace a pending recovery. */
         internal fun packageReplaced(c:Context)=runCatching {
             if(WatchRecoveryJob.mode(c)==null || !eligible(c) || WatchClient.available(c))return@runCatching
+            val generation=BootFollowUp.generation(c)
             val update=UpdateRecheck.key(c)
             if(update!=null&&UpdateRecheck.pending(c,update))return@runCatching
             if(update!=null)UpdateRecheck.noteReplacement(c,update)
-            val submitted=schedule(c,resetTries=false,update=update,onlyIfMissing=true)
+            val submitted=schedule(c,resetTries=false,update=update,onlyIfMissing=true,expectedGeneration=generation)
             if(!submitted.getOrDefault(false))UpdateRecheck.forgetReplacement(c,update)
             submitted.getOrThrow()
         }
+        // A switch to Shizuku has a READY callback. Direct mode has no equivalent.
+        // Carry only usable ordinary work from a selected automatic mode, never a
+        // delayed quota handoff, old boot token, disabled session, or manual PC start.
+        internal fun leavingShizuku(c:Context):Long?=runCatching{
+            val generation=BootFollowUp.generation(c)
+            generation.takeIf { WatchRecoveryJob.mode(c)=="shizuku" && eligible(c) && usablePending(c) }
+        }.getOrNull()
+
+        internal fun directModeSelected(c:Context,previous:Long?){
+            if(previous==null)return
+            runCatching {
+                // Exactly one cancellation, for this switch. A second revocation wins.
+                val next=previous+1
+                if(BootFollowUp.generation(c)==next && WatchRecoveryJob.mode(c)=="wireless" &&
+                    eligible(c) && !WatchClient.available(c)) {
+                    check(schedule(c,resetTries=false,expectedGeneration=next).getOrThrow())
+                }
+            }.onFailure{WatchLog.event("state","restartRecovery modeHandoffFailed")}
+        }
+
+        internal const val GENERATION="requestGeneration"
+
+        // Sharing a job and starting it have the same identity test. Age only limits the late scan.
+        internal fun accepts(c:Context, extras:android.os.PersistableBundle?):Boolean {
+            if((extras?.getLong(GENERATION,0L)?:0L)!=BootFollowUp.generation(c))return false
+            val update=extras?.getString(UpdateRecheck.KEY)
+            // A completed late scan retires only its ticket. An independently tagged
+            // current update in the same generation still owns ordinary recovery.
+            if(update!=null)return update==UpdateRecheck.key(c)
+            if(extras?.containsKey("recoveryBoot")!=true)return true
+            val t=BootFollowUp.active(c,fresh=false)?:return false
+            return extras.getString("recoveryBoot")==t.boot && extras.getLong("recoveryStart",-1)==t.start
+        }
+        internal fun usablePending(c:Context):Boolean {
+            val job=c.getSystemService(JobScheduler::class.java).getPendingJob(ID)?:return false
+            return accepts(c,job.extras)
+        }
         // Serialize the pending-job check with every in-process submission of this ID.
-        @Synchronized fun schedule(c:Context,resetTries:Boolean=true,update:String?=null,onlyIfMissing:Boolean=false)=runCatching{
+        @Synchronized internal fun schedule(c:Context,resetTries:Boolean=true,update:String?=null,
+                onlyIfMissing:Boolean=false,requiredTicket:BootFollowUp.Ticket?=null,
+                expectedGeneration:Long?=null)=runCatching{
             val scheduler=c.getSystemService(JobScheduler::class.java)
-            // A sticky READY callback must not preempt a pending or running current update.
-            // Do not take the UpdateRecheck monitor from this lock (deliver holds it).
-            if(!onlyIfMissing && !resetTries && update==null){
-                val old=scheduler.getPendingJob(ID)?.extras?.getString(UpdateRecheck.KEY)
-                if(old!=null && old==UpdateRecheck.key(c))return@runCatching true
-            }
-            if(onlyIfMissing){
-                val pending=scheduler.getPendingJob(ID)
-                val old=pending?.extras?.getString(UpdateRecheck.KEY)
-                // An older update job cannot recover the new installation. Keep unrelated jobs intact.
-                if(pending!=null && (old==null || update==null || old==update))return@runCatching true
-            }
+            // Never enter the UpdateRecheck monitor here (deliver holds it). A fresh request
+            // may replace a revoked generation, but a usable pending/running job owns the work.
+            val generation=BootFollowUp.generation(c)
+            if(expectedGeneration!=null && (generation!=expectedGeneration || !eligible(c)))return@runCatching false
+            if(update!=null && update!=UpdateRecheck.key(c))return@runCatching false
+            if(requiredTicket!=null && requiredTicket!=BootFollowUp.active(c))return@runCatching false
+            if((!resetTries||onlyIfMissing) && usablePending(c))return@runCatching true
             if(resetTries)c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit().putInt("restartRecoveryTries",0).apply()
             val ticket=BootFollowUp.active(c)
+            if(requiredTicket!=null && requiredTicket!=ticket)return@runCatching false
+            if(generation!=BootFollowUp.generation(c))return@runCatching false
             fun job(expedited:Boolean)=JobInfo.Builder(ID,ComponentName(c,RestartRecoveryJob::class.java)).apply{
                 if(!app.bluedotoff.adb.ShizukuStart.chosen(c))setRequiredNetwork(wifi)
-                if(ticket!=null||update!=null)setExtras(android.os.PersistableBundle().apply{
+                setExtras(android.os.PersistableBundle().apply{
+                    putLong(GENERATION,generation)
                     if(ticket!=null){
                         putString("recoveryBoot",ticket.boot)
                         putLong("recoveryStart",ticket.start)
@@ -98,16 +136,12 @@ class RestartRecoveryJob:JobService() {
             return false
         }
         val update=params.extras?.getString(UpdateRecheck.KEY)
-        if(update!=null && update!=UpdateRecheck.key(c))return false
+        if(!accepts(c,params.extras))return false
+        val generation=BootFollowUp.generation(c)
+        if(generation!=(params.extras?.getLong(GENERATION,0L)?:0L))return false
         // A recovery ended by a turned-off setting leaves the next one all its tries too (Codex review).
         if(!eligible(c)){c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit().putInt("restartRecoveryTries",0).apply();return false}
         val ticket=BootFollowUp.active(c)
-        val extras=params.extras
-        if(extras?.containsKey("recoveryBoot")==true){
-            // Wi-Fi may arrive hours later. Expiry suppresses the extra scan, not ordinary recovery.
-            val scheduled=BootFollowUp.active(c,fresh=false)?:return false
-            if(extras.getString("recoveryBoot")!=scheduled.boot||extras.getLong("recoveryStart")!=scheduled.start)return false
-        }
         if (!ForegroundState.active) RestartProgressNotification.show(this, params)
         val stop=java.util.concurrent.atomic.AtomicBoolean().also{runs+=it;current=it}
         Thread{
@@ -118,9 +152,10 @@ class RestartRecoveryJob:JobService() {
             var waitUntil:Long?=null
             val retry=yielded.get()||runCatching{recover(c,{ block -> waitUntil=block.untilElapsed }){
                 if(ticket!=null&&ForegroundState.active)yielded.set(true)
-                !stop.get()&&!yielded.get()&&(ticket==null||BootFollowUp.active(c,fresh=false)==ticket)
+                !stop.get()&&!yielded.get()&&generation==BootFollowUp.generation(c)&&(ticket==null||BootFollowUp.active(c,fresh=false)==ticket)
             }}.onFailure{if(!stop.get()&&!yielded.get())WatchLog.event("state","restartRecovery failure="+it.javaClass.simpleName)}
                 .getOrDefault(true)
+            if(generation!=BootFollowUp.generation(c))return@Thread
             val prefs=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
             // A stopped run or a moment without Wi-Fi is not a failed try; Shizuku mode needs no Wi-Fi, so every run counts there
             // (Gemini review: an uncounted Shizuku run would retry forever). Shizuku starting later schedules a fresh run.
@@ -133,7 +168,7 @@ class RestartRecoveryJob:JobService() {
             val related=update ?: if(!stop.get())UpdateRecheck.sharedReplacement(c) else null
             val paused=related!=null && retry && until!=null
             if(related!=null && retry && until!=null && !stop.get()){
-                when(UpdateRecheck.defer(c,related,until){stop.get()}){
+                when(UpdateRecheck.defer(c,related,until){stop.get()||generation!=BootFollowUp.generation(c)}){
                     UpdateRecheck.Result.WAITING -> {
                         WatchLog.event("state","restartRecovery updateRecheckPending")
                         return@Thread
@@ -146,6 +181,7 @@ class RestartRecoveryJob:JobService() {
                     UpdateRecheck.Result.DONE -> Unit
                 }
             }
+            if(generation!=BootFollowUp.generation(c))return@Thread
             val counted=if(paused)false else if(ticket!=null)!stop.get()&&!deferred else
                 countsAsTry(stop.get(),app.bluedotoff.adb.ShizukuStart.chosen(c),WifiConnection.connected(c))
             val tries=prefs.getInt("restartRecoveryTries",0)+if(counted)1 else 0
@@ -164,7 +200,7 @@ class RestartRecoveryJob:JobService() {
                 runCatching{WatchLog.event("state","restartRecovery finishFailed=${error.javaClass.simpleName}")}
             } finally {
                 runs.remove(stop)
-                if(!stop.get())jobFinished(params,again)
+                if(!stop.get())jobFinished(params,again && generation==BootFollowUp.generation(c))
             }
         }.start()
         return true
@@ -187,7 +223,7 @@ class RestartRecoveryJob:JobService() {
         while(runs.size>1&&canStart()&&android.os.SystemClock.elapsedRealtime()<othersUntil)Thread.sleep(200)
         if(!canStart()||runs.size>1)return true
         var blocked:WatchRecoveryJob.Block?=null
-        if(!WatchClient.ensureStarted(c,afterRestart=true,onBlocked={blocked=it},stillWanted=canStart)){
+        if(!WatchClient.ensureStarted(c,afterRestart=true,origin=WatchEvidence.Origin.RESTART,onBlocked={blocked=it},stillWanted=canStart)){
             // An owner can attach during admission. A later batch failure is never a quota wait.
             blocked?.let{onBlocked?.invoke(it)}
             return true

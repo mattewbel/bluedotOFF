@@ -62,6 +62,30 @@ class HomeOverviewTest {
         val bad=HomeOverview(base.copy(journalProblem=true))
         assertNull(bad.summary);assertEquals(0,bad.confirmed);assertEquals("복원 기록을 확인하지 못했어요",bad.headline)
     }
+    @Test fun noLiveCountWhenOnlyNonAppliedTargetsWereNotRead() {
+        val returned=all.first().copy(state=TargetState.NEEDS_REAPPLY_POLICY)
+        val empty=HomeOverview(base.copy(entries=listOf(returned),freshPackages=emptySet()))
+        assertFalse(empty.current)
+        assertEquals("마지막 확인 때 0개 숨김",empty.summary)
+        val partial=HomeOverview(base.copy(entries=listOf(returned,all.last()),freshPackages=setOf("demo.216")))
+        assertFalse(partial.current)
+        assertEquals("마지막 확인 때 1개 숨김",partial.summary)
+    }
+    @Test fun lastAllRequiresCompleteSavedResultsAndNoFailure(){
+        val offline=base.copy(connected=false,freshPackages=emptySet())
+        assertEquals("지난번엔 모두 숨겨졌어요",HomeOverview(offline).headline)
+        assertEquals("등록 앱 216개",HomeOverview(offline).summary)
+        val checking=HomeOverview(base.copy(rechecking=true))
+        assertEquals("확인 중",checking.headline)
+        assertEquals("마지막 확인 때 216개 숨김",checking.summary)
+        assertEquals("지난번엔 모두 숨겨졌어요",HomeOverview(base.copy(freshPackages=setOf("demo.1"))).headline)
+        for(m in listOf(offline.copy(busy=true),offline.copy(lastCheckFailed=true),
+            offline.copy(readRetryInterrupted=true),
+            offline.copy(entries=all.dropLast(1)+all.last().copy(settlingVerified=false)))){
+            assertNotEquals("지난번엔 모두 숨겨졌어요",HomeOverview(m).headline)
+        }
+        assertEquals("모두 숨겨졌어요",HomeOverview(base).headline)
+    }
     @Test fun oneNoticePerActualUpgradeSurvivesRecreationAndKeepsWatchOff(){
         val app=RuntimeEnvironment.getApplication()
         val p=app.getSharedPreferences("ui-state",Context.MODE_PRIVATE)

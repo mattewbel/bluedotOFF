@@ -15,6 +15,4 @@
         <TextView android:id="@+id/widget_status" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="2dp"
             android:maxLines="1" android:ellipsize="end" android:textColor="@color/widget_muted" android:textSize="13sp" />
     </LinearLayout>
-    <ImageView android:id="@+id/widget_refresh" android:layout_width="48dp" android:layout_height="48dp" android:padding="13dp"
-        android:src="@drawable/widget_refresh" android:visibility="gone" />
 </LinearLayout>

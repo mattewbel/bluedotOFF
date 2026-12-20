@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="54dp" android:height="48dp" android:viewportWidth="54" android:viewportHeight="48">
+    <!-- Paws on the sill, asymmetric ears, three forehead stripes. -->
+    <path android:fillColor="@color/widget_sun" android:pathData="M27,2 A22,22 0,1 0,27,46 A22,22 0,1 0,27,2" />
+    <path android:fillColor="#24232B" android:pathData="M8,26 Q7,18 10,9 Q11,5 15,8 L22,13 Q28,11 33,13 L41,8 Q44,6 45,10 Q47,16 46,25 Q48,32 41,36 Q27,42 14,37 Q6,34 8,26" />
+    <path android:fillColor="#FFA698" android:pathData="M12,18 L12.8,11 Q16,12 18,15 Q14,16 12,18 M36,15 Q39,12 42,11 L43,18 Q40,16 36,15" />
+    <path android:fillColor="#383740" android:pathData="M20,13 Q22,12 24,12 Q24,21 20,13 M25,12 Q27,11.5 29,12 Q27,23 25,12 M30,12 Q32,12 34,13 Q32,20 30,12" />
+    <path android:strokeColor="#FFF6EA" android:strokeWidth="1.55" android:strokeLineCap="round"
+        android:pathData="M14.5,25 Q18,21 21,25 M33,25 Q36,21 39.5,25 M23,29 Q25,31.5 27,28.8 Q29,31.5 31,29" />
+    <path android:fillColor="#FFB8A2" android:pathData="M25,26.5 Q27,25.5 29,26.5 Q27,30 25,26.5 M12,28 a3,1.4 0,1 0,6,0 a3,1.4 0,1 0,-6,0 M36,28 a3,1.4 0,1 0,6,0 a3,1.4 0,1 0,-6,0" />
+    <path android:strokeColor="#24232B" android:strokeWidth="1.35" android:strokeLineCap="round"
+        android:pathData="M11,28 L3,26 M11,31 L4,32 M43,28 L51,26 M43,31 L50,32" />
+    <path android:strokeColor="#211F28" android:strokeWidth="1.5" android:fillColor="#FFF9E9"
+        android:pathData="M13,38 C13,31 25,31 25,38 Q25,42 19,42 Q13,42 13,38 M29,38 C29,31 41,31 41,38 Q41,42 35,42 Q29,42 29,38" />
+    <path android:strokeColor="#786E68" android:strokeWidth="1" android:strokeLineCap="round"
+        android:pathData="M17.5,41 L17.5,39 M21,41 L21,39 M33,41 L33,39 M36.5,41 L36.5,39" />
+</vector>

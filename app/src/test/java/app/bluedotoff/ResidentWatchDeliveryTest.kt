@@ -39,6 +39,9 @@ class ResidentWatchDeliveryTest {
         fun call(source:AttributionSource,authority:String,method:String,arg:String?,extras:Bundle):Bundle {
             calls+=method
             check(!offline) { "Fixture: provider temporarily unavailable" }
+            if(extras.getBoolean("initialContact"))return Bundle().apply {
+                putInt("uid",uid);putBoolean("enabled",true);putBoolean("syncTargets",true)
+            }
             accepted+=extras.getStringArrayList("packages").orEmpty()
             return Bundle().apply { putInt("uid",uid);putBoolean("enabled",true);putString("targets",targetList);if(checked)putLongArray("checkedRevisions",extras.getLongArray("revisions")) }
         }
@@ -59,7 +62,7 @@ class ResidentWatchDeliveryTest {
         invoke("configureReply",arrayOf(JSONArray::class.java,Long::class.javaPrimitiveType!!),list(restored),revision)
         assertEquals(mapOf(retained to 10500),field("targets").get(null))
     }
-    @Test fun bothMissedWindowsAreReplayedOnTheNextHeartbeatUntilTheCheckIsAcknowledged() {
+    private fun installedEndpoint(): Endpoint {
         val app=ApplicationProvider.getApplicationContext<Application>()
         val pm=app.packageManager
         val membership=pm.getPackageInfo(app.packageName,PackageManager.GET_SIGNING_CERTIFICATES)
@@ -88,7 +91,32 @@ class ResidentWatchDeliveryTest {
         val list=JSONArray().put(JSONObject().put("package",target).put("uid",targetUid)).toString()
         val endpoint=Endpoint(appUid,list)
         field("am").set(null,Manager(Holder(endpoint)))
-        field("targets").set(null,mapOf(target to targetUid))
+        return endpoint
+    }
+    @Test fun initialContactRequestsStateImmediatelyWithoutClearingAnExistingMap() {
+        val endpoint=installedEndpoint()
+        endpoint.offline=false
+        val initial=mapOf("test.previous.app" to 10500)
+        field("targets").set(null,initial)
+        field("authenticated").setBoolean(null,false)
+        (field("targetReported").get(null) as java.util.concurrent.atomic.AtomicBoolean).set(false)
+        val worker=field("callbacks").get(null) as ExecutorService
+        val release=java.util.concurrent.CountDownLatch(1)
+        worker.submit { release.await(6,TimeUnit.SECONDS) }
+        try {
+            invoke("initialContact",emptyArray())
+            assertEquals(listOf("attach"),endpoint.calls)
+            assertTrue(field("authenticated").getBoolean(null))
+            assertEquals(initial,field("targets").get(null))
+        } finally { release.countDown() }
+        worker.submit {}.get(6,TimeUnit.SECONDS)
+        assertEquals(listOf("attach","state"),endpoint.calls)
+        assertEquals(mapOf("test.mapped.app" to 10550),field("targets").get(null))
+    }
+    @Test fun bothMissedWindowsAreReplayedOnTheNextHeartbeatUntilTheCheckIsAcknowledged() {
+        val endpoint=installedEndpoint()
+        val target="test.mapped.app"
+        field("targets").set(null,mapOf(target to 10550))
         val worker=field("callbacks").get(null) as ExecutorService
         fun tick(ms:Long) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))

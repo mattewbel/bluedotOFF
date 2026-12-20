@@ -117,12 +117,13 @@ class WatchRecoveryJobTest {
             recipients.toList().forEach { it.binderDied() }
         }
     }
-    private fun attach(peer: Peer) {
+    private fun attach(peer: Peer, singleton: Boolean = false) {
         val profile = JSONObject().put("pid", 100).put("uid", 2000).put("selinux", "u:r:shell:s0")
             .put("abiVerified", true).put("historyAbiVerified", true).put("indicatorAbiVerified", true)
             .put("fingerprint", Build.FINGERPRINT).put("oneUi", "90000").put("profileId", "fixture")
             .put("watchProtocol", 1).put("watchId", peer.id)
             .put("appUpdatedAt", c.packageManager.getPackageInfo(c.packageName, 0).lastUpdateTime)
+        if (singleton) profile.put("ownerLock","abstract-v1").put("startAttempt",peer.id)
         assertTrue(WatchClient.attach(c, peer, profile, c.applicationInfo.sourceDir, BuildConfig.VERSION_CODE.toLong()))
     }
     private fun death(id: String = "owner"): Peer = Peer(id).also { attach(it); it.die() }
@@ -598,5 +599,154 @@ class WatchRecoveryJobTest {
         assertNull(job())
         assertEquals(1, recovery.getString("starts", "")!!.split(',').size)
         assertEquals(0, Settings.Global.getInt(c.contentResolver, "adb_wifi_enabled", 0))
+    }
+
+    private fun fresh()=Peer(java.util.UUID.randomUUID().toString())
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun freshRecheckRestoresMissingBootWithoutWaitingForPeriodic()=delivery(true,false)
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun periodicAloneResumesMissingBoot()=delivery(false,false)
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun expiredBootIsNeverRecreated()=delivery(true,true)
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun latePeriodicCheckDoesNotReplaceTheResumedBootJob()=delivery(true,false,true)
+    @Test fun mixedHourDayAndUnconfirmedHourWaitForLatestLimit() {
+        advance(26*3600_000L)
+        val now=SystemClock.elapsedRealtime()
+        val peer=fresh()
+        attach(peer, singleton = true)
+        peer.die()
+        val starts=listOf(1410,600,120,40,20,5).map { now-it*60_000L }
+        recovery.edit().putString("historyBoot",BootSession.current(c)).putString("starts",starts.joinToString(","))
+            .putString("safetyStarts",starts.last().toString()).commit()
+        assertFalse(WatchRecoveryJob.recover(c,episode().token){true})
+        val job=requireNotNull(scheduler.getPendingJob(WatchRecheck.ID))
+        assertEquals(55*60_000L,job.minLatencyMillis)
+        assertEquals(WatchRecoveryJob.Reason.UNCONFIRMED_HOUR,WatchRecoveryJob.automaticBlock(c,false)?.reason)
+        advance(55*60_000L-1)
+        assertFalse(WatchRecoveryJob.canAutomaticStart(c))
+        advance(1)
+        assertTrue(WatchRecoveryJob.canAutomaticStart(c))
+        assertEquals(starts.joinToString(","),recovery.getString("starts",""))
+    }
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun stopDuringAttachDoesNotResumeBoot()=delivery(true,false,stop=true)
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun disabledReapplyDuringAttachDoesNotResumeBoot()=delivery(true,false,disable=true)
+
+    private fun delivery(once:Boolean,expired:Boolean,delay:Boolean=false,stop:Boolean=false,disable:Boolean=false) {
+        // The Robolectric clock starts over between cases, production singleton fields do not.
+        WatchClient::class.java.getDeclaredField("lastStart").apply{isAccessible=true}.setLong(WatchClient,0L)
+        val grace=WatchSafetyNetJob::class.java.getDeclaredField("coldDeadline").apply{isAccessible=true}
+        grace.setLong(null,0L)
+        WatchSafetyNetJob::class.java.getDeclaredField("scheduledToken").apply{isAccessible=true}.set(null,null)
+        installShizuku()
+        ShizukuStart.choose(c,true)
+        ChangingShizuku.ready=true
+        Settings.Global.putInt(c.contentResolver,"wifi_on",0)
+        Settings.Global.putInt(c.contentResolver,"adb_wifi_enabled",0)
+        assertFalse(WifiConnection.connected(c))
+        assertEquals(ShizukuStart.State.READY,ShizukuStart.state(c))
+        ChangingShizuku.binds.set(0)
+        ChangingShizuku.unbinds.set(0)
+        val stopped=java.util.concurrent.atomic.AtomicBoolean()
+        val live=java.util.concurrent.atomic.AtomicReference(fresh())
+        attach(live.get(), singleton = true)
+        val starter=object:Binder(){
+            override fun onTransact(code:Int,data:Parcel,reply:Parcel?,flags:Int):Boolean{
+                val peer=fresh()
+                attach(peer, singleton = true)
+                if(stop) stopped.set(true)
+                if(disable) c.getSharedPreferences("ui-state",0).edit().putBoolean("autoReapply",false).commit()
+                live.set(peer)
+                reply!!.writeInt(0)
+                return true
+            }
+        }
+        ChangingShizuku.onBind={it.onServiceConnected(ComponentName(c.packageName,"FixtureStarter"),starter)}
+
+        val prefs=c.getSharedPreferences("restart-follow-up",0)
+        prefs.edit().clear().putLong("start",SystemClock.elapsedRealtime()).putString("boot",BootSession.current(c)).putString("mode","shizuku").commit()
+        c.getSharedPreferences("ui-state",0).edit().putBoolean("autoReapply",true).commit()
+        val ticket=requireNotNull(BootFollowUp.active(c))
+        assertTrue(RestartRecoveryJob.eligible(c))
+        assertNull(scheduler.getPendingJob(RestartRecoveryJob.ID))
+        val arm=requireNotNull(WatchSafetyNetJob.arm(c))
+        live.get().die()
+        val episode=episode().token
+        advance(if(expired)46*60000L else 31*60000L)
+        assertFalse(WatchRecoveryJob.recover(c,episode){true})
+        assertNull(WatchRecoveryJob.episode(c))
+        val pending=requireNotNull(scheduler.getPendingJob(WatchRecheck.ID))
+        val key=requireNotNull(pending.extras.getString("once"))
+        if(once)assertTrue(WatchRecheck.claim(c,key))
+        val work=FutureTask {WatchSafetyNetJob.check(c,arm.token,if(once)key else null){!stopped.get()}}
+        val th=Thread(work)
+        th.start()
+        try{
+            val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(6)
+            while(th.isAlive && grace.getLong(null)==0L && System.nanoTime()<deadline) Thread.sleep(10)
+            assertTrue("grace",grace.getLong(null)>0)
+            advance(WatchSafetyNetJob.CONTACT_GRACE+10)
+            work.get(8,TimeUnit.SECONDS)
+            assertTrue(WatchClient.available(c))
+            assertEquals(1,ChangingShizuku.binds.get())
+            assertFalse(WatchRecheck.current(c,key))
+            assertTrue(WatchSafetyNetJob.wanted(c,arm.token))
+            if(!expired)assertEquals(ticket,BootFollowUp.active(c)) else assertNull(BootFollowUp.active(c))
+            if(stop || disable) {
+                assertNull(scheduler.getPendingJob(RestartRecoveryJob.ID))
+                assertFalse(prefs.getBoolean("resumed",false))
+                return
+            }
+            assertEquals(!expired,scheduler.getPendingJob(RestartRecoveryJob.ID)!=null)
+            assertEquals(!expired,prefs.getBoolean("resumed",false))
+            if(once) {
+                val scheduled=scheduler.getPendingJob(RestartRecoveryJob.ID)
+                assertTrue(WatchRecoveryJob.charged(c,key))
+                if(!expired) {
+                    assertEquals(ticket.boot,scheduled!!.extras.getString("recoveryBoot"))
+                    assertEquals(ticket.start,scheduled.extras.getLong("recoveryStart"))
+                }
+                if(delay) {
+                    advance(15*60_000L)
+                    assertNull(BootFollowUp.active(c))
+                }
+                WatchSafetyNetJob.check(c,arm.token){true}
+                assertEquals(scheduled,scheduler.getPendingJob(RestartRecoveryJob.ID))
+                assertEquals(!expired,scheduler.getPendingJob(RestartRecoveryJob.ID)!=null)
+                assertEquals(!expired,prefs.getBoolean("resumed",false))
+                assertEquals(1,ChangingShizuku.binds.get())
+            }
+        }finally{
+            if(!work.isDone)th.interrupt()
+            th.join(1_000)
+            ChangingShizuku.onBind=null
+            c.getSharedPreferences("ui-state",0).edit().remove("autoReapply").commit()
+            prefs.edit().clear().commit()
+        }
+    }
+    @Test @Config(shadows = [ChangingShizuku::class], instrumentedPackages = ["rikka.shizuku"])
+    fun staleSafetyTokenNeitherReportsPauseNorConsumesSlot() {
+        installShizuku()
+        ShizukuStart.choose(c,true)
+        ChangingShizuku.ready=true
+        ChangingShizuku.binds.set(0)
+        WatchClient::class.java.getDeclaredField("lastStart").apply{isAccessible=true}.setLong(WatchClient,0L)
+        WatchSafetyNetJob.attached(c)
+        val old=requireNotNull(WatchSafetyNetJob.arm(c))
+        WatchSafetyNetJob.cancel(c)
+        WatchSafetyNetJob.attached(c)
+        assertNotEquals(old.token,WatchSafetyNetJob.arm(c)?.token)
+        advance(120_000L)
+        WatchSafetyNetJob::class.java.getDeclaredField("coldDeadline").apply{isAccessible=true}.setLong(null,SystemClock.uptimeMillis()-1L)
+        c.getSharedPreferences("watch-evidence",0).edit().clear().commit()
+        val work=FutureTask { WatchClient.ensureStarted(c,afterRestart=true,safetyToken=old.token,origin=WatchEvidence.Origin.PERIODIC) }
+        Thread(work).start()
+        assertFalse(work.get(8,TimeUnit.SECONDS))
+        val report=WatchEvidence.report(c)
+        assertFalse(report,report.contains("AUTO_RECOVERY_PAUSED") || report.contains("INELIGIBLE"))
+        assertEquals(0,ChangingShizuku.binds.get())
+        assertFalse(recovery.contains("starts"))
     }
 }

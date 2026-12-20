@@ -20,6 +20,23 @@ for variant,suffix,expected in [('localDebug','','3b3b208f92d3d437acf30c333d9a7b
     assert int(manifest.attrib[android+'versionCode'])==result['versionCode']
     assert {e.attrib[android+'name'] for e in manifest.findall('uses-permission')}==permissions
     application=manifest.find('application');assert application.attrib[android+'allowBackup']=='false'
+    # The installed app and its launcher must carry the official name, in both variants.
+    assert manifest.attrib['package']=='app.bluedotoff'
+    label=application.attrib[android+'label']
+    assert label=='bluedotOFF',f'Unexpected app label in {kind}'
+    launchers=[e for e in application if e.tag in ('activity','activity-alias')
+        and any(c.get(android+'name')=='android.intent.category.LAUNCHER' for c in e.iter('category'))]
+    expected_aliases={'app.bluedotoff.RegularLauncher':('true','@mipmap/ic_launcher'), 'app.bluedotoff.ChristmasLauncher':('false','@mipmap/ic_launcher_christmas')}
+    assert len(launchers)==2 and {e.get(android+'name') for e in launchers}==set(expected_aliases)
+    for e in launchers:
+        assert e.tag=='activity-alias' and e.get(android+'targetActivity')=='app.bluedotoff.MainActivity'
+        assert e.get(android+'label',label)==label and e.get(android+'exported')=='true'
+        assert (e.get(android+'enabled'),e.get(android+'icon'))==expected_aliases[e.get(android+'name')]
+    assert next(e for e in application.findall('receiver') if e.get(android+'name')=='app.bluedotoff.HolidayIconReceiver').get(android+'exported')=='false'
+    badging=subprocess.run([str(tools/'aapt2.exe'),'dump','badging',str(apk)],capture_output=True,check=True).stdout.decode('utf-8')
+    assert "application-label:'bluedotOFF'" in badging.splitlines()
+    assert all(line.endswith(":'bluedotOFF'") for line in badging.splitlines() if line.startswith("application-label-"))
+    result['appLabel']=label
     services={s.attrib[android+'name']:s for s in application.findall('service')}
     assert set(services)=={'app.bluedotoff.adb.PairingLifetimeService','app.bluedotoff.adb.WirelessReleaseJob','app.bluedotoff.UpdateCheckJob','app.bluedotoff.RestartRecoveryJob','app.bluedotoff.WatchRecoveryJob','app.bluedotoff.WatchSafetyNetJob','app.bluedotoff.WidgetCheckService'}
     # Widget refresh without the watch: not exported (only the app's own widget tap starts it), short foreground service.

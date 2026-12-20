@@ -1,6 +1,5 @@
 package app.bluedotoff
 
-import android.app.job.JobScheduler
 import android.content.Context
 import android.os.SystemClock
 import app.bluedotoff.core.*
@@ -23,7 +22,7 @@ internal object BootFollowUp {
         val mode=WatchRecoveryJob.mode(c)?:return
         val p=prefs(c)
         if(p.getString("boot",null)==boot)return
-        check(p.edit().clear().putString("boot",boot).putString("mode",mode).putLong("start",SystemClock.elapsedRealtime()).commit())
+        check(p.edit().clear().putLong("generation",generation(c)).putString("boot",boot).putString("mode",mode).putLong("start",SystemClock.elapsedRealtime()).commit())
     }
     @Synchronized fun active(c:Context,fresh:Boolean=true):Ticket? {
         val p=prefs(c)
@@ -33,21 +32,30 @@ internal object BootFollowUp {
         val mode=p.getString("mode",null)?:return null
         return Ticket(boot,mode,start).takeIf{boot==BootSession.current(c)&&mode==WatchRecoveryJob.mode(c)}
     }
+    // A choice outlives process death. Completing one boot scan must not invalidate unrelated work.
+    fun generation(c:Context)=prefs(c).getLong("generation",0)
     @Synchronized fun cancel(c:Context,ticket:Ticket?=null) {
         val p=prefs(c)
         if(ticket!=null&&(p.getString("boot",null)!=ticket.boot||p.getLong("start",-1)!=ticket.start))return
-        if(p.contains("start"))p.edit().remove("start").apply()
+        if(ticket==null)p.edit().remove("start").putLong("generation",generation(c)+1).apply()
+        else if(p.contains("start"))p.edit().remove("start").apply()
     }
     /** If Android lost the restart job with the app process, reconnect it to this boot at most once. */
     fun resumeMissing(c:Context,wanted:()->Boolean) {
         val ticket=active(c)?:return
         if(!wanted()||!RestartRecoveryJob.eligible(c)||ForegroundState.active||BatchRuntime.state.value.busy)return
-        if(c.getSystemService(JobScheduler::class.java).getPendingJob(RestartRecoveryJob.ID)!=null)return
-        val p=prefs(c)
-        if(p.getBoolean("resumed",false)||!wanted()||ticket!=active(c))return
-        if(p.edit().putBoolean("resumed",true).commit() &&
-            !RestartRecoveryJob.schedule(c,resetTries=false).getOrDefault(false) && ticket==active(c))
-            p.edit().remove("resumed").apply()
+        // Serialize periodic and one-off completions with boot, update and READY submissions.
+        // Keep schedule's lock order (RestartRecoveryJob then BootFollowUp).
+        synchronized(RestartRecoveryJob) {
+            if(RestartRecoveryJob.usablePending(c))return
+            if(!wanted() || ForegroundState.active || BatchRuntime.state.value.busy)return
+            synchronized(this) {
+                val p=prefs(c)
+                if(p.getBoolean("resumed",false) || ticket!=active(c) || !RestartRecoveryJob.eligible(c))return
+                if(RestartRecoveryJob.schedule(c,resetTries=false,onlyIfMissing=true,requiredTicket=ticket).getOrDefault(false))
+                    p.edit().putBoolean("resumed",true).commit()
+            }
+        }
     }
     fun waitUntil(ticket:Ticket,offset:Long,wanted:()->Boolean):Boolean {
         while(wanted()) {

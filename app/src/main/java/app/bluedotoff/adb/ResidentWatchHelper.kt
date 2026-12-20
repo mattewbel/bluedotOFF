@@ -44,6 +44,8 @@ object ResidentWatchHelper {
     private fun exit(reason:WatchExitReason,code:Int=0) {
         try { WatchExitReport.send(exitReport,reason) } finally { System.exit(code) }
     }
+    private val targetReported=java.util.concurrent.atomic.AtomicBoolean()
+    private val heartbeatReported=java.util.concurrent.atomic.AtomicBoolean()
     private val contactRetry=java.util.concurrent.atomic.AtomicBoolean()
     private var permissionListener:Any?=null
     private fun pm()=context.packageManager
@@ -125,7 +127,7 @@ object ResidentWatchHelper {
         if(targetVersion==versionAtRequest)configure(list)
     }
     /** External provider starts/reconnects the ordinary app process without opening an Activity. Token is always removed. */
-    private fun deliver(method:String,packet:Map<String,Long> = emptyMap(),monitor:Boolean=false,initial:Boolean=false):WatchReceipt {
+    private fun deliver(method:String,packet:Map<String,Long> = emptyMap(),monitor:Boolean=false,initial:Boolean=false,periodic:Boolean=false):WatchReceipt {
         if(stopping)return WatchReceipt()
         val versionAtRequest=targetVersion
         if (monitor) {
@@ -147,7 +149,11 @@ object ResidentWatchHelper {
                     if(contactRetry.compareAndSet(false,true)){
                         check(main.postDelayed({
                             contactRetry.set(false)
-                            if(!stopping)send("state")
+                            if(!stopping){
+                                if(initial)callbackQueue.enqueue(false) {
+                                    if(!stopping)try { initialContact() } catch(_:Exception){ monitorInstallOrExit() }
+                                } else send("state")
+                            }
                         },1_250L)){"Watch contact retry unavailable"}
                     }
                 }else if(!response.getBoolean("draining")){stopping=true;main.post{exit(WatchExitReason.CONTACT_REFUSED)}}
@@ -155,18 +161,29 @@ object ResidentWatchHelper {
             }
             synchronized(operationLock) { authenticated=true }
             response.getBinder(WatchExitReport.EXTRA)?.let { exitReport=it }
-            configureReply(JSONArray(response.getString("targets")?:"[]"),versionAtRequest)
+            if(initial&&response.getBoolean("syncTargets")){
+                WatchExitReport.phase(exitReport,WatchPhase.INITIAL_REPLY)
+                // The caller queues a fresh state packet after releasing this provider.
+                return WatchReceipt()
+            }
+            configureReply(JSONArray(requireNotNull(response.getString("targets"))),versionAtRequest)
+            if(targetReported.compareAndSet(false,true))WatchExitReport.phase(exitReport,WatchPhase.TARGET_REPLY)
+            if(periodic&&heartbeatReported.compareAndSet(false,true))WatchExitReport.phase(exitReport,WatchPhase.FIRST_HEARTBEAT)
             return WatchReceipt(response.getLongArray("checkedRevisions") ?: longArrayOf(),
                 response.getLongArray("failedRevisions") ?: longArrayOf())
         }finally{
             am.javaClass.getMethod("removeContentProviderExternalAsUser",String::class.java,IBinder::class.java,Int::class.javaPrimitiveType).apply{isAccessible=true}.invoke(am,WatchProtocol.AUTHORITY,token,0)
         }
     }
+    private fun initialContact() {
+        deliver("attach",initial=true)
+        if(authenticated&&!stopping&&!targetReported.get())send("state")
+    }
     private fun send(method:String,packages:Set<String> = emptySet()) = enqueueDelivery(method,packages,false)
     private fun enqueueDelivery(method:String,packages:Set<String>,periodic:Boolean){
         callbackQueue.enqueue(periodic) {
             val packet=delivery.offer(packages,targets.keys)
-            try { delivery.acknowledge(packet,deliver(method,packet,monitor=true)) }
+            try { delivery.acknowledge(packet,deliver(method,packet,monitor=true,periodic=periodic)) }
             catch(_:Exception){monitorInstallOrExit()}
         }
     }
@@ -311,7 +328,7 @@ object ResidentWatchHelper {
         proof.put("permissionEvents",permissionChanges())
         server.attachInterface(null,WatchProtocol.DESCRIPTOR)
         // An orphan whose initial handshake fails must not remain privileged indefinitely.
-        phase("CLIENT_HANDSHAKE");deliver("attach",initial=true)
+        phase("CLIENT_HANDSHAKE");initialContact()
         val health=object:Runnable{override fun run(){if(stopping)return;if(monitorInstallOrExit())enqueueDelivery("state",emptySet(),periodic=true);main.postDelayed(this,60_000)}}
         main.postDelayed(health,60_000)
         phase("RUNNING")

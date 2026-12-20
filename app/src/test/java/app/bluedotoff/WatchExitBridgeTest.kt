@@ -99,6 +99,93 @@ class WatchExitBridgeTest {
             .apply { isAccessible = true }.invoke(WatchClient, context, peer)
     }
 
+    private fun packet(peer: Peer) = failedBundle(attempt).apply {
+        putBinder("helper", peer)
+        putString("profile", profile(previous).toString())
+        putBoolean("initialContact", true)
+    }
+
+    @Test fun initialReplyDoesNotWaitForJournalAndNeverPretendsItReturnedEmptyTargets() {
+        val peer = Peer()
+        val provider = provider()
+        val extras = packet(peer)
+        val lock = requireNotNull(JournalStore::class.java.getDeclaredField("lock").apply { isAccessible = true }.get(null))
+        val task = java.util.concurrent.FutureTask {
+            var response: Bundle? = null
+            asShell { response = provider.call("attach", null, extras) }
+            requireNotNull(response)
+        }
+        val reply = synchronized(lock) {
+            Thread(task).start()
+            task.get(5,java.util.concurrent.TimeUnit.SECONDS)
+        }
+        assertTrue(reply.getBoolean("enabled") && reply.getBoolean("syncTargets"))
+        assertFalse(reply.containsKey("targets"))
+        assertFalse(context.getSharedPreferences("ui-state",0).getString("watchId",null)==previous)
+        val endpoint = requireNotNull(reply.getBinder(WatchExitReport.EXTRA))
+        WatchExitReport.phase(endpoint, app.bluedotoff.adb.WatchPhase.INITIAL_REPLY)
+        val linked = WatchEvidence.report(context)
+        assertTrue(linked.contains("Binder linked"))
+        assertFalse(linked.contains("INITIAL_REPLY"))
+        asShell {
+            WatchExitReport.phase(endpoint, app.bluedotoff.adb.WatchPhase.INITIAL_REPLY)
+            extras.remove("initialContact")
+            val sync = provider.call("state", null, extras)
+            assertTrue(sync.getBoolean("enabled"))
+            assertEquals("[]",sync.getString("targets"))
+            assertFalse(WatchEvidence.report(context).contains("TARGET_REPLY"))
+            WatchExitReport.phase(endpoint, app.bluedotoff.adb.WatchPhase.TARGET_REPLY)
+            WatchExitReport.phase(endpoint, app.bluedotoff.adb.WatchPhase.FIRST_HEARTBEAT)
+        }
+        assertEquals(previous,context.getSharedPreferences("ui-state",0).getString("watchId",null))
+        die(peer)
+        val report=WatchEvidence.report(context)
+        assertTrue(report.contains("INITIAL_REPLY") && report.contains("TARGET_REPLY") && report.contains("FIRST_HEARTBEAT"))
+        assertTrue(report.contains("active Binder died"))
+        assertFalse(report.contains(previous) || report.contains(attempt))
+    }
+
+    @Test fun optOutBetweenHandshakeAndStatePreventsSync() {
+        val provider=provider()
+        val extras=packet(Peer())
+        asShell {
+            assertTrue(provider.call("attach",null,extras).getBoolean("syncTargets"))
+            BackgroundWatch.set(context,false)
+            extras.remove("initialContact")
+            assertFalse(provider.call("state",null,extras).getBoolean("enabled"))
+        }
+        assertFalse(WatchClient.available(context))
+        assertFalse(WatchEvidence.report(context).contains("TARGET_REPLY"))
+    }
+
+    @Test fun invalidInitialPacketCannotConsumeAnEvent() {
+        val provider=provider()
+        val extras=packet(Peer()).apply {
+            putStringArrayList("packages", arrayListOf("test.app"))
+            putLongArray("revisions", longArrayOf(10L))
+        }
+        asShell { assertTrue(runCatching { provider.call("attach",null,extras) }.isFailure) }
+        assertFalse(WatchClient.available(context))
+    }
+
+    @Test fun corruptJournalAfterInitialReplyKeepsSyncPendingForTheNextContact() {
+        val provider=provider()
+        val extras=packet(Peer())
+        val journal=java.io.File(context.noBackupFilesDir,"original-bit-journal.json")
+        check(!journal.exists())
+        asShell {
+            assertTrue(provider.call("attach",null,extras).getBoolean("syncTargets"))
+            extras.remove("initialContact")
+            journal.writeText("bad")
+            try {
+                assertTrue(runCatching { provider.call("state",null,extras) }.isFailure)
+                assertTrue(WatchClient.available(context))
+                assertFalse(WatchEvidence.report(context).contains("TARGET_REPLY"))
+            } finally { check(journal.delete()) }
+            assertTrue(provider.call("state",null,extras).getBoolean("enabled"))
+        }
+    }
+
     @Test fun providerRequiresShellCallerAndMalformedFailureCannotAddEvidence() {
         val p = provider()
         try {

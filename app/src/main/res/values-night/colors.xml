@@ -2,4 +2,19 @@
     <color name="widget_background">#1A2238</color>
     <color name="widget_text">#E6E8F0</color>
     <color name="widget_muted">#A9AFC2</color>
+    <color name="widget_status_surface">#172337</color>
+    <color name="widget_signal_bg">#283F64</color>
+    <color name="widget_signal_ink">#ADCFFF</color>
+    <color name="widget_alert_bg">#594027</color>
+    <color name="widget_alert_ink">#FFD18A</color>
+    <color name="widget_muted_bg">#303B50</color>
+    <color name="widget_muted_ink">#C9D1DE</color>
+    <color name="widget_water">#124965</color>
+    <color name="widget_paper">#11283D</color>
+    <color name="widget_honey">#66431A</color>
+    <color name="widget_cream">#2B241F</color>
+    <color name="widget_sun">#F2B94F</color>
+    <color name="widget_sea_line">#183551</color>
+    <color name="widget_whale">#D2EFFF</color>
+    <color name="widget_wave">#246583</color>
 </resources>

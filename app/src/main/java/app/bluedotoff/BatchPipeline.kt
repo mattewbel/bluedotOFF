@@ -17,10 +17,20 @@ internal object BatchPipeline {
     fun run(app:Context,targets:List<String>,groupMap:Map<String,List<String>>,hide:Boolean,show:Boolean,auto:Boolean,beforeUninstall:Boolean,
         reapplying:Set<String>,autoSource:ReapplySource,canStart:()->Boolean,background:Boolean,report:(BatchProgress)->Unit,
         expectedInstalls:Map<String,Identity> = emptyMap(), connectedHelpers:BatchHelpers?=null, assumeOn:Map<String,Int> = emptyMap(), lockedRestore:LockedRestore.Request?=null,
-        pinned:Map<String,Entry> = emptyMap()):BatchOutcome {
+        pinned:Map<String,Entry> = emptyMap(), imported:Map<String,Snapshot> = emptyMap(),
+        onOpen:Map<String,OpenRecheck> = emptyMap(), reconnectRetry:(()->Boolean)?=null,heldLinkOnly:Boolean=false):BatchOutcome {
+        require(!heldLinkOnly || auto && !background && hide && !show && !beforeUninstall &&
+            autoSource==ReapplySource.APP_OPEN && reconnectRetry==null && targets.none { it in groupMap } &&
+            targets.toSet()==pinned.keys+onOpen.keys && expectedInstalls.keys==targets.toSet())
+        require(heldLinkOnly || onOpen.isEmpty() || pinned.isEmpty())
+        require(reconnectRetry==null || (auto && hide && !show && !beforeUninstall && !background &&
+            autoSource==ReapplySource.APP_OPEN && pinned.isEmpty() && imported.isEmpty() && lockedRestore==null))
+        require(onOpen.isEmpty() || (auto && autoSource==ReapplySource.APP_OPEN && !background && hide && !show &&
+            !beforeUninstall && onOpen.keys.all { it in targets && it !in groupMap }))
+        require(imported.isEmpty() || (hide && !show && !auto && !beforeUninstall && assumeOn.isEmpty() &&
+            imported.keys==targets.toSet() && targets.none{it in groupMap}))
         require(lockedRestore==null || (!hide&&!show&&!auto&&!beforeUninstall&&targets==listOf(lockedRestore.entry.identity.packageName)&&targets.none{it in groupMap}))
         val journal=JournalStore(app)
-        val selection=if(auto) AutomaticReapply(expectedInstalls,pinned) else null
         val runtimePrefs=app.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
         val results=mutableListOf<BatchResult>()
         val observed=linkedMapOf<String,Snapshot>()
@@ -28,6 +38,7 @@ internal object BatchPipeline {
         val runner=TargetBatch.Runner()
         val history=ReapplyHistoryStore(app)
         val timing=if(background&&auto&&hide&&!show&&autoSource==ReapplySource.RESTART) RestartTiming() else null
+        val selection=if(auto) AutomaticReapply(expectedInstalls,pinned,backgroundRestart=timing!=null,onOpen=onOpen) else null
         var pipelineStopped=false
         var interruptedByException=false
         var unsupportedFirmware=false
@@ -65,7 +76,7 @@ internal object BatchPipeline {
                         return@work
                     }
                     // An app that is already off is registered too (as in 1.3.5): Android can turn it back on at a restart (Fold7, 2026-11-29).
-                    val engine=SafetyEngine(active,journal,System::currentTimeMillis,{BootSession.current(app)},automaticReapply=selection,assumeOn=assumeOn,observe={phase,snapshot,wrote->
+                    val engine=SafetyEngine(active,journal,System::currentTimeMillis,{BootSession.current(app)},automaticReapply=selection,assumeOn=assumeOn,imported=imported,observe={phase,snapshot,wrote->
                         active.recordVerification(phase,snapshot,wrote);if(wrote)rewrote+=snapshot.identity.packageName
                         if(phase=="settled_1500ms")observed[snapshot.identity.packageName]=snapshot
                     })
@@ -86,7 +97,7 @@ internal object BatchPipeline {
                                 report(BatchProgress(cursor,targets.size,BatchPhase.CHECKING))
                             }
                         if(!delivered){interruptedByException=true;pipelineStopped=true}
-                    } else if(targets.size>1) {
+                    } else if(targets.size>1 || (reconnectRetry!=null && onOpen.isEmpty())) {
                         val completedBefore=results.size
                         var completed=0
                         val chunk=targets.drop(cursor).takeWhile{it !in groupMap}.take(BatchWindow.MAX_TARGETS)
@@ -96,6 +107,8 @@ internal object BatchPipeline {
                             completed++;report(BatchProgress(completedBefore+completed,targets.size,BatchPhase.CHECKING))
                         }
                         val window=when{
+                            reconnectRetry!=null && onOpen.isEmpty() && cursor+chunk.size==targets.size && results.all{it.success}->
+                                engine.reconnectHideWindow(chunk,canStart,reconnectRetry,android.os.SystemClock::elapsedRealtime,onResult)
                             hide->engine.userHideWindow(chunk,canStart=canStart,elapsed=android.os.SystemClock::elapsedRealtime,onResult=onResult)
                             show->engine.userShowWindow(chunk,canStart=canStart,elapsed=android.os.SystemClock::elapsedRealtime,onResult=onResult)
                             else->engine.userRestoreWindow(chunk,canStart=canStart,elapsed=android.os.SystemClock::elapsedRealtime,onResult=onResult)
@@ -127,7 +140,8 @@ internal object BatchPipeline {
         }
         try {
             if(connectedHelpers!=null)process(connectedHelpers)
-            else WirelessWork.runBatch(app,!background,onCleanup={if(it.isNotBlank())warning=it},hold=!background,background=background) { session ->
+            else WirelessWork.runBatch(app,!background && !heldLinkOnly,onCleanup={if(it.isNotBlank())warning=it},
+                hold=!background,background=background,stillWanted=if(heldLinkOnly)canStart else ({true})) { session ->
                 process(BatchHelpers { work -> session.run(work) })
             }
         }catch(e:Exception){interruptedByException=true;failure=e.message?:"현재 상태를 확인하지 못했어요."}

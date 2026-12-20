@@ -60,15 +60,19 @@ class HomeReapplySheetTest {
 
     @Test fun sharedGroupIsSelectedAsOneAndExcludedRowsAreNotApplied() {
         compose.runOnIdle { state.value = ReapplyReviewState(rows = listOf(group, restore, blocked), loading = false, generation = 1) }
-        compose.onNode(isToggleable() and hasText("복원 앱")).performScrollTo().performClick()
+        compose.onNode(isToggleable() and hasText("복원 앱")).performScrollTo().assertIsOff()
+        compose.onNode(isToggleable() and hasText("복원 요청 외 모두 선택")).performScrollTo().performClick().performClick()
+        compose.onNode(isToggleable() and hasText("복원 앱")).assertIsOff()
         compose.onNodeWithText("설치 정보 확인 필요").performScrollTo().assertExists()
         compose.onNodeWithText("2개 선택 · 다음").performClick()
+        compose.onNodeWithText("이번에 적용할 수 없는 앱 1개").assertExists()
         compose.onNodeWithText("2개 재적용").performClick()
         compose.runOnIdle { assertEquals(setOf("group.a", "group.b"), applied) }
     }
 
     @Test fun restoreRequestRequiresExplicitAcknowledgement() {
         compose.runOnIdle { state.value = ReapplyReviewState(rows = listOf(restore), loading = false, generation = 1) }
+        compose.onNode(isToggleable() and hasText("복원 앱")).performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText("1개 선택 · 다음").performClick()
         compose.onNodeWithText("1개 재적용").assertIsNotEnabled()
         compose.onNode(isToggleable() and hasText("복원 요청을 취소하고 다시 숨기는 데 동의해요")).performScrollTo().performClick()
@@ -76,8 +80,17 @@ class HomeReapplySheetTest {
         compose.runOnIdle { assertEquals(setOf("restore"), applied) }
     }
 
+    @Test fun changedRowsWithoutGenerationNeverReuseIndicesOrConfirmation() {
+        compose.runOnIdle { state.value=ReapplyReviewState(rows=listOf(blocked,group),loading=false,generation=7) }
+        compose.onNodeWithText("2개 선택 · 다음").performClick()
+        compose.runOnIdle { state.value=state.value.copy(rows=listOf(restore)) }
+        compose.onNode(isToggleable() and hasText("복원 앱")).assertIsOff()
+        compose.onNodeWithText("0개 선택 · 다음").assertIsNotEnabled()
+        compose.runOnIdle { assertNull(applied) }
+    }
     @Test fun loadingAndNewGenerationDiscardOldConfirmation() {
         compose.runOnIdle { state.value = ReapplyReviewState(rows = listOf(restore), loading = false, generation = 1) }
+        compose.onNode(isToggleable() and hasText("복원 앱")).performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText("1개 선택 · 다음").performClick()
         compose.onNode(isToggleable() and hasText("복원 요청을 취소하고 다시 숨기는 데 동의해요")).performScrollTo().performClick()
         compose.runOnIdle { state.value = state.value.copy(loading = true) }

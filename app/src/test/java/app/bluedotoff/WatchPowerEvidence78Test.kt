@@ -9,7 +9,6 @@ import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -55,7 +54,8 @@ class WatchPowerEvidence78Test {
         WatchPowerEvidence.died(context)
         val report=WatchPowerEvidence.report(context)
         assertTrue(report.contains("power save yes, device idle no, background restricted yes, battery-optimization exempt yes"))
-        assertTrue(report.contains("1970-01-01T00:00:01Z: low memory"))
+        assertTrue(report.contains(WatchDiagnostics.age(1000)+": low memory"))
+        assertFalse(report.contains("1970-"))
         for(secret in listOf(context.packageName,"sensitive example","native crash","ANR"))assertFalse(report.contains(secret))
     }
 
@@ -70,9 +70,9 @@ class WatchPowerEvidence78Test {
 
         assertEquals(frozen, prefs.getString("disconnect", null))
         val text = WatchPowerEvidence.report(context)
-        assertTrue(text.contains("Latest confirmed authenticated contact at"))
-        assertTrue(text.contains("Contact before latest observed disconnect at"))
-        assertTrue(text.contains("sampled at"))
+        assertTrue(text.contains("Latest confirmed authenticated contact,"))
+        assertTrue(text.contains("Contact before latest observed disconnect,"))
+        assertTrue(text.contains("sampled "))
     }
 
     @Test fun busySamplerPreservesInFlightResultAndNextAvailableContactCanSample() {
@@ -88,9 +88,9 @@ class WatchPowerEvidence78Test {
         WatchPowerEvidence.died(context)
         prefs.edit().putString("current","{\"contactAt\":1000}").commit()
         val text=WatchPowerEvidence.report(context)
-        assertTrue(text.contains("Last saved authenticated contact checkpoint (may lag) at 1970-01-01T00:00:01Z"))
-        assertFalse(text.contains("Latest confirmed authenticated contact at 1970-01-01T00:00:01Z"))
-        assertTrue(text.contains("Last authenticated helper disconnect observed at"))
+        assertTrue(text.contains("Last saved authenticated contact checkpoint (may lag), "+WatchDiagnostics.age(1000)))
+        assertFalse(text.contains("Latest confirmed authenticated contact,"))
+        assertTrue(text.contains("Last authenticated helper disconnect observed "))
     }
 
     @Test fun delayedOlderSampleCannotOverwriteNewerSameSessionSample() {
@@ -101,22 +101,28 @@ class WatchPowerEvidence78Test {
         WatchPowerEvidence.accept(context, delayed, sample(100, "old"))
 
         val text = WatchPowerEvidence.report(context)
-        assertTrue(text.contains("sampled at 1970-01-01T00:00:00.300Z: power save new"))
-        assertFalse(text.contains("sampled at 1970-01-01T00:00:00.100Z"))
+        assertTrue(text.contains("sampled "+WatchDiagnostics.age(300)+": power save new"))
+        assertFalse(text.contains("power save old"))
     }
 
     @Test fun unchangedPowerStillAdvancesExactContactTimeWithoutAnotherSample() {
         val first = WatchPowerEvidence.reserveContact()!!
         WatchPowerEvidence.accept(context, first, sample(100, "same"))
-        val before = WatchPowerEvidence.report(context).lines().first { it.startsWith("Latest confirmed authenticated contact") }
+        // The wall clock and the simulated elapsed clock advance independently.
         ShadowSystemClock.advanceBy(2, TimeUnit.SECONDS)
+        val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(1)
+        while (System.currentTimeMillis()==first.contactAt && System.nanoTime()<deadline) Thread.sleep(1)
+        val before=System.currentTimeMillis()
+        assertTrue(before>first.contactAt)
         assertNull(WatchPowerEvidence.reserveContact())
+        val latest=System.currentTimeMillis()
 
         val text = WatchPowerEvidence.report(context)
-        assertTrue(text.contains("Latest confirmed authenticated contact at"))
-        val after = text.lines().first { it.startsWith("Latest confirmed authenticated contact") }
-        assertNotEquals(before, after)
-        assertTrue(text.contains("sampled at 1970-01-01T00:00:00.100Z: power save same"))
+        assertTrue(text.contains("Latest confirmed authenticated contact,"))
+        WatchPowerEvidence.died(context)
+        val after=org.json.JSONObject(prefs.getString("disconnect",null)!!).getLong("contactAt")
+        assertTrue(after in before..latest)
+        assertTrue(text.contains("sampled "+WatchDiagnostics.age(100)+": power save same"))
     }
 
     @Test fun newSessionWithoutContactDoesNotReusePreviousOwnersSnapshot() {
@@ -127,7 +133,7 @@ class WatchPowerEvidence78Test {
 
         val text = WatchPowerEvidence.report(context)
         assertTrue(text.contains("Latest confirmed authenticated contact: unknown"))
-        assertFalse(text.contains("Latest confirmed authenticated contact at "))
+        assertFalse(text.contains("Latest confirmed authenticated contact, "))
     }
 
     @Test fun unknownAndPrivacySafeExitReporting() {
@@ -151,7 +157,7 @@ class WatchPowerEvidence78Test {
         WatchPowerEvidence.died(context)
         WatchPowerEvidence.accept(context, ticket, sample(100, "stale"))
         val text = WatchPowerEvidence.report(context)
-        assertTrue(text.contains("Contact before latest observed disconnect at"))
+        assertTrue(text.contains("Contact before latest observed disconnect,"))
         assertTrue(text.contains("power state: unknown (no sample in this session)"))
         assertFalse(text.contains("unknown at unknown"))
         assertFalse(text.contains("stale"))
@@ -161,7 +167,7 @@ class WatchPowerEvidence78Test {
         WatchPowerEvidence.reserveContact()!!
         WatchPowerEvidence.died(context)
         val text = WatchPowerEvidence.report(context)
-        assertTrue(text.contains("Contact before latest observed disconnect at"))
+        assertTrue(text.contains("Contact before latest observed disconnect,"))
         assertTrue(text.contains("power state: unknown (no sample in this session)"))
         assertFalse(text.contains("Contact before latest observed disconnect: unknown"))
     }

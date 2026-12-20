@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SetupFlowTest {
+    @Test fun watchNotificationsAreOptionalWithoutWirelessSetup(){
+        for(shizuku in listOf(false,true)){
+            val f=SetupFacts(pcStart=true,shizuku=shizuku,notificationResolved=false,wifiConnected=false,wireless=false)
+            val p=SetupFlow.presentation(f)
+            assertEquals(SetupStage.NOTIFICATION_PERMISSION,p.stage)
+            assertEquals(SetupAction.NOTIFICATIONS,p.action)
+            assertEquals("감시가 멈추면 알려드릴까요?",p.title)
+            assertEquals("알림을 허용하지 않아도 연결할 수 있어요.",p.body)
+            assertEquals(2,p.progress)
+            assertTrue(SetupProgress.steps(f)[1].current)
+            val done=f.copy(notificationResolved=true)
+            assertEquals(SetupStage.DEVELOPER_OPTIONS_OFF,SetupFlow.stage(done.copy(developer=false)))
+            assertEquals(if(shizuku)SetupStage.SHIZUKU_START else SetupStage.PC_START,SetupFlow.stage(done))
+            assertEquals(SetupStage.VERIFYING,SetupFlow.stage(done.copy(pcHelper=true)))
+            assertEquals(SetupStage.APPLICATION_SCOPE,SetupFlow.stage(done.copy(pcHelper=true,verified=true,applicationScopeResolved=false)))
+            assertTrue(SetupProgress.steps(done)[1].complete)
+        }
+        val wifi=SetupFlow.presentation(SetupFacts(notificationResolved=false))
+        assertTrue(wifi.body.contains("페어링 코드")&&wifi.body.contains("분할 화면"))
+    }
     @Test fun optionalBatteryChoiceOnlyExtendsUsbSetupAfterManagement(){
         val f=SetupFacts(paired=true,verified=true,managementChoiceResolved=false,batteryChoiceRequired=true,batteryChoiceResolved=false,applicationScopeResolved=false,finalCheckResolved=false)
         assertEquals(SetupStage.AUTOMATIC_MANAGEMENT,stage(f))

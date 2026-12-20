@@ -23,6 +23,8 @@ import androidx.lifecycle.LifecycleOwner
 import app.bluedotoff.core.ApplicationScope
 import kotlinx.coroutines.delay
 
+internal val ApplicationScope.listLabel get() = if(this==ApplicationScope.NORMAL)"일반 앱" else "시스템 앱 포함"
+
 /** Presentation shared by native onboarding and Compose settings; no reads or writes. */
 object ScopeDialogs {
     fun steps(activity:ComponentActivity,steps:List<app.bluedotoff.core.SetupStepStatus>):AutoCloseable =
@@ -47,16 +49,16 @@ object ScopeDialogs {
         show(activity,tint){close->
             var level by rememberSaveable{mutableIntStateOf(ApplicationScope.fromStoredLevel(initial.level).level)}
             val scope=ApplicationScope.fromLevel(level)
-            ScopePanel(if(firstSetup)"어떤 앱을 보여줄까요?" else "적용 범위",if(firstSetup)"이 범위로 계속" else "다음",close,{close();onChosen(scope)}){
-                Copy(if(firstSetup)"목록에 보일 앱만 정해요. 숨길 앱은 직접 고를 수 있어요." else "원하는 적용 범위를 선택하세요.")
+            ScopePanel("어떤 앱을 보여줄까요?",if(firstSetup)"이 범위로 계속" else "다음",close,{close();onChosen(scope)}){
+                Copy("목록에 보일 앱만 정해요. 숨길 앱은 직접 고를 수 있어요.")
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()){
                     ApplicationScope.choices.forEachIndexed{index,item->
                         SegmentedButton(selected=level==item.level,onClick={level=item.level},
-                            shape=SegmentedButtonDefaults.itemShape(index,2),icon={}){Copy(item.title)}
+                            shape=SegmentedButtonDefaults.itemShape(index,2),icon={}){Copy(item.listLabel)}
                     }
                 }
                 ScopeDetail(scope)
-                Copy(if(firstSetup)"처음이라면 일반 적용을 추천해요. 나중에 설정에서 바꿀 수 있어요." else "선택한 앱에만 적용해요. 나중에 설정에서 바꿀 수 있어요.",small=true)
+                if(firstSetup)Copy("처음이라면 일반 앱을 추천해요. 나중에 설정에서 바꿀 수 있어요.",small=true)
             }
         }
 
@@ -300,8 +302,8 @@ private const val WATCH_INTRO="켜기 전에 꼭 읽어주세요."
 @Composable private fun ScopeDetail(scope:ApplicationScope){
     val context=LocalContext.current
     val normal=scope==ApplicationScope.NORMAL
-    val title=if(normal)"일반 적용" else "전체 적용"
-    val description=if(normal)"날씨나 지도처럼 표시를 따로 바꿀 수 있는 앱을 보여줘요." else "공유 앱과 핵심 시스템 앱도 목록에 보여줘요."
+    val title=scope.listLabel
+    val description=if(normal)"위치 설정을 따로 쓰는 앱만 선택해요. 조건을 통과한 기본 설치 앱도 포함해요." else "공유 앱과 핵심 시스템 앱도 목록에 보여줘요."
     Surface(Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceContainerHigh){
         Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
             Text(UiText.text(context,title),style=MaterialTheme.typography.titleMedium)

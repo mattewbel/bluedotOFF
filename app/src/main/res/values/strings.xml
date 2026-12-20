@@ -1,3 +1,4 @@
 <resources>
     <string name="brand_name" translatable="false">bluedotOFF</string>
+    <string name="setup_progress" translatable="false">"%1$s   %2$d / %3$d   ›"</string>
 </resources>

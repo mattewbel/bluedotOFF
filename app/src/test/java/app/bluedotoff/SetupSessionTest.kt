@@ -178,8 +178,30 @@ class SetupSessionTest {
         val androidRuntime=AndroidSetupRuntime(context);androidRuntime.initializeOnboarding()
         assertFalse(androidRuntime.managementChoiceResolved);assertFalse(controls.consent)
         androidRuntime.skipManagement();androidRuntime.initializeOnboarding();assertTrue(androidRuntime.managementChoiceResolved)
+        assertFalse(ui.getBoolean("autoReapply",true))
+        ui.edit().putBoolean("autoReapply",true).commit()
+        androidRuntime.skipManagement()
+        assertTrue(ui.getBoolean("autoReapply",false))
         ui.edit().clear().commit();androidRuntime.initializeOnboarding();assertFalse(androidRuntime.managementChoiceResolved)
         assertFalse(controls.consent)
+    }
+    @Test fun pairingAloneDoesNotResolveAnUnfinishedChoice() {
+        val ui=context.getSharedPreferences("ui-state",0)
+        val r=AndroidSetupRuntime(context)
+        val fixture=java.io.File(context.noBackupFilesDir,"local-adb-identity.enc")
+        check(fixture.createNewFile())
+        try {
+            fixture.writeText("test marker")
+            context.getSharedPreferences("local-adb",0).edit().putString("pairedGuid","fixture").commit()
+            assertTrue(r.paired)
+            for(done in listOf(false,true)) {
+                ui.edit().remove("managementChoiceResolved").putBoolean("finalCheckResolved",done)
+                    .putBoolean("autoReapply",false).commit()
+                r.initializeOnboarding()
+                assertEquals(done,r.managementChoiceResolved)
+                assertFalse(ui.getBoolean("autoReapply",true))
+            }
+        } finally { fixture.delete() }
     }
     @Test fun batteryChoicePersistsExplicitSkipAndDoesNotReopenForCompletedUsers(){
         val ui=context.getSharedPreferences("ui-state",0);ui.edit().clear().commit()
@@ -231,6 +253,29 @@ class SetupSessionTest {
         assertEquals(SetupStage.AUTOMATIC_MANAGEMENT,stage());assertTrue(session.managementError.isNotBlank())
         assertEquals(1,runtime.managementCalls);repeat(4){session.refresh()};assertTrue(queue.tasks.isEmpty())
         session.skipManagement();assertEquals(SetupStage.READY,stage())
+    }
+    @Test fun failedOrAbandonedUsbSetupDoesNotLeaveWatchOn() {
+        android.provider.Settings.Global.putInt(context.contentResolver,android.provider.Settings.Global.ADB_ENABLED,1)
+        runtime.managementChoiceResolved=false;runtime.managementFailure=true;runtime.paired=true
+        runtime.connectEndpoint=LocalAdbDiscovery.Endpoint("saved",42000)
+        session.refresh();queue.next();shadowOf(Looper.getMainLooper()).idle()
+        runtime.busy=true
+        session.enableManagement(requestWatch=true)
+        assertTrue(session.managementError.isNotBlank())
+        assertTrue(queue.tasks.isEmpty())
+        assertFalse(BackgroundWatch.enabled(context))
+        runtime.busy=false
+        session.enableManagement(requestWatch=true)
+        assertFalse(BackgroundWatch.enabled(context))
+        queue.next();shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(session.managementError.isNotBlank())
+        assertFalse(BackgroundWatch.enabled(context))
+        runtime.managementFailure=false
+        session.enableManagement(requestWatch=true)
+        session.close()
+        queue.next();shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1,runtime.managementCalls)
+        assertFalse(BackgroundWatch.enabled(context))
     }
     private fun seedScan() {
         val fw=Firmware("samsung",37,"90000","fp","id","fold","proof")

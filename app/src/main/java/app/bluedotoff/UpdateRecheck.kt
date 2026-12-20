@@ -26,7 +26,9 @@ internal object UpdateRecheck {
 
     @Synchronized fun pending(c: Context, key: String): Boolean =
         prefs(c).getString("waiting", null) == key &&
-            scheduler(c).getPendingJob(ID)?.extras?.getString(KEY) == key
+            scheduler(c).getPendingJob(ID)?.extras?.let {
+                it.getString(KEY)==key && it.getLong(RestartRecoveryJob.GENERATION,0L)==BootFollowUp.generation(c)
+            }==true
 
     /** Track the current replacement while the ordinary job can be shared with boot or READY.
      * This is only a hint for handling an actual timed refusal. It never authorizes a start. */
@@ -58,13 +60,17 @@ internal object UpdateRecheck {
     private enum class Outcome { WAITING, SCHEDULE_REFUSED, CANCELLED, HANDED_OFF, HANDOFF_REFUSED, INELIGIBLE }
 
     @Synchronized fun defer(c: Context, key: String, until: Long, stopped: () -> Boolean): Result {
+        val generation=BootFollowUp.generation(c)
         if (stopped() || !RestartRecoveryJob.eligible(c) || key != key(c) || WatchClient.available(c))
             return Result.DONE
         val p = prefs(c)
         if (p.getString("used", null) == key) return if (pending(c, key)) Result.WAITING else Result.DONE
         val delay = (until - SystemClock.elapsedRealtime()).coerceAtLeast(1_000L)
         val job = JobInfo.Builder(ID, ComponentName(c, RestartRecoveryJob::class.java))
-            .setExtras(PersistableBundle().apply { putString(KEY, key) })
+            .setExtras(PersistableBundle().apply {
+                putString(KEY, key)
+                putLong(RestartRecoveryJob.GENERATION,generation)
+            })
             .setMinimumLatency(delay)
             .apply { if (key.endsWith("/wireless")) setRequiredNetwork(RestartRecoveryJob.wifi) }
             .build()
@@ -89,12 +95,15 @@ internal object UpdateRecheck {
     /** Synchronous scheduler handoff only. The ordinary job checks current consent and admission again. */
     @Synchronized fun deliver(c: Context, extras: PersistableBundle) {
         val expected = extras.getString(KEY) ?: return
+        val generation=extras.getLong(RestartRecoveryJob.GENERATION,0L)
+        // Stale deliveries must not consume a newer waiting marker with the same key.
+        if(generation!=BootFollowUp.generation(c))return
         val p = prefs(c)
         if (p.getString("waiting", null) != expected) return
         if (!p.edit().remove("waiting").putString("outcome", Outcome.HANDOFF_REFUSED.name).commit()) return
         val status = when {
             expected != key(c) || !RestartRecoveryJob.eligible(c) || WatchClient.available(c) -> Outcome.INELIGIBLE
-            RestartRecoveryJob.schedule(c, resetTries = false, update = expected, onlyIfMissing = true)
+            RestartRecoveryJob.schedule(c, resetTries = false, update = expected, onlyIfMissing = true, expectedGeneration = generation)
                 .getOrDefault(false) -> Outcome.HANDED_OFF
             else -> Outcome.HANDOFF_REFUSED
         }

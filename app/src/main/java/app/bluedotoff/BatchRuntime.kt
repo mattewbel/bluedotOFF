@@ -24,7 +24,7 @@ object BatchRuntime {
         mutable.value=BatchUiState(id,BatchProgress(0,total),hide=hide,show=show,auto=auto,managementAction=managementAction)
         scope.launch {
             val outcome=try {work {progress->mutable.value=BatchUiState(id,progress,hide=hide,show=show,auto=auto,managementAction=managementAction)}}
-                catch(_:Exception){BatchOutcome(hide,emptyList(),emptyList(),emptyList(),error="작업 결과를 확인하지 못했어요. 등록 기록은 그대로예요.",show=show,auto=auto,beforeUninstall=beforeUninstall)}
+                catch(_:Exception){BatchOutcome(hide,emptyList(),emptyList(),emptyList(),error="작업 결과를 아직 확인하지 못했어요. 앱 목록에서 다시 확인해 주세요.",show=show,auto=auto,beforeUninstall=beforeUninstall)}
             mutable.value=BatchUiState(id,BatchProgress(total,total,BatchPhase.FINISHED),outcome.copy(completedAt=System.nanoTime()/1_000_000),hide,show,auto,managementAction)
             onIdle?.invoke()
         }

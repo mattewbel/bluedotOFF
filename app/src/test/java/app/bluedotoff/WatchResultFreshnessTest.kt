@@ -21,6 +21,9 @@ import org.robolectric.annotation.LooperMode
 class WatchResultFreshnessTest {
     @Test fun aNewWatchResultMustNotLeaveAnOlderOnSnapshotMarkedFresh(){
         val c=RuntimeEnvironment.getApplication()
+        // This scenario stays in one boot. With the fake elapsed clock paused and no BOOT_COUNT,
+        // crossing a wall-clock minute can otherwise simulate an unrelated reboot during the read.
+        android.provider.Settings.Global.putInt(c.contentResolver,android.provider.Settings.Global.BOOT_COUNT,7)
         val controller=Robolectric.buildActivity(MainActivity::class.java).create()
         val getter=MainActivity::class.java.getDeclaredMethod("getModel").apply{isAccessible=true}
         val setter=MainActivity::class.java.getDeclaredMethod("setModel",UiModel::class.java).apply{isAccessible=true}

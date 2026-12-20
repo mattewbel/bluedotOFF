@@ -328,6 +328,28 @@ class WatchSafetyNetJobTest {
         assertNull(UpdateRecheck.sharedReplacement(c))
     }
 
+    @Test fun revokingRunningWorkStillFinishesAndReleasesTheOwner() {
+        recentStart()
+        assertTrue(RestartRecoveryJob.schedule(c,resetTries=false).getOrThrow())
+        val old=requireNotNull(scheduler.getPendingJob(RestartRecoveryJob.ID))
+        val service=org.robolectric.Robolectric.buildService(RestartRecoveryJob::class.java).create().get()
+        val task=shadowOf(service as android.app.job.JobService)
+        val before=recovery.getString("starts",null)
+        synchronized(UpdateRecheck){
+            assertTrue(service.onStartJob(restartJobParams(old)))
+            BootFollowUp.cancel(c)
+            UpdateRecheck.cancel(c)
+        }
+        val end=System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
+        while(!task.isJobFinished && System.nanoTime()<end)Thread.sleep(10)
+        assertTrue(task.isJobFinished)
+        assertFalse(task.isRescheduleNeeded)
+        val runs=RestartRecoveryJob::class.java.getDeclaredField("runs").apply{isAccessible=true}.get(service) as Set<*>
+        assertTrue(runs.isEmpty())
+        assertEquals(before,recovery.getString("starts",null))
+        assertNull(scheduler.getPendingJob(UpdateRecheck.ID))
+    }
+
     @Test fun timedRefusalOnRunningJobCanJoinUpdateBeforeCompletion() {
         recentStart()
         assertTrue(RestartRecoveryJob.schedule(c,resetTries=false).getOrThrow())
@@ -813,6 +835,173 @@ class WatchSafetyNetJobTest {
         assertFalse(WatchRecoveryJob.admitAutomaticStart(c))
     }
 
+    private fun expiredJob(): JobInfo {
+        val owner = Peer("one-off")
+        assertTrue(attach(owner))
+        owner.die()
+        val token = requireNotNull(WatchRecoveryJob.episode(c)).token
+        advanceWindow(30*60_000L)
+        assertTrue(WatchRecoveryJob.wanted(c,token))
+        advanceWindow(1)
+        assertFalse(WatchRecoveryJob.recover(c,token) { true })
+        assertNull(WatchRecoveryJob.episode(c))
+        assertNull(scheduler.getPendingJob(WatchRecoveryJob.ID))
+        return requireNotNull(scheduler.getPendingJob(WatchRecheck.ID))
+    }
+
+    @Test fun interruptedWaitCanResumeInANewProcessButDurableDebitIsFinal() {
+        val job=expiredJob()
+        val token=requireNotNull(job.extras.getString("token"))
+        val key=requireNotNull(job.extras.getString("once"))
+        val memory=WatchRecheck::class.java.getDeclaredField("active").apply { isAccessible=true }
+        assertTrue(WatchRecheck.claim(c,key))
+        assertFalse(WatchRecheck.claim(c,key))
+        memory.set(null,null) // model loss of in-process state, keep every persisted preference
+        assertTrue(WatchRecheck.claim(c,key))
+        assertNull(WatchRecoveryJob.automaticBlock(c,true,token,key))
+        assertTrue(WatchRecoveryJob.charged(c,key))
+        memory.set(null,null)
+        advanceWindow(61*60_000L)
+        assertTrue(WatchRecoveryJob.canAutomaticStart(c))
+        assertFalse(WatchRecheck.claim(c,key))
+        assertFalse(WatchRecheck.current(c,key))
+        assertEquals(1,recovery.getString("starts",null)!!.split(',').size)
+    }
+
+    @Test fun dailyBlockWithinLifetimeKeepsTheConfirmedRequest() {
+        advanceWindow(26*3_600_000L)
+        val now=android.os.SystemClock.elapsedRealtime()
+        val owner=Peer("recent-day")
+        assertTrue(attach(owner))
+        owner.die()
+        val token=requireNotNull(WatchRecoveryJob.episode(c)).token
+        val starts=listOf(now-86_400_000L+10_000L,now-18*3_600_000L,now-12*3_600_000L,
+            now-8*3_600_000L,now-5*3_600_000L,now-3*3_600_000L)
+        recovery.edit().putString("historyBoot",BootSession.current(c)).putString("starts",starts.joinToString(","))
+            .putString("safetyStarts",starts.takeLast(3).joinToString(",")).commit()
+        assertEquals(WatchRecoveryJob.Reason.DAY,WatchRecoveryJob.automaticBlock(c,false)?.reason)
+        assertTrue(WatchRecoveryJob.recover(c,token){true})
+        assertTrue(WatchRecoveryJob.wanted(c,token))
+        assertNull(scheduler.getPendingJob(WatchRecheck.ID))
+        advanceWindow(10_000L)
+        assertTrue(WatchRecoveryJob.admitAutomaticStart(c))
+        assertEquals(1,WatchRecoveryJob.episode(c)?.tries)
+    }
+
+    @Test fun unconfirmedRecheckCannotChargeAgainstNewConfirmationOrRetiredArm() {
+        val job=expiredJob()
+        val token=requireNotNull(job.extras.getString("token"))
+        val key=requireNotNull(job.extras.getString("once"))
+        assertTrue(WatchRecheck.claim(c,key))
+        val owner=Peer("replacement")
+        assertTrue(attach(owner))
+        owner.die()
+        val request=requireNotNull(WatchRecoveryJob.episode(c))
+        assertEquals(WatchRecoveryJob.Reason.INELIGIBLE,WatchRecoveryJob.automaticBlock(c,true,token,key)?.reason)
+        assertFalse(recovery.contains("starts"))
+        assertEquals(request,WatchRecoveryJob.episode(c))
+        WatchRecoveryJob.cancel(c)
+        assertEquals(WatchRecoveryJob.Reason.INELIGIBLE,WatchRecoveryJob.automaticBlock(c,true,token,key)?.reason)
+        assertFalse(recovery.contains("starts"))
+    }
+
+    @Test fun onceAfterLongWifiWaitRespectsStricterQuotaAndKeepsPeriodic() {
+        WatchSafetyNetJob.attached(c)
+        assertTrue(WatchRecoveryJob.admitAutomaticStart(c))
+        val history = recovery.getString("starts",null)
+        val job = expiredJob()
+        assertNotNull(job.requiredNetwork)
+        assertFalse(job.isPeriodic || job.isPersisted)
+        assertTrue(job.minLatencyMillis in 1_799_900L..1_800_000L)
+        assertNotNull(scheduler.getPendingJob(WatchSafetyNetJob.ID))
+        assertEquals(history,recovery.getString("starts",null))
+        assertEquals(WatchRecoveryJob.Reason.UNCONFIRMED_HOUR,WatchRecoveryJob.automaticBlock(c,false)?.reason)
+        val key=requireNotNull(job.extras.getString("once"))
+        assertTrue(WatchRecheck.claim(c,key))
+        assertFalse(WatchRecheck.claim(c,key))
+        WatchRecheck.finish(c,key,false)
+        assertFalse(WatchRecheck.claim(c,key))
+        assertFalse(WatchRecheck.current(c,key))
+    }
+
+
+    @Test fun reconnectBeforeClaimStillCancelsPendingOneOff() {
+        val job=expiredJob()
+        val key=requireNotNull(job.extras.getString("once"))
+        assertTrue(attach(Peer("early-back")))
+        assertNull(scheduler.getPendingJob(WatchRecheck.ID))
+        assertFalse(WatchRecheck.claim(c,key))
+        assertFalse(recovery.contains("starts"))
+        assertNotNull(scheduler.getPendingJob(WatchSafetyNetJob.ID))
+    }
+
+
+    @Test fun contactBetweenClaimAndWorkerEntryStillResumesBootWithoutLaunching() {
+        val job=expiredJob()
+        val token=requireNotNull(job.extras.getString("token"))
+        val key=requireNotNull(job.extras.getString("once"))
+        val follow=c.getSharedPreferences("restart-follow-up",0)
+        follow.edit().clear().putLong("start",android.os.SystemClock.elapsedRealtime()-30*60_000L)
+            .putString("boot",BootSession.current(c)).putString("mode","wireless").commit()
+        assertNotNull(BootFollowUp.active(c))
+        assertTrue(WatchRecheck.claim(c,key))
+        assertTrue(attach(Peer("returned")))
+        assertFalse(WatchRecheck.current(c,key))
+        assertNull(scheduler.getPendingJob(RestartRecoveryJob.ID))
+        WatchSafetyNetJob.check(c,token,key){true}
+        assertNotNull(scheduler.getPendingJob(RestartRecoveryJob.ID))
+        assertTrue(follow.getBoolean("resumed",false))
+        assertFalse(recovery.contains("starts"))
+    }
+
+    @Test fun onceStaleJobCannotConsumeOrCancelTheNewOne() {
+        val old=expiredJob()
+        val oldKey=requireNotNull(old.extras.getString("once"))
+        val job=expiredJob()
+        val key=requireNotNull(job.extras.getString("once"))
+        assertNotEquals(oldKey,key)
+        val service=org.robolectric.Robolectric.buildService(WatchSafetyNetJob::class.java).create().get()
+        assertFalse(service.onStartJob(restartJobParams(old)))
+        WatchRecheck.finish(c,oldKey,true)
+        assertTrue(WatchRecheck.claim(c,key))
+        assertFalse(service.onStopJob(restartJobParams(old)))
+        assertTrue(WatchRecheck.current(c,key))
+        assertTrue(attach(Peer("back")))
+        assertFalse(WatchRecheck.current(c,key))
+        // This worker already claimed the job. Attach must not cancel its running callback.
+        assertEquals(key,scheduler.getPendingJob(WatchRecheck.ID)?.extras?.getString("once"))
+        assertFalse(WatchRecheck.claim(c,key))
+        assertFalse(service.onStartJob(restartJobParams(job)))
+        assertFalse(recovery.contains("starts"))
+    }
+
+    @Test fun onceRetiresWhenWatchIsOffOrBootChanges() {
+        val job=expiredJob()
+        val service=org.robolectric.Robolectric.buildService(WatchSafetyNetJob::class.java).create().get()
+        Settings.Global.putInt(c.contentResolver,Settings.Global.BOOT_COUNT,8)
+        assertFalse(service.onStartJob(restartJobParams(job)))
+        assertFalse(recovery.contains("starts"))
+        val fresh=expiredJob()
+        BackgroundWatch.set(c,false)
+        assertFalse(service.onStartJob(restartJobParams(fresh)))
+        assertNull(scheduler.getPendingJob(WatchRecheck.ID))
+        assertFalse(recovery.contains("starts"))
+    }
+
+    @Test fun onceCancelledDuringGraceDoesNotRearmOrSpend() {
+        val job=expiredJob()
+        wifiConnected()
+        val service=org.robolectric.Robolectric.buildService(WatchSafetyNetJob::class.java).create().get()
+        assertTrue(service.onStartJob(restartJobParams(job)))
+        awaitGraceEntry()
+        assertFalse(service.onStopJob(restartJobParams(job)))
+        assertFalse(service.onStartJob(restartJobParams(job)))
+        advanceWindow(WatchSafetyNetJob.CONTACT_GRACE+1)
+        Thread.sleep(1100)
+        assertFalse(recovery.contains("starts"))
+        assertNotNull(scheduler.getPendingJob(WatchSafetyNetJob.ID))
+    }
+
     @Test fun expiredThreeTryDeathEpisodeIsCleanedAndUnconfirmedArmGetsOneLaunchPerHour() {
         ShadowSystemClock.advanceBy(java.time.Duration.ofHours(3))
         val peer = Peer("owner")
@@ -869,4 +1058,5 @@ class WatchSafetyNetJobTest {
 
 private class SafetyBinderTransport : Binder() {
     init { attachInterface(null, WatchProtocol.DESCRIPTOR) }
+
 }

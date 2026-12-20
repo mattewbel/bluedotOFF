@@ -39,12 +39,15 @@ class WatchBridgeProvider:ContentProvider() {
         }
         // Keep the read that refused this contact. The system setting can recover before the reply.
         var unownedUsbUnknown=false
-        val accepted=WatchClient.attach(c,b,profile,extras.getString("apk")?:error("Missing install"),extras.getLong("version")) {
+        val initial=method=="attach" && extras.getBoolean("initialContact")
+        if(initial)require(extras.getStringArrayList("packages").isNullOrEmpty() &&
+            (extras.getLongArray("revisions")?.size ?: 0)==0)
+        val accepted=WatchClient.attach(c,b,profile,extras.getString("apk")?:error("Missing install"),extras.getLong("version"),deferTargets=initial) {
             unownedUsbUnknown=true
         }
-        val targets=if(accepted) WatchClient.config(c) else JSONArray()
+        val targets=if(accepted&&!initial) WatchClient.config(c) else JSONArray()
         var receipt=WatchReceipt()
-        if(accepted){
+        if(accepted&&!initial){
             val packages=extras.getStringArrayList("packages").orEmpty()
             val revisions=extras.getLongArray("revisions") ?: longArrayOf()
             require(packages.size==revisions.size && packages.size<=WatchDelivery.MAX_PACKET)
@@ -70,7 +73,8 @@ class WatchBridgeProvider:ContentProvider() {
             if(method=="attach"&&extras.getBoolean("initialContact")&&!enabled&&!draining&&!retryContact&&
                 extras.getString("apk")==c.applicationInfo.sourceDir&&extras.getLong("version")==app.bluedotoff.BuildConfig.VERSION_CODE.toLong())
                 app.bluedotoff.WatchEvidence.refused(c,profile.optString("startAttempt"))
-            putString("targets",targets.toString())
+            if(initial&&enabled)putBoolean("syncTargets",true)
+            else putString("targets",targets.toString())
             putLongArray("checkedRevisions",receipt.checked)
             putLongArray("failedRevisions",receipt.failed)
             if(!enabled&&!draining&&!retryContact)WatchClient.recordExitReply(c,b,unownedUsbUnknown)

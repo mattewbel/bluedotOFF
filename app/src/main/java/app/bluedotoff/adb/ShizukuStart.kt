@@ -36,8 +36,12 @@ object ShizukuStart {
     /** On: Shizuku mode (PC start too). Off (also "no" to the offer): the standalone wireless mode. */
     fun choose(c:Context,on:Boolean){
         val changed=chosen(c)!=on||PcStart.chosen(c)!=on
+        val carry=if(changed && !on)app.bluedotoff.RestartRecoveryJob.leavingShizuku(c) else null
         check(prefs(c).edit().putBoolean("shizukuStart",on).putBoolean("pcStart",on).putBoolean("shizukuOffered",true).commit())
-        if(changed)app.bluedotoff.WatchRecoveryJob.cancel(c)
+        if(changed){
+            app.bluedotoff.WatchRecoveryJob.cancel(c)
+            app.bluedotoff.RestartRecoveryJob.directModeSelected(c,carry)
+        }
     }
     fun state(c:Context):State=synchronized(accessLock){readState(c)}
     private fun readState(c:Context):State {
@@ -106,7 +110,7 @@ object ShizukuStart {
             // Shizuku also contacts a revived app process: keep the count of the running recovery (Codex review).
             if(app.bluedotoff.RestartRecoveryJob.eligible(c))app.bluedotoff.RestartRecoveryJob.schedule(c,resetTries=false)
             // "앱을 열 때 자동 재적용" off: no re-hide, but the watch itself still starts again (Codex review).
-            else if(app.bluedotoff.BackgroundWatch.enabled(c)&&WatchClient.transportEnabled(c))Thread{runCatching{WatchClient.ensureStarted(c,afterRestart=true)}}.start()
+            else if(app.bluedotoff.BackgroundWatch.enabled(c)&&WatchClient.transportEnabled(c))Thread{runCatching{WatchClient.ensureStarted(c,afterRestart=true,origin=app.bluedotoff.WatchEvidence.Origin.SHIZUKU_READY)}}.start()
         }
     }
     internal fun permissionResult(c:Context,granted:Boolean) {

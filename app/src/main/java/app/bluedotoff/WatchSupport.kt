@@ -57,9 +57,9 @@ object WatchNotification {
         val p=c.getSharedPreferences("ui-state",Context.MODE_PRIVATE)
         val outcome=p.getString(STOP_OUTCOME,null)?.takeIf{value->Delivery.entries.any{it.label==value}}?:return null
         val at=p.getLong(STOP_OUTCOME_AT,0L)
-        val time=if(at>0) java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.ofEpochMilli(at)) else "time unavailable"
+        val time=if(at>0) WatchDiagnostics.age(at) else "time unavailable"
         val reason=p.getString(STOP_OUTCOME_REASON,null)?.takeIf{it==UNCONFIRMED||Reason.entries.any{r->r.name==it}}?.let{" ($it)"}.orEmpty()
-        return "Last watch stop notification: $outcome$reason at $time."
+        return "Last watch stop notification: $outcome$reason ($time)."
     }
     private fun saveStopOutcome(c:Context,reason:String,outcome:Delivery) {
         c.getSharedPreferences("ui-state",Context.MODE_PRIVATE).edit()

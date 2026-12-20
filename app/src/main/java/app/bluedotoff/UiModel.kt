@@ -2,6 +2,18 @@ package app.bluedotoff
 
 import app.bluedotoff.core.*
 
+internal class PickerBulk(private val covered:Set<String>, private val inspect:List<String>, private val picked:Set<String>) {
+    val enabled=covered.isNotEmpty() || inspect.isNotEmpty()
+    // Preserve undo even if the user has declined to approve another group.
+    val clears=covered.isNotEmpty() && covered.all{it in picked}
+    val state=when {
+        covered.none{it in picked}->SelectionState.NONE
+        clears && inspect.isEmpty()->SelectionState.ALL
+        else->SelectionState.SOME
+    }
+    fun toggle()=PickerSelection.toggleWithGroups(covered,inspect,picked)
+}
+
 enum class Gate { CHECKING, WELCOME, UNSUPPORTED, NOT_RUNNING, READY }
 /** Home's last "최근 위치 사용 앱" card, kept across restarts for display only (never for apply or re-apply decisions). */
 data class SavedRecent(val packageName:String,val label:String,val time:Long)
@@ -14,8 +26,10 @@ data class SharedOffer(val members:List<Snapshot>,val hide:Boolean=true,val load
 /** States SafetyEngine.prepare refuses to restore; skipped in multi-app restores (mirrors batchHide). */
 val RESTORE_SKIP=listOf(TargetState.INACTIVE_INSTALL,TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_BLOCKED,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW,TargetState.UNSUPPORTED_STATE)
 
-data class UiModel(val gate: Gate = Gate.CHECKING, val page: Page = Page.HOME, val entries: List<Entry> = emptyList(), val candidates: List<Snapshot> = emptyList(), val selected: String? = null, val connected: Boolean = false, val busy: Boolean = false, val loadingApps: Boolean = false, val notice: String = "", val compatibility: String = "기기 확인 대기", val notifications: Boolean = false, val notificationOffer: Boolean = false, val successToken: Int = 0, val freshPackages:Set<String> = emptySet(), val picked:Set<String> = emptySet(), val query:String = "", val historyAvailable:Boolean = false, val discovered:List<DiscoveredApp> = emptyList(), val filter:AppFilter = AppFilter.ALL, val homePicked:Set<String> = emptySet(),val showPicked:Set<String> = emptySet(), val batchResults:List<BatchResult> = emptyList(), val metrics:ScanMetrics = ScanMetrics(), val loadingDetail:Boolean = false, val pickerRows:List<DiscoveredApp>? = null, val historyView:HistoryView = HistoryView.APPS, val pickerView:PickerView = PickerView.CANDIDATES,val automaticReady:Boolean=false,val autoManagement:Boolean=false,val autoPermission:Boolean=false,val progress:BatchProgress?=null,val completion:BatchOutcome?=null,val wirelessWarning:String="",val operationHide:Boolean=true,val detailBack:Page=Page.HOME,val operationShow:Boolean=false,val autoReapplying:Boolean=false,val autoReapply:Boolean=true,val backgroundWatch:Boolean=false,val usbDebugging:Boolean=false,val watchRunning:Boolean=false,val wifiConnected:Boolean=false,val watchAcknowledged:Boolean=false,val uninstallCheck:Int?=null,val lastUninstallLeft:Int?=null,val uninstallPrecheckBlocked:Boolean=false,val showUninstallReadError:Boolean=false,val sharedOffer:SharedOffer?=null,val approvedGroups:List<List<String>> = emptyList(),val applicationScope:ApplicationScope=ApplicationScope.GROUPS,val scopePending:Boolean=false,val scopeResolved:Boolean=false,val scopePreview:Boolean=false,val scanProgress:ScanProgress?=null,val checkingRegistered:Boolean=false,val firmwareNotice:Boolean=false,val rejectedGroups:Set<String> = emptySet(),val reapplyNotify:Boolean=true,val rechecking:Boolean=false,val savedRecent:SavedRecent?=null,val lastCheckedAt:Long=0L,val wirelessConnecting:Boolean=false,val lastCheckFailed:Boolean=false,val pairingExpired:Boolean=false,val bigGroups:List<BigGroup> = emptyList(),val rejectedGroupList:List<RejectedGroup> = emptyList(),val reapplyHistory:List<ReapplyHistoryItem> = emptyList(),val reapplyHistoryLoading:Boolean=false,val batteryUnrestricted:Boolean?=null,val journalProblem:Boolean=false,val pageBack:Page=Page.HOME,val restoreSkipped:Int=0,val watchStarting:Boolean=false,val updateCheck:Boolean=false,val updateOffer:Boolean=false,val updateCard:String?=null,val latestVersion:String?=null,val updateChecking:Boolean=false,val updateStatus:String="",val pcOnly:Boolean = false, val shizuku:Boolean = false, val shizukuInstalled:Boolean = false, val shizukuIssue:String = "", val paired:Boolean=false, val reapplySummary:ReapplySummary?=null,val blockerReminder:Boolean=false,val reapplyReview:ReapplyReviewState?=null,val readRetrying:Boolean=false,val watchReadPending:Int=0,val readRetryInterrupted:Boolean=false, val pendingReadPackages:Set<String> = emptySet(),val managementBusy:Boolean=false,val wirelessDebugging:Boolean=false,
-    val afterUpdate:Boolean=false) {
+data class UiModel(val gate: Gate = Gate.CHECKING, val page: Page = Page.HOME, val entries: List<Entry> = emptyList(), val candidates: List<Snapshot> = emptyList(), val selected: String? = null, val connected: Boolean = false, val busy: Boolean = false, val loadingApps: Boolean = false, val notice: String = "", val compatibility: String = "기기 확인 대기", val notifications: Boolean = false, val notificationOffer: Boolean = false, val successToken: Int = 0, val freshPackages:Set<String> = emptySet(), val picked:Set<String> = emptySet(), val query:String = "", val historyAvailable:Boolean = false,val historyReadFailed:Boolean=false, val discovered:List<DiscoveredApp> = emptyList(), val filter:AppFilter = AppFilter.ALL, val homePicked:Set<String> = emptySet(),val showPicked:Set<String> = emptySet(), val batchResults:List<BatchResult> = emptyList(), val metrics:ScanMetrics = ScanMetrics(), val loadingDetail:Boolean = false, val pickerRows:List<DiscoveredApp>? = null, val historyView:HistoryView = HistoryView.APPS, val pickerView:PickerView = PickerView.CANDIDATES,val automaticReady:Boolean=false,val autoManagement:Boolean=false,val autoPermission:Boolean=false,val progress:BatchProgress?=null,val completion:BatchOutcome?=null,val wirelessWarning:String="",val operationHide:Boolean=true,val detailBack:Page=Page.HOME,val operationShow:Boolean=false,val autoReapplying:Boolean=false,val autoReapply:Boolean=true,val backgroundWatch:Boolean=false,val usbDebugging:Boolean=false,val watchRunning:Boolean=false,val wifiConnected:Boolean=false,val watchAcknowledged:Boolean=false,val uninstallCheck:Int?=null,val lastUninstallLeft:Int?=null,val uninstallPrecheckBlocked:Boolean=false,val showUninstallReadError:Boolean=false,val sharedOffer:SharedOffer?=null,val approvedGroups:List<List<String>> = emptyList(),val applicationScope:ApplicationScope=ApplicationScope.GROUPS,val scopePending:Boolean=false,val scopeResolved:Boolean=false,val scopePreview:Boolean=false,val scanProgress:ScanProgress?=null,val checkingRegistered:Boolean=false,val firmwareNotice:Boolean=false,val rejectedGroups:Set<String> = emptySet(),val reapplyNotify:Boolean=true,val rechecking:Boolean=false,val savedRecent:SavedRecent?=null,val lastCheckedAt:Long=0L,val wirelessConnecting:Boolean=false,val lastCheckFailed:Boolean=false,val pairingExpired:Boolean=false,val bigGroups:List<BigGroup> = emptyList(),val rejectedGroupList:List<RejectedGroup> = emptyList(),val reapplyHistory:List<ReapplyHistoryItem> = emptyList(),val reapplyHistoryLoading:Boolean=false,val reapplyHistoryFailed:Boolean=false,val batteryUnrestricted:Boolean?=null,val journalProblem:Boolean=false,val pageBack:Page=Page.HOME,val restoreSkipped:Int=0,val watchStarting:Boolean=false,val updateCheck:Boolean=false,val updateOffer:Boolean=false,val updateCard:String?=null,val latestVersion:String?=null,val updateChecking:Boolean=false,val updateStatus:String="",val pcOnly:Boolean = false, val shizuku:Boolean = false, val shizukuInstalled:Boolean = false, val shizukuIssue:String = "", val paired:Boolean=false, val reapplySummary:ReapplySummary?=null,val blockerReminder:Boolean=false,val reapplyReview:ReapplyReviewState?=null,val readRetrying:Boolean=false,val watchReadPending:Int=0,val readRetryInterrupted:Boolean=false, val pendingReadPackages:Set<String> = emptySet(),val managementBusy:Boolean=false,val wirelessDebugging:Boolean=false,
+    val afterUpdate:Boolean=false, val filteringPicker:Boolean=false,
+    // Home presentation only. Not authority for any operation.
+    val hiddenAtOpen:Set<Entry> = emptySet()) {
     // Drawing progress follows checked targets, never drives actual work or success.
     val blueRemaining get()=when {
         busy && !managementBusy && !scopePreview && !autoReapplying -> 1f-(progress?.percent?:0)/100f
@@ -45,6 +59,27 @@ data class UiModel(val gate: Gate = Gate.CHECKING, val page: Page = Page.HOME, v
     val recentHistoryApp get() = appHistory.firstOrNull()
     val historyApps get() = HistoryPolicy.list(displayApps,managedPackages,historyView)
     val pickerApps get() = pickerRows ?: ScopePolicy.list(displayApps,applicationScope,filter,query,historyAvailable)
+    // Use the search result, not the rows left on screen after approved groups moved to chips.
+    // A manual-only selection must still be removable. Bulk add never expands it to new names.
+    // Use the complete inventory for peer checks, even when a search hides some members.
+    private val manualOnly by lazy {
+        displayApps.filter { (it.preinstalled || discovered.isEmpty()) && leftOff(it) }
+            .mapTo(hashSetOf()){it.packageName}
+    }
+    internal fun bulkProtected(pkg:String)=managementExcluded(pkg) || pkg in manualOnly
+    internal fun pickerBulk(rows:List<DiscoveredApp> = pickerApps):PickerBulk {
+        val covered=linkedSetOf<String>()
+        val inspect=mutableListOf<String>()
+        for(app in rows) {
+            val name=app.packageName
+            val members=selectionGroup(name)
+            if(name in picked)covered.addAll(members.filter{it in picked})
+            if(bulkProtected(name) || members.any(::bulkProtected) || app.uidPeers.any(::bulkProtected))continue
+            if(canPickGroup(app))inspect.add(name)
+            else if(canSelectAll(app))covered.addAll(members)
+        }
+        return PickerBulk(covered,inspect,picked)
+    }
     fun groupChosen(pkg:String)=!managementExcluded(pkg)&&(approvedGroups.any{pkg in it}||entriesOf(pkg).any{it.enabled&&!it.managementExcluded&&it.groupIdentities.isNotEmpty()})
     fun selectionGroup(pkg:String)=if(managementExcluded(pkg))entriesOf(pkg).firstOrNull{it.groupIdentities.isNotEmpty()}?.groupIdentities?.map{it.packageName}?:listOf(pkg) else approvedGroups.firstOrNull{pkg in it}?:entriesOf(pkg).firstOrNull{it.groupIdentities.isNotEmpty()}?.groupIdentities?.map{it.packageName}?:listOf(pkg)
     fun canAct(a:DiscoveredApp)=!managementExcluded(a.packageName)&&(a.canCheck||(applicationScope==ApplicationScope.ALL&&a.check==CandidateCheck.AVAILABLE&&a.block.isEmpty())||((applicationScope!=ApplicationScope.NORMAL&&a.uidPeers.size>1)&&groupChosen(a.packageName))) && entriesOf(a.packageName).none{it.state in listOf(TargetState.FAILED_ROLLBACK,TargetState.SHARED_UID_CHANGED,TargetState.NEEDS_REVIEW)} && (candidateByPackage[a.packageName]?.let{ScopePolicy.includes(it,applicationScope)&&(it.copy(applicationScope=applicationScope).safe()||groupChosen(a.packageName))}!=false)
@@ -82,14 +117,16 @@ data class UiModel(val gate: Gate = Gate.CHECKING, val page: Page = Page.HOME, v
     fun canInspectGroup(a:DiscoveredApp)=!managementExcluded(a.packageName)&&applicationScope!=ApplicationScope.NORMAL&&a.uidPeers.size>1
     fun canActFromHistory(a:DiscoveredApp)=canSelect(a)&&HistoryPolicy.relevant(a,managedPackages)
     fun historyStatus(a:DiscoveredApp):String {
+        if(journalProblem)return "복원 기록을 확인하지 못했어요"
         if(managementExcluded(a.packageName))return "관리에서 제외됨 · 원래 기록 보관"
         val e=entriesOf(a.packageName).lastOrNull{it.enabled}
         if(e!=null) return status(e)
+        entriesOf(a.packageName).lastOrNull{it.state==TargetState.FAILED_ROLLBACK||it.state==TargetState.NEEDS_REVIEW||it.state==TargetState.SHARED_UID_CHANGED}?.let{return status(it)}
         if(a.block.isNotEmpty())return a.block
         val s=candidateByPackage[a.packageName]
         if(s!=null&&!s.safe())return "지원 안 됨 · ${s.rejectionReason()}"
         if(!HistoryPolicy.relevant(a,emptySet()))return "위치 사용 기록 · 파란 점이 뜨는 앱인지 확인 못 함"
-        return if(connected && a.access.fine!=null && s?.safe()==true && s.bit!=0 && a.packageName in freshPackages) "파란 위치 표시 대상" else "앱 상태 확인 필요"
+        return if(connected && a.access.fine!=null && s?.safe()==true && s.bit!=0 && a.packageName in freshPackages) "파란 위치 표시 대상" else "등록 안 함"
     }
     // Uninstalled apps take their permission state with them: nothing to show, restore or act on.
     // Their journal records stay intact for safety; they are only hidden from the screens.

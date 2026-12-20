@@ -110,15 +110,28 @@ class SetupSession internal constructor(private val context:Context,private val 
     /** Battery settings cannot grant ADB access. Re-read facts without discarding the
      * verified connection; refresh still invalidates it if Wi-Fi/debugging changed. */
     fun batterySettingsReturned(){if(!closed)refresh()}
-    fun enableManagement(){
+    fun enableManagement(requestWatch:Boolean=false){
         val port=verifiedPort?:return
-        if(closed||managing||!verified||runtime.busy||SetupFlow.stage(facts)!=SetupStage.AUTOMATIC_MANAGEMENT)return
+        if(closed||managing||!verified||SetupFlow.stage(facts)!=SetupStage.AUTOMATIC_MANAGEMENT)return
+        val failure="자동 관리를 켜지 못했어요. 직접 연결하는 방식은 계속 쓸 수 있어요."
+        if(runtime.busy){managementError=failure;refresh();return}
         managing=true;managementError="";refresh()
         val epoch=operationEpoch
         worker.execute{
             if(closed||epoch!=operationEpoch||!verified)return@execute
-            try {runtime.enableManagement(port);main.post{if(!closed&&operationEpoch==epoch){managing=false;refresh()}}}
-            catch(_:Exception){main.post{if(!closed&&operationEpoch==epoch){managing=false;managementError="자동 관리를 켜지 못했어요. 직접 연결하는 방식은 계속 쓸 수 있어요.";refresh()}}}
+            try {
+                runtime.enableManagement(port)
+                main.post {
+                    if(!closed && operationEpoch==epoch) {
+                        // Never arm a new watch on a queued, failed or superseded setup.
+                        if(requestWatch && managing && verified && WatchClient.usbEnabled(context))
+                            app.bluedotoff.BackgroundWatch.set(context,true)
+                        managing=false
+                        refresh()
+                    }
+                }
+            }
+            catch(_:Exception){main.post{if(!closed&&operationEpoch==epoch){managing=false;managementError=failure;refresh()}}}
         }
     }
     fun skipNearby(){nearbyAsked();permissionsChanged();manual=true;refresh()}

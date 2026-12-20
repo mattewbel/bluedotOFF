@@ -27,6 +27,8 @@ class UnresponsiveHelperException(message:String=WatchClient.UNRESPONSIVE):java.
 object WatchClient {
     internal class Connection(val binder:IBinder,val profile:JSONObject,val death:IBinder.DeathRecipient,val sameHelper:Boolean) {
         var exitReceiver:IBinder?=null
+        // Identity only: a screen may compare owners without retaining the Binder.
+        val displayToken=Any()
         @Volatile var needsInitialTargets=true
         val unreadableUsbReported=java.util.concurrent.atomic.AtomicBoolean()
         var usbRecheck:Runnable?=null
@@ -191,6 +193,15 @@ object WatchClient {
         true
     }
     internal fun connected()=current?.binder?.isBinderAlive==true
+    internal fun displayOwner():Any?=current?.takeUnless { it.needsInitialTargets }?.displayToken
+
+    // attach() has queued the first target pass before publishing displayOwner.
+    // Put only a completion marker on the serial worker, never UI work or another scan.
+    internal suspend fun afterInitialPass(){
+        val done=CompletableDeferred<Unit>()
+        worker.execute { done.complete(Unit) }
+        done.await()
+    }
     internal fun observeContactPower(c:Context,binder:IBinder) {
         val ticket=synchronized(queueLock) {
             if(current?.binder!=binder)return
@@ -211,7 +222,7 @@ object WatchClient {
         val owner=current?.takeIf { it.binder==binder } ?: return null
         val watchId=owner.profile.optString("watchId")
         val attempt=owner.profile.optString("startAttempt")
-        owner.exitReceiver ?: WatchExitReport.receiver { reason ->
+        owner.exitReceiver ?: WatchExitReport.receiver(onPhase={WatchEvidence.phase(c,attempt,it)}) { reason ->
             WatchEvidence.exit(c,watchId,reason.name,attempt)
         }.also { owner.exitReceiver=it }
     }
@@ -281,7 +292,7 @@ object WatchClient {
         WatchLog.event("state",next)
     }
     /** Called only by the protected provider, with Binder shell UID already checked. */
-    internal fun attach(c:Context,binder:IBinder,profile:JSONObject,apk:String,version:Long,onUnownedUsbUnknown:(()->Unit)?=null):Boolean {
+    internal fun attach(c:Context,binder:IBinder,profile:JSONObject,apk:String,version:Long,deferTargets:Boolean=false,onUnownedUsbUnknown:(()->Unit)?=null):Boolean {
         if(!permitsContact(c,binder,onUnownedUsbUnknown))return false
         require(apk==c.applicationInfo.sourceDir&&version==BuildConfig.VERSION_CODE.toLong())
         @Suppress("DEPRECATION")
@@ -314,7 +325,6 @@ object WatchClient {
                 WatchPowerEvidence.beginSession(c)
                 if(!sameHelper) WatchEvidence.attached(c,profile.optString("startAttempt"),profile.optBoolean("externalStart"))
                 unownedUsbReported=false
-                ui.edit().putString("watchId",profile.getString("watchId")).apply()
                 LocalAdbSession.rememberRegion(c,profile)
             }else{
                 if(!owns(c,binder))return false
@@ -335,12 +345,17 @@ object WatchClient {
                 attaching.countDown()
             }else if(!owner.needsInitialTargets&&owner.retryOnContact.isEmpty())return true
         }
+        // No journal I/O on the helper's initial handshake. Only the empty initial packet
+        // may take this path. The next ordinary state call revalidates the owner and settings.
+        if(deferTargets)return true
         synchronized(owner){
             val targets=if(owner.needsInitialTargets)attachTargets(JournalStore(c).entries(),owner.sameHelper) else emptySet()
             synchronized(queueLock){
                 if(current!==owner||!owns(c,binder))return false
                 val work=targets+owner.retryOnContact
                 if(work.isNotEmpty()&&!signal(c,work))return false
+                // If the host dies between the two calls the next host must still scan a new helper.
+                if(owner.needsInitialTargets)ui.edit().putString("watchId",owner.profile.getString("watchId")).apply()
                 owner.needsInitialTargets=false
                 owner.retryOnContact.clear()
             }
@@ -531,6 +546,8 @@ object WatchClient {
     /** Start only during a visible app visit, through the existing authenticated wireless path. Never turn USB ON. */
     /** [afterRestart]: the opted-in restart/death jobs may start without a visible screen. */
     internal fun ensureStarted(c:Context,userAction:Boolean=false,afterRestart:Boolean=false,
+                      safetyToken:String?=null,once:String?=null,
+                      origin:WatchEvidence.Origin=if(afterRestart)WatchEvidence.Origin.AUTOMATIC else WatchEvidence.Origin.VISIT,
                       onWait:((StartWait)->Unit)?=null,onBlocked:((WatchRecoveryJob.Block)->Unit)?=null,
                       stillWanted:()->Boolean={true}):Boolean {
         if(!stillWanted())return false
@@ -545,7 +562,7 @@ object WatchClient {
         }
         if (afterRestart) {
             // Avoid a cold 90-second wait when the persisted budget already forbids another automatic try.
-            WatchRecoveryJob.automaticBlock(c, record=false)?.let { block ->
+            WatchRecoveryJob.automaticBlock(c, record=false, safetyToken=safetyToken, once=once)?.let { block ->
                 WatchEvidence.blocked(c,"AUTO_RECOVERY_PAUSED",block)
                 onBlocked?.invoke(block)
                 return available(c)
@@ -585,9 +602,12 @@ object WatchClient {
             if(withdrawal=="USB_UNREADABLE"||withdrawal=="DEBUGGING_UNREADABLE")onWait?.invoke(StartWait.UsbRead)
             return available(c)
         }
+        fun admitted(shizuku:Boolean) {
+            WatchEvidence.admitted(c,attempt.toString(),origin,shizuku,afterRestart)
+        }
         fun automaticAllowed():Boolean {
             if(!afterRestart)return true
-            val block=WatchRecoveryJob.automaticBlock(c, record=true)?:return true
+            val block=WatchRecoveryJob.automaticBlock(c, record=true, safetyToken=safetyToken, once=once)?:return true
             // A refused background attempt must not impose a new cooldown on a Home visit.
             synchronized(queueLock){lastStart=0}
             WatchEvidence.blocked(c,"AUTO_RECOVERY_PAUSED",block)
@@ -611,6 +631,7 @@ object WatchClient {
                 if(!wanted())return withdrawn()
                 if(!ShizukuStart.chosen(c)){withdrawal="VISIT_ENDED";return withdrawn()}
                 if(!automaticAllowed())return false
+                admitted(true)
                 stage="RESIDENT_LAUNCH"
                 WatchEvidence.entered(c,attempt.toString(),stage)
                 val started=ShizukuStart.launch(c){
@@ -637,6 +658,7 @@ object WatchClient {
             }
             if(!wanted())return withdrawn()
             if(!automaticAllowed())return false
+            admitted(false)
             WatchEvidence.entered(c,attempt.toString(),stage)
             var launched=false
             WirelessWork.run(c,true,hold=false,forceWireless=true,noScreen=afterRestart,stillWanted={
@@ -814,6 +836,7 @@ object WatchClient {
                             val needsTimer=mutableSetOf<String>()
                             try {
                                 val readyAt=SystemClock.elapsedRealtime();val firstRead=HashMap<String,Long>();val rewrote=HashSet<String>()
+                                val holds=mutableMapOf<String,Int>()
                                 val started=SystemClock.elapsedRealtime()
                                 val wall=System.currentTimeMillis()
                                 val confirmedWrites=HashSet<String>()
@@ -841,6 +864,7 @@ object WatchClient {
                                             " attempts="+summary.attempts+" verified="+summary.verified)
                                     },
                                     onSkip={pkgs,reason->
+                                        if(reason!="stillHidden")holds[reason]=(holds[reason]?:0)+pkgs.size
                                         if(reason==WatchEngine.INTERRUPTED)settled+=pkgs else {
                                             handled+=pkgs
                                             synchronized(queueLock){checked+=pkgs}
@@ -884,6 +908,7 @@ object WatchClient {
                                             WatchLog.event("timing","pkg=${result.packageName} ok=${result.success} toWorker=${workerAt-signalAt}ms lockWait=${lockAt-workerAt}ms connect=${readyAt-lockAt}ms checks=${doneAt-(firstRead[result.packageName]?:readyAt)}ms total=${doneAt-signalAt}ms verifiedWrite=${result.success&&result.packageName in rewrote}")
                                             ReapplyHistoryStore(c).record(result,ReapplySource.BACKGROUND,rewrote=result.packageName in rewrote)})
                                 if(firstRead.isNotEmpty())WatchDiagnostics.watchWork(c,firstRead.size,confirmedWrites.size)
+                                if(holds.isNotEmpty())WatchDiagnostics.watchHolds(c,holds)
                                 // Every app of this round, not only those with a result: the watch passes over some without one
                                 // (an old record it cannot take, the retry delay, a check cut short; Claude review 2026-10-31).
                                 // An interrupted hide just settled as "hide again" goes straight into the next round (no notice in between).

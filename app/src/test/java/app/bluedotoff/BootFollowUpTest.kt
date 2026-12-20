@@ -97,6 +97,142 @@ class BootFollowUpTest {
                 ReapplySource.RESTART,{true},true,{},plan.rows.mapValues{it.value.identity},BatchHelpers{it(port)},pinned=plan.rows)
         }finally{done.set(true);clock.join()}
     }
+    private fun generation()=org.json.JSONObject(java.io.File(c.noBackupFilesDir,"original-bit-journal.json").readText()).getLong("generation")
+
+    @Test fun onlyUnchangedVerifiedPinnedBootRowSkipsRedundantSave(){
+        val port=Port()
+        val rows=listOf(entry(0),entry(1),entry(2).copy(state=TargetState.NEEDS_REAPPLY_UPDATE),
+            entry(3).copy(invariantDigest="old"),entry(4).copy(settlingVerified=false),entry(5).copy(bootSession="count:1"))
+        rows.forEachIndexed{i,e->
+            assertTrue(store.commit(e))
+            if(i!=1)port.current[i]=snapshot(i,0)
+        }
+        val before=generation()
+        val result=execute(port,RestartBatch.plan(store.entries()))
+        assertEquals(rows.size,result.results.count{it.success})
+        assertEquals(listOf(packages[1]),port.writes)
+        assertEquals(11L,generation()-before)
+        for(i in rows.indices){
+            val checks=port.phases.filter{it.first==packages[i]}.map{it.second}
+            assertTrue(checks.containsAll(listOf("immediate","settled_500ms","settled_1500ms")))
+            val after=store.entries().single{it.identity==identities[i]}
+            assertEquals(rows[i].originalBit,after.originalBit)
+            assertTrue(after.settlingVerified && after.state==TargetState.APPLIED)
+        }
+    }
+
+    private fun window(port:Port, row:Entry, journal:Journal=store, restart:Boolean=true, pinned:Boolean=true,
+                       during:(Long)->Unit={}):HideWindowOutcome {
+        var time=0L
+        val p=row.identity.packageName
+        val selection=AutomaticReapply(mapOf(p to row.identity),if(pinned)mapOf(p to row) else emptyMap(),restart)
+        val engine=SafetyEngine(port,journal,{42L},{"count:1"},wait={time+=it;during(time)},automaticReapply=selection)
+        return engine.userHideWindow(listOf(p),elapsed={time})
+    }
+
+    @Test fun interruptionLeavesBootMarkerAndFollowUpStillVerifies(){
+        val row=entry(0).copy(originalBit=0,changedByUs=false)
+        val port=Port().apply{current[0]=snapshot(0,0)}
+        assertTrue(store.commit(row))
+        class ProcessLost:Error()
+        assertThrows(ProcessLost::class.java){window(port,row){if(it==1500L)throw ProcessLost()}}
+        assertEquals(listOf(row),JournalStore(c).entries())
+        assertEquals(listOf(packages[0]),RestartBatch.plan(store.entries()).names)
+        assertTrue(window(port,row).results.single().success)
+        val saved=store.entries().single()
+        assertEquals(0,saved.originalBit)
+        assertFalse(saved.changedByUs)
+        assertTrue(port.writes.isEmpty())
+    }
+
+    @Test fun lateResetAndChangedOwnerNeverTakeTheNoWritePathToSuccess(){
+        val port=Port()
+        for(i in 0..1){
+            val row=entry(i)
+            assertTrue(store.commit(row))
+            port.current[i]=snapshot(i,0)
+            val result=window(port,row){time->
+                if(time==1500L)port.current[i]=if(i==0)snapshot(i) else snapshot(i,0).copy(peers=listOf(packages[i],"other"))
+            }
+            assertFalse(result.results.single().success)
+            val saved=store.entries().single{it.identity==row.identity}
+            assertEquals(if(i==0)TargetState.FAILED_SAFE else TargetState.NEEDS_REVIEW,saved.state)
+            assertEquals(i==0,saved.retryHide)
+            assertEquals(FailureEvidence.Setter.NOT_INVOKED,saved.lastFailure?.setter)
+            assertEquals(row.originalBit,saved.originalBit)
+        }
+        assertTrue(port.writes.isEmpty())
+    }
+
+    @Test fun newerRestoreExclusionOrCommitFailureCannotBecomeSuccess(){
+        val port=Port()
+        for(i in 0..3){
+            val row=entry(i)
+            assertTrue(store.commit(row))
+            port.current[i]=snapshot(i,0)
+            val journal=if(i==2)JournalStore(c,object:JournalFileIo(){
+                override fun publish(file:java.io.File,bytes:ByteArray){throw java.io.IOException("full")}
+            }) else store
+            val result=window(port,row,journal){time->
+                if(time==500L)when(i){
+                    0->assertTrue(store.requestRestores(listOf(row)))
+                    1->{
+                        val review=row.copy(state=TargetState.NEEDS_REVIEW)
+                        assertTrue(store.commit(review))
+                        assertTrue(store.changeManagement(listOf(review),true))
+                    }
+                    3->{assertTrue(store.requestRestores(listOf(row)));port.current[i]=snapshot(i)}
+                }
+            }
+            assertTrue(result.infrastructureFailure)
+            assertFalse(result.results.single().success)
+            assertEquals(row,result.results.single().entry)
+            val after=store.entries().single{it.identity==row.identity}
+            when(i){
+                1->assertTrue(after.managementExcluded)
+                2->assertEquals(row,after)
+                else->assertTrue(after.restoreRequested)
+            }
+        }
+        assertTrue(port.writes.isEmpty())
+    }
+
+    @Test fun jobStopDrainsOnlyInFlightVerificationsAndRetainsUntouchedMarkers(){
+        val port=Port()
+        val rows=packages.indices.associate{packages[it] to entry(it)}
+        rows.values.forEachIndexed{i,e->assertTrue(store.commit(e));port.current[i]=snapshot(i,0)}
+        var time=0L
+        var allowed=true
+        val verified=mutableListOf<String>()
+        val engine=SafetyEngine(port,store,{42L},{"count:1"},wait={time+=it;allowed=false},
+            observe={phase,s,_->if(phase=="settled_1500ms")verified+=s.identity.packageName},
+            automaticReapply=AutomaticReapply(rows.mapValues{it.value.identity},rows,backgroundRestart=true))
+        val out=engine.userHideWindow(packages,canStart={allowed},elapsed={time})
+        assertTrue(out.stopped)
+        assertEquals(HideWindowOutcome.MAX_IN_FLIGHT,out.started)
+        assertEquals(packages.take(out.started),verified)
+        assertTrue(out.results.all{it.success})
+        val tail=packages.drop(out.started)
+        assertEquals(rows.filterKeys{it in tail},RestartBatch.plan(store.entries()).rows)
+        assertTrue(port.writes.isEmpty())
+    }
+
+    @Test fun foregroundUnpinnedAndActualWriteStillSavePendingBeforeVerification(){
+        val port=Port()
+        for(i in 0..2){
+            val row=entry(i)
+            assertTrue(store.commit(row))
+            if(i!=2)port.current[i]=snapshot(i,0)
+            val before=generation()
+            val result=window(port,row,restart=i!=0,pinned=i!=1){
+                assertEquals(TargetState.PENDING_HIDE,store.entries().single{it.identity==row.identity}.state)
+            }
+            assertTrue(result.results.single().success)
+            assertEquals(2L,generation()-before)
+        }
+        assertEquals(listOf(packages[2]),port.writes)
+    }
+
     @Test fun preflightFailureStopsOneWindowButFreshBatchCompletesUntouchedTail(){
         repeat(4){assertTrue(store.commit(entry(it)))}
         val port=Port().apply{broken=0}

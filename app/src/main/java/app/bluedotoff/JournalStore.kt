@@ -9,7 +9,7 @@ import org.json.JSONObject
 import java.io.File
 
 /** Latest verified journal copies preserve complete restore evidence and user intent. */
-class JournalStore internal constructor(context: Context, io: JournalFileIo) : Journal {
+class JournalStore internal constructor(context: Context, io: JournalFileIo) : BootVerificationJournal {
     constructor(context: Context) : this(context, JournalFileIo())
     private val base = File(context.noBackupFilesDir, "original-bit-journal.json")
     private val path = base.canonicalPath
@@ -51,10 +51,18 @@ class JournalStore internal constructor(context: Context, io: JournalFileIo) : J
             }
         }
     }
-    override fun commit(entry: Entry): Boolean = synchronized(lock) {
+    override fun commit(entry: Entry): Boolean = replace(entry,null)
+    override fun finishUnchanged(expected:Entry,result:Entry):Boolean =
+        expected.state==TargetState.NEEDS_REAPPLY_BOOT && expected.needsReapply &&
+            expected.identity==result.identity && expected.originalBit==result.originalBit &&
+            expected.groupIdentities.isEmpty() && result.groupIdentities.isEmpty() && replace(result,expected)
+
+    private fun replace(entry:Entry,expected:Entry?):Boolean = synchronized(lock) {
         val t=System.nanoTime()
         try {
-            val before=read();requireManagementUnchanged(before,listOf(entry))
+            val before=read()
+            if(expected!=null)require(expected in before)
+            requireManagementUnchanged(before,listOf(entry))
             val all = before.filterNot { it.identity.packageName == entry.identity.packageName && it.identity.userId == entry.identity.userId } + entry
             write(all)
         } catch (_: Exception) { false }.also{Perf.add("journalCommit",t)}
@@ -64,6 +72,26 @@ class JournalStore internal constructor(context: Context, io: JournalFileIo) : J
         require(entries.all{it.groupIdentities==entries.first().groupIdentities}&&entries.map{it.identity}.sortedBy{it.packageName}==entries.first().groupIdentities)
         val before=read();requireManagementUnchanged(before,entries)
         val names=entries.map{it.identity.packageName}.toSet();write(before.filterNot{it.identity.userId==0&&it.identity.packageName in names}+entries)
+    }catch(_:Exception){false}}
+    /** One durable publication for the intent only. Actual writes still use the per-unit safety engine. */
+    override fun requestRestores(expected:List<Entry>):Boolean=synchronized(lock){try {
+        val before=read()
+        val names=expected.associateBy{it.identity.packageName}
+        require(names.size==expected.size && names.isNotEmpty())
+        require(expected.all{it.identity.userId==0 && it.enabled && !it.managementExcluded && it in before})
+        for(e in expected) {
+            val group=e.groupIdentities
+            if(group.isNotEmpty()) {
+                require(group.size in 2..SharedGroupPolicy.MAX_MEMBERS && e.identity in group)
+                require(group.map{it.packageName}.distinct().size==group.size)
+                require(group.all{id->names[id.packageName]?.let{it.identity==id && it.groupIdentities==group}==true})
+            }
+        }
+        val after=before.map { e ->
+            if(e.identity.userId==0 && e.identity.packageName in names) e.copy(restoreRequested=true,retryHide=false) else e
+        }
+        requireManagementUnchanged(before,after)
+        write(after)
     }catch(_:Exception){false}}
     /** Only mark complete, unchanged records from a live post-boot read. Never replace a newer choice. */
     internal fun markReturned(expected:List<Entry>,stillWanted:()->Boolean):Boolean=synchronized(lock) {

@@ -58,6 +58,7 @@ class HomeReapplyRenderTest {
         val review = ReapplyReviewState(rows = listOf(
             ReapplyReviewRow(listOf("demo.restore"), "Weather", restoreRequested = true),
             ReapplyReviewRow(listOf("demo.other"), "Maps"),
+            ReapplyReviewRow(listOf("demo.restore2"), "Music", restoreRequested = true),
             ReapplyReviewRow(listOf("demo.blocked"), "Home", reason = "현재 앱 상태를 확인하지 못했어요.")
         ), loading = false, generation = 1)
         var opens = 0
@@ -79,12 +80,19 @@ class HomeReapplyRenderTest {
         compose.onNodeWithText(if (english) "Apps to reapply" else "다시 적용할 앱").assertExists()
         compose.onNodeWithText(if (english) "Could not check the current app state." else "현재 앱 상태를 확인하지 못했어요.").performScrollTo().assertExists()
         captureDialog("$name-select")
+        compose.onNode(isToggleable() and hasText("Weather")).performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText(if (english) "2 selected · Next" else "2개 선택 · 다음").performClick()
         compose.onNodeWithText(if (english) "Reapply to 2" else "2개 재적용").assertIsNotEnabled()
         captureDialog("$name-confirm")
         compose.onNode(isToggleable() and hasText(if (english) "I agree to cancel the restore request and hide again" else "복원 요청을 취소하고 다시 숨기는 데 동의해요")).performScrollTo().performClick()
+        compose.onNodeWithText(UiText.text(controller.get(),"앱 다시 고르기")).performClick()
+        compose.onNode(isToggleable() and hasText("Weather")).performScrollTo().assertIsOn().performClick()
+        compose.onNode(isToggleable() and hasText("Music")).performScrollTo().assertIsOff().performClick()
+        compose.onNodeWithText(if (english) "2 selected · Next" else "2개 선택 · 다음").performClick()
+        compose.onNodeWithText(if (english) "Reapply to 2" else "2개 재적용").assertIsNotEnabled()
+        compose.onNode(isToggleable() and hasText(if (english) "I agree to cancel the restore request and hide again" else "복원 요청을 취소하고 다시 숨기는 데 동의해요")).performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText(if (english) "Reapply to 2" else "2개 재적용").performClick()
-        compose.runOnIdle { assertEquals(setOf("demo.restore", "demo.other"), applied) }
+        compose.runOnIdle { assertEquals(setOf("demo.restore2", "demo.other"), applied) }
     }
 
     private fun captureDialog(name: String) {

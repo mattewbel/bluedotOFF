@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="182" viewBox="0 0 360 182" role="img" aria-labelledby="title description">
+<title id="title">Wireless debugging</title>
+<desc id="description">Turn on Wireless debugging in Developer options.</desc>
+<rect width="360" height="182" rx="20" fill="#f3f5f9"/>
+<g font-family="sans-serif" fill="#1e2431">
+<text x="20" y="32" font-size="17">‹  Developer options</text>
+<rect x="14" y="48" width="332" height="42" rx="12" fill="#ffffff"/>
+<text x="26" y="69.0" font-size="14" dominant-baseline="central">USB debugging</text>
+<rect x="14" y="94" width="332" height="42" rx="12" fill="#ffffff" stroke="#356aff" stroke-width="2"/>
+<text x="26" y="115.0" font-size="14" dominant-baseline="central">Wireless debugging</text>
+<rect x="294" y="104.0" width="40" height="22" rx="11" fill="#356aff"/><circle cx="323" cy="115.0" r="8" fill="#ffffff"/>
+<text x="20" y="170" font-size="11" fill="#555555">Example · Tap the highlighted item</text>
+</g></svg>

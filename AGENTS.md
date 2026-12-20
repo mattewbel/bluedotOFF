@@ -5,14 +5,14 @@ Instructions and handoff notes for coding agents (Codex, Claude Code, …) worki
 ## What this is
 
 An Android app (Samsung One UI 9 / Android 17, SDK 37) that hides the blue location indicator for user-selected apps
-by changing one FINE-location permission flag (`0x100`) through an on-device Local ADB connection (wireless debugging).
-User manual: `README.md`. Development history: `docs/CHANGELOG.md` and the `docs/Phase-*` / `docs/test.*` reports.
+by changing one FINE-location permission flag (`0x100`). Connection methods include on-device wireless debugging,
+a PC over USB and non-root Shizuku. See [setup](docs/guide/README.en.md), the [user manual](docs/manual.md),
+[한국어 사용 설명서](docs/manual.ko.md) and the [development history](docs/CHANGELOG.md).
 
 This public repository was created on 2026-10-09 from the private development repository (its `bluedotOFF/` folder),
 which also holds research material and device logs that are intentionally not published. The release signing key lives
 outside this repository in `../.private/` (read by `app/build.gradle.kts`): never read it into output, copy, commit or delete it.
 
-The owner is not a professional developer and is happy with the current behavior.
 **Preserve existing functionality.** Prefer small, reversible changes and verify with the full test command below.
 
 ## Build and verify (run from the repository root)
@@ -21,8 +21,8 @@ The owner is not a professional developer and is happy with the current behavior
 .\gradlew.bat :core:test :app:testLocalDebugUnitTest :app:testLocalReleaseUnitTest :app:assembleLocalDebug :app:assembleLocalRelease :app:lintLocalDebug :app:lintLocalRelease
 ```
 
-Expected for 1.3.0 (2026-11-01): core 402 tests, app debug 606, app release 606, all passing; lint 0 errors,
-109 warnings per variant. `scripts/finalize.py` and `scripts/package_source.py` write into `artifacts/`, which holds the
+Verified for 2.0.0 (build 135) with 532 core tests, 1,428 app debug tests and 1,428 app release tests passing.
+Lint reported 0 errors, 164 warnings and one hint per variant. `scripts/finalize.py` and `scripts/package_source.py` write into `artifacts/`, which holds the
 current release files. Do not run them for a build you do not intend to deliver, or they overwrite
 those files; bump `versionName`/`versionCode` in `app/build.gradle.kts` first.
 

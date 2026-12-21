@@ -21,6 +21,10 @@ Location permissions and location history stay as they are. bluedotOFF changes a
 - **For Galaxy phones on One UI 9 or later.** The developer verified the Galaxy Z Fold7. Other models are confirmed by user reports ([Tested devices](#tested-devices)). US models have been reported working too. On an unconfirmed model or after a system update the app shows a notice, and if the parts of Android it uses have changed, it stops without changing anything.
 - **Restore everything before uninstalling.** Tap Settings → **Restore before uninstalling** first. If you just uninstall, the hidden apps may stay hidden.
 
+## Updating to 2.0.1
+
+If you could not enable automatic management during Wi-Fi setup in 2.0.0, install 2.0.1 over the existing app and choose your preferred management option again. If you already finished setup, your choices stay in place.
+
 ## Updating to 2.0.0
 
 **Install the APK over your existing app.** Version 2.0.0 continues to use your 1.4.0 restore records and watch preferences. When you request a restore for several apps, bluedotOFF records the request together and verifies each result separately. Some apps may still need a manual check.

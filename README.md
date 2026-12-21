@@ -5,7 +5,7 @@
 
 **Hide the blue location dot for apps you trust on your Galaxy.** Location permissions and usage history stay intact.
 
-**[Download the 2.0.0 APK](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.0/bluedotOFF-2.0.0-release.apk)** · [Latest release](https://github.com/mattewbel/bluedotOFF/releases/latest)<br>
+**[Download the 2.0.1 APK](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.1/bluedotOFF-2.0.1-release.apk)** · [Latest release](https://github.com/mattewbel/bluedotOFF/releases/latest)<br>
 [Setup guide](docs/guide/README.en.md) · [User manual](docs/manual.md)
 
 Samsung One UI 9 or later · Android 17 or later · ARM64 · No root, ads or tracking
@@ -22,7 +22,7 @@ Apps like Maps and Weather can keep using location without showing their blue do
 
 ## First install
 
-1. Select **Download the 2.0.0 APK** above, then open and install it. On the GitHub release page, look under **Assets** for the file ending in `-release.apk`.
+1. Select **Download the 2.0.1 APK** above, then open and install it. On the GitHub release page, look under **Assets** for the file ending in `-release.apk`.
 2. For most phones, tap **Start with Wi-Fi**. Follow the [illustrated guide](docs/guide/README.en.md) for Developer options and pairing.
 3. Choose a management method and start with **Regular apps**. On Home, tap **Add apps**, pick apps you trust and tap **Review selected apps**. Only apps with precise location access are eligible.
 
@@ -106,6 +106,6 @@ See [LICENSE](LICENSE) for details. [Apache 2.0 rights already granted for 1.4.0
 <details>
 <summary>Verify a download and build from source</summary>
 
-Compare the APK's SHA-256 with the [official checksum](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.0/bluedotOFF-2.0.0-checksums.txt). [Build and test](docs/manual.md#for-developers) · [Changelog in Korean](docs/CHANGELOG.md) · [Contributor notes](AGENTS.md)
+Compare the APK's SHA-256 with the [official checksum](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.1/bluedotOFF-2.0.1-checksums.txt). [Build and test](docs/manual.md#for-developers) · [Changelog in Korean](docs/CHANGELOG.md) · [Contributor notes](AGENTS.md)
 
 </details>

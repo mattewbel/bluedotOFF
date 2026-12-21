@@ -1,6 +1,9 @@
 package app.bluedotoff
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
@@ -11,6 +14,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
@@ -26,11 +30,20 @@ class KeptConnectionTest {
         val sent=mutableListOf<AdbPacket>()
         @Volatile var closes=0
         fun packet(p:AdbPacket){p.encode().forEach{incoming.add(it)}}
-        override fun write(bytes:ByteArray){sent+=AdbPacket.decode(bytes.copyOfRange(0,24),bytes.copyOfRange(24,bytes.size))}
+        var onGrant:()->Unit={}
+        var grantRequests=0
+        override fun write(bytes:ByteArray){
+            val packet=AdbPacket.decode(bytes.copyOfRange(0,24),bytes.copyOfRange(24,bytes.size))
+            sent+=packet
+            if(packet.command==AdbPacket.WRTE && "GRANT_SELF_WIRELESS_PERMISSION" in packet.payload.decodeToString()){
+                grantRequests++
+                onGrant()
+            }
+        }
         override fun read(length:Int):ByteArray{if(incoming.size<length)throw IOException("fixture EOF");return ByteArray(length){incoming.removeFirst()}}
         override fun startTls(){}
         override fun close(){closes++}
-        fun helper(local:Int){
+        fun helper(local:Int,grantReply:Boolean?=null){
             val remote=local+100
             packet(AdbPacket(AdbPacket.OKAY,remote,local))
             packet(AdbPacket(AdbPacket.OKAY,remote,local))
@@ -40,6 +53,13 @@ class KeptConnectionTest {
             val reply=HelperFrames.request(JSONObject().put("ok",true).put("result",profile).toString().toByteArray())
             val shell=ByteBuffer.allocate(5+reply.size).order(ByteOrder.LITTLE_ENDIAN).put(1).putInt(reply.size).put(reply).array()
             packet(AdbPacket(AdbPacket.WRTE,remote,local,shell))
+            if(grantReply!=null){
+                packet(AdbPacket(AdbPacket.OKAY,remote,local))
+                val result=JSONObject().put("granted",grantReply)
+                val grant=HelperFrames.request(JSONObject().put("ok",true).put("result",result).toString().toByteArray())
+                packet(AdbPacket(AdbPacket.WRTE,remote,local,ByteBuffer.allocate(5+grant.size)
+                    .order(ByteOrder.LITTLE_ENDIAN).put(1).putInt(grant.size).put(grant).array()))
+            }
             packet(AdbPacket(AdbPacket.OKAY,remote,local))
             packet(AdbPacket(AdbPacket.WRTE,remote,local,byteArrayOf(3,1,0,0,0,0)))
             packet(AdbPacket(AdbPacket.CLSE,remote,local))
@@ -71,6 +91,130 @@ class KeptConnectionTest {
         Settings.Global.putInt(context.contentResolver,"adb_wifi_enabled",1)
         context.getSharedPreferences("local-adb",0).edit().putString("pairedGuid","fixture-not-a-key").commit()
         File(context.noBackupFilesDir,"local-adb-identity.enc").writeBytes(byteArrayOf())
+    }
+    // Exercise the real setup, wireless lease and permission gate. Only the wire and OS grant are simulated.
+    private fun management(reply:Boolean?,test:(AndroidSetupRuntime,WirelessControls,Wire)->Unit){
+        cleanup()
+        val app=context
+        val wire=Wire()
+        try{
+            seedPairingPresence()
+            shadowOf(app).denyPermissions(WirelessControls.PERMISSION)
+            val cm=app.getSystemService(ConnectivityManager::class.java)
+            val network=checkNotNull(cm.activeNetwork)
+            val caps=NetworkCapabilities()
+            NetworkCapabilities::class.java.getMethod("addTransportType",Int::class.javaPrimitiveType).invoke(caps,NetworkCapabilities.TRANSPORT_WIFI)
+            NetworkCapabilities::class.java.getMethod("addCapability",Int::class.javaPrimitiveType).invoke(caps,NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            shadowOf(cm).setNetworkCapabilities(network,caps)
+            shadowOf(cm).setLinkProperties(network,LinkProperties().apply{interfaceName="wlan0"})
+            ForegroundState.started()
+            keep(wire)
+            wire.helper(2,reply)
+            val runtime=AndroidSetupRuntime(app)
+            runtime.initializeOnboarding()
+            val controls=WirelessControls(app)
+            assertTrue(runtime.developer && runtime.wifiConnected && runtime.paired && runtime.wireless && !runtime.busy)
+            assertFalse(controls.granted || controls.consent || runtime.managementChoiceResolved)
+            test(runtime,controls,wire)
+        }finally{cleanup()}
+    }
+    @Test fun freshAutomaticSetupReachesGrantOnceAndOnlyFinishesAfterVerification()=management(true){runtime,controls,wire->
+        val ui=context.getSharedPreferences("ui-state",0)
+        wire.onGrant={
+            assertTrue("explicit consent required before grant",controls.consent)
+            assertFalse(runtime.managementChoiceResolved)
+            assertFalse(ui.getBoolean("managementChoiceResolved",false))
+            shadowOf(context).grantPermissions(WirelessControls.PERMISSION)
+        }
+        runtime.enableManagement(45678)
+        assertEquals(1,wire.grantRequests)
+        assertTrue(controls.consent && controls.granted && ui.getBoolean("managementChoiceResolved",false))
+        assertTrue(ui.getBoolean("autoReapply",false))
+        assertFalse(LocalAdbSession.holdsConnection)
+    }
+    @Test fun rejectedGrantRestoresFreshChoice()=management(false){runtime,controls,wire->
+        assertTrue(runCatching{runtime.enableManagement(45678)}.isFailure)
+        assertEquals(1,wire.grantRequests)
+        assertFalse(controls.consent || controls.granted || runtime.managementChoiceResolved)
+        assertFalse(context.getSharedPreferences("ui-state",0).contains("autoReapply"))
+    }
+    @Test fun positiveReplyWithoutSystemPermissionDoesNotResolveSetup()=management(true){runtime,controls,wire->
+        assertTrue(runCatching{runtime.enableManagement(45678)}.isFailure)
+        assertEquals(1,wire.grantRequests)
+        assertFalse(controls.consent || controls.granted || runtime.managementChoiceResolved)
+    }
+    @Test fun interruptedFreshConsentStillAllowsRetryAfterRestart()=management(true){_,controls,wire->
+        controls.setConsent(true)
+        val restarted=AndroidSetupRuntime(context)
+        restarted.initializeOnboarding()
+        assertFalse(restarted.managementChoiceResolved)
+        wire.onGrant={shadowOf(context).grantPermissions(WirelessControls.PERMISSION)}
+        restarted.enableManagement(45678)
+        assertEquals(1,wire.grantRequests)
+        assertTrue(controls.granted && controls.consent && restarted.managementChoiceResolved)
+    }
+    @Test fun interruptedSetupThenFailedRetryCanStillSwitchToManual()=management(false){_,controls,wire->
+        controls.setConsent(true)
+        val restarted=AndroidSetupRuntime(context)
+        restarted.initializeOnboarding()
+        assertFalse(restarted.managementChoiceResolved)
+        assertTrue(runCatching{restarted.enableManagement(45678)}.isFailure)
+        assertEquals(1,wire.grantRequests)
+        assertFalse(restarted.managementChoiceResolved)
+        restarted.skipManagement()
+        assertFalse(controls.consent || controls.granted)
+        assertTrue(restarted.managementChoiceResolved)
+        assertFalse(context.getSharedPreferences("ui-state",0).getBoolean("autoReapply",true))
+    }
+    @Test fun interruptedSetupThenManualChoiceClearsIncompleteConsent()=management(null){_,controls,wire->
+        controls.setConsent(true)
+        val restarted=AndroidSetupRuntime(context)
+        restarted.initializeOnboarding()
+        assertFalse(restarted.managementChoiceResolved)
+        restarted.skipManagement()
+        assertFalse(controls.consent || controls.granted)
+        assertTrue(restarted.managementChoiceResolved)
+        assertEquals(0,wire.grantRequests)
+    }
+    @Test fun completedSetupDoesNotLoseExistingConsentWhenPermissionIsMissing()=management(null){_,controls,wire->
+        val ui=context.getSharedPreferences("ui-state",0)
+        ui.edit().putBoolean("managementChoiceResolved",true).putBoolean("autoReapply",true).commit()
+        controls.setConsent(true)
+        val existing=AndroidSetupRuntime(context)
+        existing.initializeOnboarding()
+        assertTrue(existing.managementChoiceResolved)
+        existing.skipManagement()
+        assertTrue(controls.consent && ui.getBoolean("autoReapply",false))
+        assertEquals(0,wire.grantRequests)
+    }
+    @Test fun existingConsentSurvivesFailedPermissionRenewal()=management(false){runtime,controls,wire->
+        controls.setConsent(true)
+        assertTrue(runCatching{runtime.enableManagement(45678)}.isFailure)
+        assertEquals(1,wire.grantRequests)
+        assertTrue(controls.consent)
+        assertFalse(controls.granted)
+    }
+    @Test fun existingPermissionSkipsGrantAndPreservesReapplyOptOut()=management(null){runtime,controls,wire->
+        val ui=context.getSharedPreferences("ui-state",0)
+        ui.edit().putBoolean("autoReapply",false).commit()
+        shadowOf(context).grantPermissions(WirelessControls.PERMISSION)
+        runtime.enableManagement(45678)
+        assertEquals(0,wire.grantRequests)
+        assertTrue(controls.consent && controls.granted && ui.getBoolean("managementChoiceResolved",false))
+        assertFalse(ui.getBoolean("autoReapply",true))
+    }
+    @Test fun manualSetupDoesNotRequestAutomaticPermission()=management(null){runtime,controls,wire->
+        runtime.skipManagement()
+        assertEquals(0,wire.grantRequests)
+        assertTrue(runtime.managementChoiceResolved)
+        assertFalse(controls.consent || controls.granted)
+        assertFalse(context.getSharedPreferences("ui-state",0).getBoolean("autoReapply",true))
+    }
+    @Test fun backgroundSetupCannotRequestAutomaticPermission()=management(null){runtime,controls,wire->
+        ForegroundState.stopped()
+        assertTrue(runCatching{runtime.enableManagement(45678)}.isFailure)
+        assertEquals(0,wire.grantRequests)
+        assertFalse(controls.consent || controls.granted || runtime.managementChoiceResolved)
     }
     /** A socket close precedes the held-marker commit. Wait for the whole release before Robolectric
      * tears down the app and its preference queue, even when the next test runs in the same JVM. */

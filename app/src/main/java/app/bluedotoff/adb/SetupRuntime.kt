@@ -85,7 +85,8 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
             if(!current())throw java.util.concurrent.CancellationException()
         }
     }
-    override val managementChoiceResolved get()=ui.getBoolean("managementChoiceResolved",false)||WirelessControls(context).consent
+    // A fresh setup interrupted between consent and the grant still needs a choice.
+    override val managementChoiceResolved get()=ui.getBoolean("managementChoiceResolved",false)||WirelessControls(context).run{consent&&granted}
     // Record an explicit choice for a new installation. Never overwrite a returning user's own setting.
     private fun finishManagement(automatic:Boolean) {
         val choice=ui.edit().putBoolean("managementChoiceResolved",true)
@@ -93,7 +94,14 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
             choice.putBoolean("autoReapply",automatic)
         check(choice.commit())
     }
-    override fun skipManagement()=finishManagement(false)
+    override fun skipManagement(){
+        // If setup stopped between saving consent and getting permission, honour a manual retry.
+        if(!finalCheckResolved && !ui.getBoolean("managementChoiceResolved",true)){
+            val controls=WirelessControls(context)
+            if(controls.consent && !controls.granted)controls.setConsent(false)
+        }
+        finishManagement(false)
+    }
     override fun enableManagement(port:Int){
         check(app.bluedotoff.ForegroundState.active&&developer&&wifiConnected&&paired&&wireless&&!busy)
         val controls=WirelessControls(context)
@@ -103,10 +111,11 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
             WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=true,standalone=!pcStart,onCleanup={notice->
                 if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
             }){backend->
-                if(!controls.granted)backend.grantSelfAutomaticPermission()
-                // Only the explicit choice reaches this point. Commit after verification, before lease cleanup.
-                check(controls.granted)
+                // The foreground grant checks this explicit choice. Finish setup only after OS verification.
+                check(app.bluedotoff.ForegroundState.active)
                 if(!previousConsent)controls.setConsent(true)
+                if(!controls.granted)backend.grantSelfAutomaticPermission()
+                check(controls.granted)
             }
             check(controls.granted)
             finishManagement(true)

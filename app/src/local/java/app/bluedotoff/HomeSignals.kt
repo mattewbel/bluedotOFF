@@ -8,6 +8,31 @@ import android.os.Process
 import android.os.UserHandle
 import app.bluedotoff.core.*
 
+/** A completed full read is evidence only for the inventory actually observed. */
+internal fun fullReadCovered(entries:List<Entry>, snapshots:List<Snapshot>, unchanged:Boolean,
+                             confirmedAbsent:Set<Identity> = emptySet(), reconciled:List<Entry> = entries):Boolean {
+    if(!unchanged)return false
+    val observed=snapshots.associateBy{it.identity.packageName}
+    fun seen(id:Identity)=observed[id.packageName]?.let{id.sameInstall(it.identity)}==true
+    // Only explicit absence from this read counts. A saved MISSING_TARGET, a skipped read
+    // or a missing peer in a shared transaction is not sufficient evidence.
+    return entries.all { row ->
+        val id=row.identity
+        if(row.groupIdentities.isNotEmpty())seen(id)&&row.groupIdentities.all(::seen)
+        else if(id.packageName !in observed)id in confirmedAbsent
+        else if(seen(id))true
+        else {
+            // A new install can retire a single history row during this read. Count the
+            // observation only after reconciliation, never as proof of a successful hide.
+            val now=observed.getValue(id.packageName).identity
+            id !in confirmedAbsent && id.userId==now.userId && now.signers.isNotEmpty() &&
+                now.firstInstallTime>0 && now.firstInstallTime!=id.firstInstallTime &&
+                reconciled.any{it.identity==id && it.groupIdentities.isEmpty() &&
+                    !it.enabled && it.state==TargetState.INACTIVE_INSTALL}
+        }
+    }
+}
+
 /** A hint only. Never carry an Android callback over a pause, or accept another profile. */
 internal class HomePackageObserver(context:Context, private val changed:(String)->Unit) : AutoCloseable {
     private val launchers=context.getSystemService(LauncherApps::class.java)
@@ -51,16 +76,29 @@ internal class HomeSignals {
         fun current()=lease.valid && allowed()
     }
     private val queued=linkedMapOf<String,Entry>()
+    private var inFlight:Read?=null
     private val attempted=mutableSetOf<String>()
     private val awaitingConfirmation=mutableSetOf<String>()
     private var passes=0
     private var lease=Lease()
     fun pending()=queued.keys.toSet()
     fun discardPending(){ queued.clear() }
+    fun discardReviewed(packages:Set<String>){ packages.forEach { queued.remove(it) } }
+    /** Invalidate work already taken by a reader while retaining unconsumed hints. */
+    fun suspendReads(){
+        inFlight?.records?.forEach { (pkg,row) ->
+            if(pkg !in attempted && pkg !in queued)queued[pkg]=row
+        }
+        inFlight=null
+        lease.cancel()
+        lease=Lease()
+    }
+    fun finish(read:Read){if(inFlight===read)inFlight=null}
     fun cancel(){
         lease.cancel()
         lease=Lease()
         queued.clear()
+        inFlight=null
     }
     fun nextLink(){
         cancel()
@@ -107,7 +145,7 @@ internal class HomeSignals {
         queued.clear()
         if(selected.isEmpty() || passes>=MAX_PASSES || !model.allowsSignal() || !allowed())return null
         passes++
-        return Read(lease,selected,allowed)
+        return Read(lease,selected,allowed).also { inFlight=it }
     }
 }
 

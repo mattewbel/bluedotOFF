@@ -18,6 +18,7 @@ internal class HomeChanges {
     private var next = 0L
     fun changed(pkg:String) { stamps[pkg] = ++next }
     fun mark() = next
+    fun changedSince(mark:Long,packages:Set<String>)=packages.any { (stamps[it]?:0L)>mark }
     fun consumed(mark:Long, read:Set<String>?) {
         stamps.entries.removeAll { it.value <= mark && (read==null || it.key in read) }
     }
@@ -67,6 +68,14 @@ internal class HomeCheck {
     var observed:Set<String> = emptySet()
         private set
     fun recordRead(rows:Map<String,Snapshot?>) { observed=rows.keys.toSet() }
+    fun canDeferHistory(entries:List<Entry>,current:Map<String,Snapshot?>):Boolean =
+        current.isNotEmpty() && current.values.none{it==null} && entries.any { e ->
+            val pkg=e.identity.packageName
+            val snapshot=current[pkg]?:return@any false
+            snapshot.identity==e.identity && snapshot.bit==SENSITIVITY_BIT && e.enabled &&
+                !e.managementExcluded && !e.restoreRequested && !e.locationRetired &&
+                (e.needsReapply || returned[pkg]?.held==e)
+        }
     val hidden = mutableMapOf<String,Entry>()
     val returned = mutableMapOf<String,OpenRecheck>()
     // Retire all attempted rows (including missing ones) before adding successful reads.

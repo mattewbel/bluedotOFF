@@ -11,46 +11,63 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 /** Selection is deliberately scoped to a completed review, never to an older screen snapshot. */
 @Composable
-fun HomeReapplySheet(state: ReapplyReviewState, dismiss: () -> Unit, refresh: () -> Unit, apply: (Set<String>) -> Unit) {
+fun HomeReapplySheet(state: ReapplyReviewState, dismiss: () -> Unit, refresh: () -> Unit, apply: (Set<String>) -> Unit,
+                     openWifi: () -> Unit = {}) {
     val context = LocalContext.current
     fun t(value: String) = UiText.text(context, value)
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 24.dp)) {
-            Text(t("다시 적용할 앱"), style = MaterialTheme.typography.headlineSmall)
+            val hiddenOnly = !state.loading && !state.waitingForWifi && state.error.isBlank() &&
+                state.rows.isNotEmpty() && state.rows.all { it.hidden }
+            Text(t(if(hiddenOnly)"앱 확인 결과" else "다시 적용할 앱"), style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(12.dp))
-            when {
-                state.loading -> {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                        Text(t("앱 상태를 확인하고 있어요"))
+            if (state.loading || state.waitingForWifi || state.error.isNotBlank()) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).semantics { liveRegion = LiveRegionMode.Polite }) {
+                    when {
+                        state.waitingForWifi -> {
+                            Text(t("Wi-Fi에 연결하면 자동으로 확인할게요."))
+                            if (state.error.isNotBlank()) Text(t(state.error), style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(16.dp))
+                            Button(onClick = openWifi, modifier = Modifier.fillMaxWidth()) { Text(t("Wi-Fi 설정 열기")) }
+                            Spacer(Modifier.height(24.dp))
+                        }
+                        state.loading -> {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                Text(t("앱 상태를 확인하고 있어요"))
+                            }
+                            Spacer(Modifier.height(32.dp))
+                        }
+                        else -> {
+                            Text(t("앱 상태를 확인하지 못했어요."))
+                            Text(t(state.error), style = MaterialTheme.typography.bodySmall)
+                            Spacer(Modifier.height(16.dp))
+                            Button(onClick = refresh, modifier = Modifier.fillMaxWidth()) { Text(t("다시 확인")) }
+                            Spacer(Modifier.height(24.dp))
+                        }
                     }
-                    Spacer(Modifier.height(32.dp))
                 }
-                state.error.isNotBlank() -> {
-                    Text(t("앱 상태를 확인하지 못했어요."))
-                    Text(t(state.error), style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(16.dp))
-                    Button(onClick = refresh, modifier = Modifier.fillMaxWidth()) { Text(t("다시 확인")) }
-                    Spacer(Modifier.height(24.dp))
-                }
-                else -> key(state.generation, state.rows) {
-                    HomeReapplySelection(state.rows, refresh, apply)
-                }
+            } else key(state.generation, state.rows) {
+                HomeReapplySelection(state.rows, refresh, apply, dismiss)
             }
         }
     }
 }
 
 @Composable
-private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Unit, apply: (Set<String>) -> Unit) {
+private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Unit, apply: (Set<String>) -> Unit, dismiss: () -> Unit) {
     val context = LocalContext.current
     fun t(value: String) = UiText.text(context, value)
-    val eligible = rows.indices.filter { rows[it].reason.isBlank() && rows[it].packages.isNotEmpty() }.toSet()
+    val eligible = rows.indices.filter { rows[it].selectable }.toSet()
+    val allHidden = rows.isNotEmpty() && rows.all { it.hidden }
     val ordinary = eligible.filterNot { rows[it].restoreRequested }.toSet()
     var selected by remember { mutableStateOf(ordinary) }
     var confirming by remember { mutableStateOf(false) }
@@ -62,9 +79,10 @@ private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Un
     Column(Modifier.fillMaxWidth().heightIn(max = (context.resources.configuration.screenHeightDp * .72f).dp)) {
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
             if (!confirming) {
-                Text(t("확인된 앱을 골라 한 번에 다시 숨겨요."), style = MaterialTheme.typography.bodyMedium)
+                if (eligible.isNotEmpty()) Text(t("확인된 앱을 골라 한 번에 다시 숨겨요."), style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(12.dp))
-                if (eligible.isEmpty()) Text(t("지금 다시 적용할 수 있는 앱이 없어요."))
+                if (allHidden) Text(t("이미 숨겨져 있어요. 다시 적용할 필요가 없어요."), Modifier.padding(bottom=12.dp))
+                else if (eligible.isEmpty()) Text(t("지금 다시 적용할 수 있는 앱이 없어요."))
                 else if(ordinary.isNotEmpty()) {
                     Row(Modifier.fillMaxWidth().toggleable(value = ordinary.isNotEmpty() && ordinary.all { it in selected }, role = Role.Checkbox, onValueChange = { selected = if (it) selected + ordinary else selected - ordinary }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(t(if(ordinary==eligible)"전체 선택" else "복원 요청 외 모두 선택"), Modifier.weight(1f))
@@ -85,7 +103,7 @@ private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Un
                     } else {
                         Column(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
                             Text(row.label, style = MaterialTheme.typography.titleSmall)
-                            Text(t(row.reason.ifBlank { "앱 상태를 확인하지 못했어요." }), style = MaterialTheme.typography.bodySmall)
+                            Text(t(if(row.hidden) "숨김 확인" else row.reason.ifBlank { "앱 상태를 확인하지 못했어요." }), style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -118,7 +136,9 @@ private fun HomeReapplySelection(rows: List<ReapplyReviewRow>, refresh: () -> Un
             }
         }
         Spacer(Modifier.height(12.dp))
-        if (confirming) {
+        if (allHidden) {
+            Button(onClick = dismiss, modifier = Modifier.fillMaxWidth()) { Text(t("확인")) }
+        } else if (confirming) {
             Button(onClick = { apply(packages) }, enabled = packages.isNotEmpty() && (!hasRestore || acknowledged), modifier = Modifier.fillMaxWidth()) { Text(t("${packages.size}개 재적용")) }
             TextButton(onClick = { confirming = false; acknowledged = false }, modifier = Modifier.fillMaxWidth()) { Text(t("앱 다시 고르기")) }
         } else {

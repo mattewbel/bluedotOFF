@@ -216,6 +216,56 @@ class KeptConnectionTest {
         assertEquals(0,wire.grantRequests)
         assertFalse(controls.consent || controls.granted || runtime.managementChoiceResolved)
     }
+    @Test fun lostSetupDuringGrantDoesNotCommitAutomaticManagement()=management(true){runtime,controls,wire->
+        var current=true
+        wire.onGrant={shadowOf(context).grantPermissions(WirelessControls.PERMISSION);current=false}
+        assertTrue(runCatching{runtime.enableManagement(45678){current}}.isFailure)
+        assertEquals(1,wire.grantRequests)
+        assertFalse(controls.consent)
+        assertFalse(runtime.managementChoiceResolved)
+        assertFalse(BackgroundWatch.enabled(context))
+    }
+    @Test fun supersededCleanupDoesNotRetireNewDirectLease()=management(true){runtime,controls,wire->
+        wire.onGrant={
+            shadowOf(context).grantPermissions(WirelessControls.PERMISSION)
+            ShizukuStart.choose(context,true)
+            WirelessWork.changeRoute(context,confirmedDirect=true){
+                context.getSharedPreferences("ui-state",0).edit().putBoolean("pcStart",false).putBoolean("shizukuStart",false).commit()
+            }
+        }
+        runtime.enableManagement(45678)
+        assertTrue(controls.wireless)
+        assertTrue(WirelessWork.held(context))
+        assertFalse(WirelessWork.needsReview(context))
+    }
+    @Test fun directProofPreservesExistingShizukuTransportUntilSwitchCommits()=management(null){_,controls,_->
+        shadowOf(context).grantPermissions(WirelessControls.PERMISSION)
+        controls.setConsent(true)
+        ShizukuStart.choose(context,true)
+        try{
+            val proof=AndroidSetupRuntime(context,wirelessSetup=true)
+            proof.verifyConnection(45678,{},{true})
+            assertTrue(ShizukuStart.chosen(context))
+            assertTrue(controls.wireless)
+            assertFalse(WirelessWork.needsReview(context))
+            assertFalse(LocalAdbSession.holdsConnection)
+        }finally{ShizukuStart.choose(context,false)}
+    }
+    @Test fun abandonedStandaloneProofOnlyFlagsWirelessEnabledByThisSetup()=management(null){_,controls,_->
+        shadowOf(context).grantPermissions(WirelessControls.PERMISSION)
+        controls.setConsent(true)
+        ShizukuStart.choose(context,true)
+        try{
+            val proof=AndroidSetupRuntime(context,wirelessSetup=true)
+            proof.foregroundUse()
+            assertFalse(WirelessWork.needsReview(context))
+            Settings.Global.putInt(context.contentResolver,"adb_wifi_enabled",0)
+            proof.foregroundUse()
+            assertTrue(controls.wireless)
+            assertTrue(WirelessWork.needsReview(context))
+            assertFalse(WirelessWork.held(context))
+        }finally{ShizukuStart.choose(context,false)}
+    }
     /** A socket close precedes the held-marker commit. Wait for the whole release before Robolectric
      * tears down the app and its preference queue, even when the next test runs in the same JVM. */
     private fun releaseAndWait() {
@@ -247,6 +297,54 @@ class KeptConnectionTest {
             context.getSharedPreferences("wireless-management",0).edit().putBoolean("heldOn",true).commit()
             releaseAndWait()
             assertEquals(1,w.closes);assertFalse(LocalAdbSession.holdsConnection)
+        }finally{cleanup()}
+    }
+    @Test fun matchingIdleBatchUsesOneTransportAndNeverReplaysAfterEntry(){
+        cleanup();val w=Wire()
+        try{
+            seedPairingPresence()
+            shadowOf(context).grantPermissions(WirelessControls.PERMISSION)
+            context.getSharedPreferences("wireless-management",0).edit().putBoolean("enabled",true).commit()
+            ForegroundState.started();ForegroundState.resumed()
+            keep(w);w.helper(2);w.helper(3)
+            val epoch=LocalAdbSession.generation
+            assertTrue(LocalAdbSession.heldAt(45678,epoch))
+            assertFalse(LocalAdbSession.heldAt(45679,epoch))
+            var visits=0
+            WirelessWork.runBatch(context,true,hold=true,idlePort={45678}) { session ->
+                session.run{visits++;it.verify()}
+            }
+            assertFalse(LocalAdbSession.heldAt(45678,epoch))
+            assertTrue(LocalAdbSession.holdsConnection)
+            val result=runCatching {
+                WirelessWork.runBatch(context,true,hold=true,idlePort={45678}){session->
+                    session.run<Unit>{visits++;it.verify();throw IllegalStateException("after entry")}
+                }
+            }
+            assertTrue(result.isFailure);assertEquals(2,visits)
+            assertEquals(1,w.sent.count{it.command==AdbPacket.CNXN})
+            assertEquals(3,w.sent.count{it.command==AdbPacket.OPEN})
+            assertFalse(LocalAdbSession.holdsConnection)
+        }finally{ForegroundState.paused();cleanup()}
+    }
+    @Test fun idleHintCannotBecomeANewConnectionOrRunAJobWhenGone(){
+        cleanup()
+        try{
+            seedPairingPresence()
+            var entered=false
+            fun stale()=runCatching{
+                LocalAdbSession.withConnection(context,45678,LocalAdbSession.CloseReceipt(),idleOnly=true){entered=true}
+            }.exceptionOrNull()
+            assertTrue(stale() is LocalAdbSession.IdleExpired)
+            val wire=Wire()
+            keep(wire)
+            val dead=runCatching {
+                LocalAdbSession.withConnection(context,45678,LocalAdbSession.CloseReceipt(),idleOnly=true){
+                    it.run(LocalAdbSession.CloseReceipt()){entered=true}
+                }
+            }.exceptionOrNull()
+            assertTrue(dead.toString(),dead is LocalAdbSession.IdleExpired)
+            assertFalse(entered);assertEquals(1,wire.closes);assertFalse(LocalAdbSession.holdsConnection)
         }finally{cleanup()}
     }
     @Test fun successiveForegroundTasksReuseTheSameAuthenticatedSocketAndInvalidateOldBackend(){

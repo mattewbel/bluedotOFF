@@ -18,6 +18,35 @@ class JournalStoreTest {
     private val file get()=File(context.noBackupFilesDir,"original-bit-journal.json")
     private val entry=Entry(Identity("test.location",0,10792,listOf("cert"),1,1,1),"Test",256,true,TargetState.PENDING_HIDE,2,"fp","boot",false)
     @Before fun clean(){JournalTestFiles.clear(context)}
+    private val settled get()=entry.copy(state=TargetState.APPLIED,changedByUs=true,settlingVerified=true,invariantDigest="ok")
+    @Test fun unchangedSettledHomeReadsPublishNothingButNormalCommitsStillPublish(){
+        var writes=0
+        val store=JournalStore(context,object:JournalFileIo(){
+            override fun publish(file:File,bytes:ByteArray){writes++;super.publish(file,bytes)}
+        })
+        val rows=(1..216).map{settled.copy(identity=entry.identity.copy(packageName="demo.app$it",uid=11000+it))}
+        rows.forEach{assertTrue(store.commit(it))}
+        val before=file.readBytes()
+        writes=0
+        var reads=0
+        assertTrue(store.reconcileHome{reads++;it.copy()})
+        assertEquals(216,reads);assertEquals(0,writes);assertArrayEquals(before,file.readBytes())
+        assertTrue(store.reconcileHome{if(it==rows.first())it.copy(label="changed") else it})
+        assertEquals(3,writes);assertEquals("changed",store.entries().first().label)
+        writes=0;assertTrue(store.transform{it});assertEquals(3,writes)
+    }
+    @Test fun homeReadAlwaysRepairsAndHonoursManagementAndPendingGuards(){
+        val store=JournalStore(context)
+        assertTrue(store.commit(settled))
+        val original=file.readBytes()
+        file.writeText("broken")
+        assertTrue(store.reconcileHome{it});assertArrayEquals(original,file.readBytes())
+        assertFalse(store.reconcileHome{it.copy(managementExcluded=true)})
+        assertEquals(listOf(settled),store.entries())
+        assertTrue(store.commit(entry))
+        val pending=file.readBytes()
+        assertTrue(store.reconcileHome{it});assertFalse(pending.contentEquals(file.readBytes()))
+    }
     /** The store reuses its last parsed list; a changed file stamp must force a real parse that yields the same entries. */
     /** Same size and timestamp damage must be detected and repaired from the latest verified replica, not served from cache. */
     @Test fun corruptionWithTheSameStampIsNotServedFromCache(){

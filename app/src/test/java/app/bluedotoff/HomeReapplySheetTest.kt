@@ -31,6 +31,8 @@ class HomeReapplySheetTest {
     @get:Rule val compose = createEmptyComposeRule()
     private lateinit var controller: ActivityController<ComponentActivity>
     private var applied: Set<String>? = null
+    private var settingsOpens = 0
+    private var retries = 0
     private val state = mutableStateOf(ReapplyReviewState(loading = false))
     private val group = ReapplyReviewRow(listOf("group.a", "group.b"), "공유 앱")
     private val restore = ReapplyReviewRow(listOf("restore"), "복원 앱", restoreRequested = true)
@@ -38,7 +40,7 @@ class HomeReapplySheetTest {
 
     @Before fun create() {
         controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
-        controller.get().setContent { HomeReapplySheet(state.value, {}, {}, { applied = it }) }
+        controller.get().setContent { HomeReapplySheet(state.value, {}, { retries++ }, { applied = it }, { settingsOpens++ }) }
     }
     @After fun destroy() {
         fun dispose(view: View) {
@@ -58,6 +60,18 @@ class HomeReapplySheetTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
+    @Test @Config(qualifiers="ko-rKR-w320dp-h640dp-xxhdpi",fontScale=1.5f)
+    fun onlyOneActionIsShownForTheCurrentConnectionState() {
+        compose.runOnIdle { state.value=ReapplyReviewState(loading=false,waitingForWifi=true) }
+        compose.onNodeWithText("다시 확인").assertDoesNotExist()
+        compose.onNodeWithText("Wi-Fi 설정 열기").performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1,settingsOpens);state.value=ReapplyReviewState() }
+        compose.onNodeWithText("앱 상태를 확인하고 있어요").assertExists()
+        compose.onNodeWithText("Wi-Fi 설정 열기").assertDoesNotExist()
+        compose.runOnIdle { state.value=ReapplyReviewState(loading=false,error="무선 디버깅을 켜주세요.") }
+        compose.onNodeWithText("다시 확인").performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1,retries);assertNull(applied) }
+    }
     @Test fun sharedGroupIsSelectedAsOneAndExcludedRowsAreNotApplied() {
         compose.runOnIdle { state.value = ReapplyReviewState(rows = listOf(group, restore, blocked), loading = false, generation = 1) }
         compose.onNode(isToggleable() and hasText("복원 앱")).performScrollTo().assertIsOff()
@@ -68,6 +82,19 @@ class HomeReapplySheetTest {
         compose.onNodeWithText("이번에 적용할 수 없는 앱 1개").assertExists()
         compose.onNodeWithText("2개 재적용").performClick()
         compose.runOnIdle { assertEquals(setOf("group.a", "group.b"), applied) }
+    }
+
+    @Test fun hiddenRowsAreInformationalAndNeverIncludedInSelectAll() {
+        val hidden=ReapplyReviewRow(listOf("hidden"),"이미 숨긴 앱",hidden=true)
+        compose.runOnIdle { state.value = ReapplyReviewState(rows=listOf(hidden),loading=false) }
+        compose.onNodeWithText("이미 숨겨져 있어요. 다시 적용할 필요가 없어요.").assertExists()
+        compose.onNodeWithText("0개 선택 · 다음").assertDoesNotExist()
+        compose.onNodeWithText("확인").performClick()
+        compose.runOnIdle { assertNull(applied);state.value=ReapplyReviewState(rows=listOf(hidden,group),loading=false) }
+        compose.onNodeWithText("숨김 확인").assertExists()
+        compose.onNodeWithText("2개 선택 · 다음").performClick()
+        compose.onNodeWithText("2개 재적용").performClick()
+        compose.runOnIdle { assertEquals(setOf("group.a","group.b"),applied) }
     }
 
     @Test fun restoreRequestRequiresExplicitAcknowledgement() {

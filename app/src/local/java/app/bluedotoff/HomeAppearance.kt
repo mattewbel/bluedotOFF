@@ -13,20 +13,20 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -34,7 +34,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 internal enum class HomeStyle(val id: String, val label: String) {
-    CLASSIC("classic", "클래식"), STATUS("status", "상태 중심"), SEA("sea", "윤슬"), CAT("cat", "고양이");
+    CLASSIC("classic", "클래식"), STATUS("status", "상태 중심"), SEA("sea", "윤슬"), CAT("cat", "고양이"), YARD("yard", "장독대");
+
+    val landscape get() = this == SEA || this == YARD
 
     companion object {
         fun saved(context: Context): HomeStyle? {
@@ -175,134 +177,196 @@ internal fun catSky(dark: Boolean) = if (dark) Color(0xffefb952) else Color(0xff
 /** Illustrations are decorative. Headline and counts use the same decision as Classic. */
 @Composable internal fun IllustratedStatus(style: HomeStyle, m: UiModel, overview: HomeOverview, sky:SeaLight?,
                                           offlineArt:Boolean, compactViewport:Dp?) {
-    HomeArtwork(style,homeScene(m,overview),overview.headline,overview.summary,ValueAnimator.areAnimatorsEnabled(),sky,
-        offlineArt=offlineArt,compactViewport=compactViewport)
+    val summary=if(style.landscape && LocalDensity.current.fontScale>=1.3f &&
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp<=360 &&
+        overview.needsCheck && !overview.current && overview.total>0) "${overview.confirmed}개 숨김 기록"
+        else overview.summary
+    HomeArtwork(style,homeScene(m,overview),overview.headline,summary,ValueAnimator.areAnimatorsEnabled(),sky,
+        offlineArt=offlineArt,compactViewport=compactViewport,previous=overview.previous,total=overview.total)
 }
 
-/** Korean can break at any syllable. Keep short words with their particles when the
- * illustration leaves a narrow column. Let Android handle a single very long word,
- * and expose the original label to screen readers regardless of wrapping. */
-@Composable internal fun ArtworkText(label: String, ink: Color, align: TextAlign, typography: androidx.compose.ui.text.TextStyle,
+// Keep the existing Korean word balancing identical in measurement and in the visible label.
+private fun TextMeasurer.wrapped(value:String, typography:TextStyle, width:Int, balanceLastLine:Boolean):String {
+    if (' ' !in value || value.none { it in '가'..'힣' }) return value
+    val lines = mutableListOf<String>()
+    var line = ""
+    for (word in value.split(" ")) {
+        val next = if (line.isEmpty()) word else "$line $word"
+        if (line.isNotEmpty() && measure(next, style = typography, softWrap = false).size.width > width) {
+            lines.add(line)
+            line = word
+        } else line = next
+    }
+    // A single word on the last line is especially distracting on the first visit.
+    // Rebalance only if neither line gets longer than the available width.
+    if(balanceLastLine && lines.isNotEmpty() && ' ' !in line && ' ' in lines.last()){
+        val previous=lines.last()
+        val moved=previous.substringAfterLast(' ')+" "+line
+        if(measure(moved,style=typography,softWrap=false).size.width<=width){
+            lines[lines.lastIndex]=previous.substringBeforeLast(' ')
+            line=moved
+        }
+    }
+    return (lines + line).joinToString("\n")
+}
+
+/** Only the real label enters the layout and accessibility tree. Reserve enough space
+ * for the three common outcomes in this locale. Warnings and larger counts can still grow. */
+@Composable internal fun HomeLine(total:Int, title:Boolean, typography:TextStyle,
+                                  balance:Boolean, bottom:Boolean=false, content:@Composable ()->Unit) {
+    if(total<=0) { content(); return }
+    val context=LocalContext.current
+    val locale=androidx.compose.ui.platform.LocalConfiguration.current.locales
+    val labels=remember(total,title,locale,context) {
+        val variants=if(title)listOf("모두 숨겨졌어요","지난번엔 모두 숨겨졌어요","다시 확인할 앱이 있어요")
+            else listOf("등록 앱 ${total}개 확인 완료","등록 앱 ${total}개","마지막 확인 때 ${total}개 숨김")
+        variants.map { UiText.text(context,it) }
+    }
+    val measurer=rememberTextMeasurer()
+    val density=LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val width=constraints.maxWidth
+        val reserve=remember(width,typography,measurer,labels,balance) {
+            val limits=Constraints(maxWidth=width)
+            labels.maxOf { value ->
+                val text=if(balance)measurer.wrapped(value,typography,width,true) else value
+                measurer.measure(text,style=typography,constraints=limits).size.height
+            }
+        }
+        Box(Modifier.fillMaxWidth().heightIn(min=with(density){reserve.toDp()}),
+            contentAlignment=if(bottom)Alignment.BottomStart else if(title)Alignment.CenterStart else Alignment.TopStart) {
+            content()
+        }
+    }
+}
+
+@Composable internal fun ArtworkText(label: String, ink: Color, align: TextAlign, typography: TextStyle,
                                      balanceLastLine: Boolean = true) {
     val value = homeText(label)
     if (' ' !in value || value.none { it in '가'..'힣' }) {
         Text(value, Modifier.fillMaxWidth(), color = ink, textAlign = align, style = typography)
         return
     }
-    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val measurer = rememberTextMeasurer()
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val width = constraints.maxWidth
         val copy = remember(value, width, measurer, typography, balanceLastLine) {
-            val lines = mutableListOf<String>()
-            var line = ""
-            for (word in value.split(" ")) {
-                val next = if (line.isEmpty()) word else "$line $word"
-                if (line.isNotEmpty() && measurer.measure(next, style = typography, softWrap = false).size.width > width) {
-                    lines.add(line)
-                    line = word
-                } else line = next
-            }
-            // A single word on the last line is especially distracting on the first visit.
-            // Rebalance only if neither line gets longer than the available width.
-            if(balanceLastLine && lines.isNotEmpty() && ' ' !in line && ' ' in lines.last()){
-                val previous=lines.last()
-                val moved=previous.substringAfterLast(' ')+" "+line
-                if(measurer.measure(moved,style=typography,softWrap=false).size.width<=width){
-                    lines[lines.lastIndex]=previous.substringBeforeLast(' ')
-                    line=moved
-                }
-            }
-            (lines + line).joinToString("\n")
+            measurer.wrapped(value, typography, width, balanceLastLine)
         }
-        Text(copy, Modifier.fillMaxWidth().clearAndSetSemantics { text = androidx.compose.ui.text.AnnotatedString(value) },
+        // Keep the natural spoken label without removing Text's layout and accessibility actions.
+        val accessible = if (copy == value) Modifier else Modifier.semantics {
+            text = androidx.compose.ui.text.AnnotatedString(value)
+        }
+        Text(copy, Modifier.fillMaxWidth().then(accessible),
             color = ink, textAlign = align, style = typography)
     }
 }
 
 @Composable internal fun HomeArtwork(style: HomeStyle, scene: HomeScene, headline: String, summary: String?, motion: Boolean,
-                                    sky: SeaLight? = null, offlineArt:Boolean=false, compactViewport:Dp?=null) {
+                                    sky: SeaLight? = null, offlineArt:Boolean=false, compactViewport:Dp?=null, previous:Boolean=false, total:Int=0) {
     val dark = isSystemInDarkTheme()
     val big = LocalDensity.current.fontScale >= 1.3f
     val colors = MaterialTheme.colorScheme
     @Composable fun Copy(ink: Color, align: TextAlign, modifier: Modifier = Modifier) {
         Column(modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
             verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            ArtworkText(headline, ink, align, (when {
-                    style==HomeStyle.SEA -> MaterialTheme.typography.titleLarge.copy(
-                        fontSize=if(scene==HomeScene.RETURNED || scene==HomeScene.CHECKING)22.sp else 25.sp,
+            val titleStyle=(when {
+                    style.landscape -> MaterialTheme.typography.titleLarge.copy(
+                        fontSize=if(style==HomeStyle.SEA && total>0)23.sp else 25.sp,
                         lineHeight=31.sp,letterSpacing=(-.65).sp)
                     style==HomeStyle.CAT && !big -> MaterialTheme.typography.headlineLarge.copy(fontSize=31.sp,lineHeight=39.sp,letterSpacing=(-.75).sp)
                     big -> MaterialTheme.typography.titleLarge
                     else -> MaterialTheme.typography.headlineSmall
-                }).copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading, fontWeight=FontWeight.Bold))
+                }).copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading, fontWeight=FontWeight.Bold)
+            HomeLine(total,true,titleStyle,balance=true,bottom=style==HomeStyle.SEA) {
+                ArtworkText(headline,ink,align,titleStyle)
+            }
             summary?.let {
-                ArtworkText(it, ink.copy(alpha = if(style==HomeStyle.SEA)1f else .88f), align, (if(style==HomeStyle.CAT)MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium).copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading))
+                val bodyStyle=(if(style==HomeStyle.CAT)MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium)
+                    .copy(lineBreak=androidx.compose.ui.text.style.LineBreak.Heading)
+                HomeLine(total,false,bodyStyle,balance=true) {
+                    ArtworkText(it,ink.copy(alpha=if(style.landscape)1f else .88f),align,bodyStyle)
+                }
             }
         }
     }
     when (style) {
         HomeStyle.STATUS -> Column(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Signal(scene)
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(if(big)4.dp else 12.dp)) {
+            val diameter=if(big)62.dp else 72.dp
+            Box(Modifier.size(diameter),contentAlignment=Alignment.Center) {
+                if(previous) LastCheckStatus(Modifier.size(diameter)) else Signal(scene)
+                if(LocalFestive.current && scene!=HomeScene.RETURNED) {
+                    Decoration(R.drawable.winter_status,Modifier.requiredSize(diameter*1.126f))
+                    Decoration(R.drawable.winter_shine,Modifier.requiredSize(diameter*3.24f,diameter*.90f))
+                }
+            }
             Copy(colors.onSurface, TextAlign.Center)
+        }
+        HomeStyle.YARD -> BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Anchor the pots at the bottom. Let the plain sky grow with the copy.
+            val height=maxWidth*(295f/390f) - 68.dp
+            val reserve=maxWidth*(if(LocalDensity.current.fontScale>=1.2f)167f/390f else 153f/390f)
+            Box(Modifier.fillMaxWidth().heightIn(min=height.coerceAtLeast(0.dp)).then(yardLayer(previous,false,scene==HomeScene.RETURNED))){
+                Copy(yardInk(dark),TextAlign.Start,Modifier.padding(start=22.dp,end=22.dp,top=7.dp,bottom=reserve))
+            }
         }
         HomeStyle.SEA -> BoxWithConstraints(Modifier.fillMaxWidth()) {
             val light=sky ?: seaLight(scene,dark,motion)
-            val ink=light.ink.value
-            val shade=if(ink==Color.White) Color(0xff0b1c37) else Color(0xffe6f6ff)
+            val ink=if(previous)Color.White else light.ink.value
             val textScale=LocalDensity.current.fontScale
-            val left=if(maxWidth<355.dp || textScale>=1.5f)14.dp else 22.dp
-            // The update card already occupies the header strip. Keep the full sun and waves.
-            val cut=if(sky!=null || (compactViewport!=null && compactViewport<650.dp))68f else 0f
+            val left=if(maxWidth<355.dp || big)14.dp else 20.dp
             val unit=maxWidth/392f
-            val tall=big || maxWidth<345.dp
-            val inset=if(tall)12.dp else 16.dp
-            val textWidth=when {
-                scene==HomeScene.CHECKING -> .735f  // clock starts near x=305 of 392
-                scene==HomeScene.RETURNED && !tall -> .63f
-                scene==HomeScene.RETURNED -> .565f
-                else -> .655f
-            }
-            // Reserve the water below and the whale, sun and moon at right. Long copy
-            // extends the sky instead of stretching the illustration or cutting words.
+            val cut=if(sky!=null || (compactViewport!=null && compactViewport<650.dp) || total>0)68f else 0f
+            val compactShip=textScale>=1.15f || maxWidth<345.dp ||
+                androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language!="ko"
+            // Anchor the water and the artwork at the bottom. Only the plain sky
+            // expands for longer labels, independently of the connection status.
             Box(Modifier.fillMaxWidth()) {
-                YoonseulArt(scene,light,Modifier.matchParentSize(),cut,offlineArt,motion)
+                if(previous){
+                    LastCheckSea(Modifier.matchParentSize().background(Color(0xff172746)))
+                    if(LocalFestive.current)Decoration(R.drawable.winter_sea_previous,Modifier.matchParentSize(),Alignment.BottomEnd)
+                }else{
+                    YoonseulArt(scene,light,Modifier.matchParentSize(),cut,offlineArt,motion)
+                    if(LocalFestive.current && scene==HomeScene.HIDDEN) Decoration(R.drawable.winter_sea_current,
+                        Modifier.matchParentSize().then(if(compactShip)Modifier.padding(start=unit*110f) else Modifier),Alignment.BottomEnd)
+                    else if(LocalFestive.current)WinterLights(Modifier.matchParentSize())
+                }
                 Box(Modifier.fillMaxWidth().heightIn(min=unit*(224f-cut))
-                    .padding(top=inset,bottom=unit*76f),
+                    .padding(top=if(big)7.dp else 12.dp,bottom=unit*(if(big)68f else 76f)),
                     contentAlignment=Alignment.CenterStart){
-                    Copy(ink,TextAlign.Start,Modifier.fillMaxWidth(textWidth)
-                        .drawBehind {
-                            if(size.width<=0f || size.height<=0f)return@drawBehind
-                            // The wash stays local to the text, leaving the sea clear.
-                            val mist=shade.copy(alpha=if(ink==Color.White).38f else .30f)
-                            val h=size.height+inset.toPx()+unit.toPx()*8f
-                            val mid=Offset(size.width*.18f,size.height*.5f)
-                            scale(1f,h*.5f/(size.width*.8f),pivot=mid) {
-                                drawCircle(Brush.radialGradient(listOf(mist,shade.copy(alpha=0f)),
-                                    center=mid,radius=size.width*.8f),size.width*.8f,mid)
-                            }
-                        }.padding(start=left,end=4.dp))
+                    Copy(ink,TextAlign.Start,Modifier.fillMaxWidth(if(total==0).655f else if(big).58f else .608f)
+                        .padding(start=left,end=4.dp))
                 }
             }
         }
         HomeStyle.CAT -> Column(Modifier.fillMaxWidth().background(catSky(dark))) {
             val edge=if(scene==HomeScene.EMPTY && !big)36.dp else 12.dp
-            Copy(Color(0xff241f1f), TextAlign.Center, Modifier.padding(top = 14.dp, start = edge, end = edge))
+            Copy(Color(0xff241f1f), TextAlign.Center, Modifier.padding(top = if(big)2.dp else 10.dp, start = edge, end = edge))
             Box {
                 Box(Modifier.matchParentSize().padding(top = 1.dp),contentAlignment=Alignment.BottomCenter) {
-                    Spacer(Modifier.fillMaxWidth().fillMaxHeight(.10f).background(colors.surface))
+                    Spacer(Modifier.fillMaxWidth().fillMaxHeight(.085f).background(colors.surface))
                 }
                 // KittenArt fits uniformly and centers its paws against the surface.
-                // Use the viewport between the header and bottom actions. Reserve the
-                // measured 150% text budget for the card, copy, time, help and gaps.
-                // The minimum is decorative only. Text can always grow and scroll.
-                val frame=if(compactViewport!=null) {
-                    val textBudget=if(big)484.dp else 435.dp
-                    val room=(compactViewport-textBudget).coerceIn(100.dp,170.dp)
-                    Modifier.fillMaxWidth().height(room)
+                val screen=androidx.compose.ui.platform.LocalConfiguration.current
+                val short=screen.screenHeightDp<680 && LocalDensity.current.fontScale>=1.25f
+                val frame=if(big || short) Modifier.fillMaxWidth().height(when{
+                    short && LocalDensity.current.fontScale>=1.6f -> 80.dp
+                    short || screen.screenWidthDp<360 -> 96.dp
+                    else -> 114.dp
+                })
+                    else Modifier.fillMaxWidth().aspectRatio(392f/172f)
+                if(previous){
+                    BoxWithConstraints(frame,contentAlignment=Alignment.BottomCenter){
+                        val width=minOf(maxWidth*.85f,maxHeight*(300f/165f))
+                        LastCheckCat(Modifier.width(width).aspectRatio(300f/165f))
+                    }
+                }else KittenArt(scene,dark,frame,motion)
+                if(LocalFestive.current) when {
+                    previous -> Decoration(R.drawable.winter_cat_previous,Modifier.matchParentSize(),Alignment.BottomCenter)
+                    scene==HomeScene.HIDDEN -> Decoration(R.drawable.winter_cat_current,Modifier.matchParentSize(),Alignment.BottomCenter)
+                    else -> WinterLights(Modifier.matchParentSize(),cat=true)
                 }
-                    else Modifier.fillMaxWidth().aspectRatio(392f/210f)
-                KittenArt(scene,dark,frame,motion)
             }
         }
         else -> Unit

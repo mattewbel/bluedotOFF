@@ -29,6 +29,45 @@ class HomeSignalsTest {
         return model.copy(entries=listOf(verified),freshPackages=setOf(pkg),candidates=listOf(x)) to check
     }
 
+    @Test fun fullReadTimeRequiresAllRegisteredMembersAndUnchangedGeneration(){
+        val peer=snapshot(2)
+        val grouped=row.copy(groupIdentities=listOf(peer.identity))
+        assertFalse(fullReadCovered(listOf(grouped),listOf(s),true))
+        assertFalse(fullReadCovered(listOf(grouped),listOf(s,peer),false))
+        assertTrue(fullReadCovered(listOf(grouped),listOf(s,peer),true))
+        assertFalse(fullReadCovered(listOf(row),emptyList(),true))
+    }
+    @Test fun absentTargetRequiresFreshEvidenceForThisInstallAndNeverCoversAGroup(){
+        val missing=snapshot(2)
+        val gone=entry(missing).copy(state=TargetState.MISSING_TARGET)
+        val absent=setOf(missing.identity)
+        val list=listOf(row,gone)
+        assertFalse(fullReadCovered(list,listOf(s),true))
+        assertTrue(fullReadCovered(list,listOf(s),true,absent))
+        assertTrue(fullReadCovered(listOf(row,gone.copy(enabled=false,state=TargetState.NOT_APPLIED)),listOf(s),true,absent))
+        assertFalse(fullReadCovered(list,listOf(s),false,absent))
+        assertFalse(fullReadCovered(list,listOf(s),true,setOf(missing.identity.copy(firstInstallTime=2))))
+        assertFalse(fullReadCovered(list,listOf(s,missing.copy(identity=missing.identity.copy(firstInstallTime=2))),true,absent))
+        assertFalse(fullReadCovered(listOf(row.copy(groupIdentities=listOf(s.identity,missing.identity))),listOf(s),true,absent))
+        assertFalse(fullReadCovered(listOf(gone.copy(groupIdentities=listOf(s.identity,missing.identity))),listOf(s),true,absent))
+    }
+    @Test fun manualReadCanSuspendAnExistingHintWithoutCreatingIntent(){
+        val q=HomeSignals()
+        val old=read(q)
+        q.suspendReads()
+        assertFalse(old.current())
+        assertEquals(setOf(pkg),q.pending())
+        val replacement=checkNotNull(q.take(model){true})
+        q.finish(old)
+        q.suspendReads()
+        assertFalse(replacement.current())
+        assertEquals(setOf(pkg),q.pending())
+        val empty=HomeSignals()
+        empty.suspendReads()
+        assertNull(empty.take(model){true})
+        q.cancel()
+        assertNull(q.take(model){true})
+    }
     @Test fun duplicateSignalsCoalesceAndNormalReadCanCoverBoth(){
         val q=HomeSignals()
         repeat(12){assertTrue(q.offer(model,pkg))}

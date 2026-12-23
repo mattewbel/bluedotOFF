@@ -23,7 +23,7 @@ class HomeCheckTest {
         assertEquals("지난번엔 모두 숨겨졌어요",HomeOverview(home).headline)
         val displayed=home.copy(freshPackages=outcome.names,candidates=outcome.snapshots,hiddenAtOpen=outcome.hidden)
         assertEquals("모두 숨겨졌어요",HomeOverview(displayed).headline)
-        assertEquals("등록한 216개 중 216개 숨김 확인",HomeOverview(displayed).summary)
+        assertEquals("등록 앱 216개 확인 완료",HomeOverview(displayed).summary)
         assertFalse(displayed.autoReapply)
     }
     @Test fun watch133NeverCertifiesMixedOldOrReturnedResults(){
@@ -96,6 +96,39 @@ class HomeCheckTest {
     }
     private fun entry(s:Snapshot) = Entry(s.identity,s.label,256,true,TargetState.APPLIED,1,
         "fw","count:1",true,invariantDigest=s.invariantDigest(),settlingVerified=true)
+
+    @Test fun earlierBootReviewIsNeverLiveWithoutIndependentEvidence(){
+        val s=snapshot(12).copy(fineFlags=0x200)
+        val e=entry(s).copy(state=TargetState.NEEDS_REAPPLY_BOOT)
+        val m=UiModel(gate=Gate.READY,autoReapply=false,entries=listOf(e),previousBootReview=setOf(e))
+        assertTrue(HomeOverview(m).previous)
+        assertFalse(HomeOverview(m).current)
+        assertEquals(0,HomeOverview(m).manual)
+        assertEquals(1,HomeOverview(m.copy(autoReapply=true)).manual)
+        val reconnected=m.copy(connected=true,freshPackages=setOf(s.identity.packageName))
+        val same=reconnected.recheckedBoot(emptySet(),listOf(s))
+        assertEquals(mapOf(e to s),same.second)
+        assertEquals(setOf(e),same.first)
+        assertTrue(reconnected.recheckedBoot(emptySet(),emptyList()).first.isEmpty())
+        assertTrue(reconnected.recheckedBoot(emptySet(),listOf(s.copy(fineFlags=0x300))).first.isEmpty())
+        assertTrue(reconnected.recheckedBoot(emptySet(),listOf(s.copy(coarseGranted=false))).first.isEmpty())
+        assertTrue(reconnected.recheckedBoot(emptySet(),listOf(s.copy(peersAuthoritative=false))).first.isEmpty())
+        assertTrue(reconnected.recheckedBoot(emptySet(),listOf(s.copy(identity=s.identity.copy(versionCode=3)))).first.isEmpty())
+    }
+    @Test fun deferredHistoryRequiresFreshMatchingReturnedTarget(){
+        val scan=HomeCheck()
+        val app=snapshot(1)
+        val e=entry(app).copy(state=TargetState.NEEDS_REAPPLY_POLICY)
+        val pkg=app.identity.packageName
+        fun eligible(record:Entry=e,s:Snapshot?=app)=scan.canDeferHistory(listOf(record),mapOf(pkg to s))
+        assertTrue(eligible())
+        assertFalse(eligible(entry(app)))
+        assertFalse(eligible(e.copy(restoreRequested=true)))
+        assertFalse(eligible(e.copy(managementExcluded=true)))
+        assertFalse(eligible(s=null))
+        assertFalse(eligible(s=app.copy(fineFlags=0x200)))
+        assertFalse(eligible(s=app.copy(identity=app.identity.copy(versionCode=2))))
+    }
 
     @Test fun partialReadsKeepTheOtherRegisteredResultsWithoutClaimingAnUnchangedTarget() {
         val saved=(1..216).map { entry(snapshot(it)) }

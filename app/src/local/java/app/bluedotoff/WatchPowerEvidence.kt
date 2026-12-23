@@ -23,11 +23,12 @@ internal object WatchPowerEvidence {
 
     internal class Ticket(val generation: Long, val sequence: Long, val contactAt: Long)
     internal data class PowerSample(val sampledAt: Long, val powerSave: String, val idle: String,
-                                    val restricted: String, val exempt: String) {
+                                    val restricted: String, val exempt: String, val interactive: String = "unknown") {
         fun json() = JSONObject().put("sampledAt", sampledAt)
             .put("powerSave", powerSave).put("idle", idle).put("restricted", restricted).put("exempt", exempt)
+            .put("interactive", interactive)
         fun same(other: PowerSample) = powerSave == other.powerSave && idle == other.idle &&
-            restricted == other.restricted && exempt == other.exempt
+            restricted == other.restricted && exempt == other.exempt && interactive == other.interactive
     }
 
     private var generation = 0L
@@ -79,7 +80,8 @@ internal object WatchPowerEvidence {
         val exempt = runCatching {
             pm?.isIgnoringBatteryOptimizations(context.packageName)
         }.getOrNull()
-        return PowerSample(System.currentTimeMillis(), known(save), known(idle), known(restricted), known(exempt))
+        val interactive = runCatching { pm?.isInteractive }.getOrNull()
+        return PowerSample(System.currentTimeMillis(), known(save), known(idle), known(restricted), known(exempt), known(interactive))
     }
 
     /** Power/ActivityManager reads happen outside caller locks; stale or post-death samples are discarded. */
@@ -108,7 +110,7 @@ internal object WatchPowerEvidence {
         val p = obj.getJSONObject("power")
         fun state(key: String) = p.optString(key).takeIf { it == "yes" || it == "no" || it == "unknown" } ?: "unknown"
         val sampledAt = p.optLong("sampledAt").takeIf { it > 0 } ?: return null
-        PowerSample(sampledAt, state("powerSave"), state("idle"), state("restricted"), state("exempt"))
+        PowerSample(sampledAt, state("powerSave"), state("idle"), state("restricted"), state("exempt"), state("interactive"))
     }.getOrNull()
 
     /** Freeze only this session's last accepted contact and invalidate in-flight samples. */
@@ -194,6 +196,6 @@ internal object WatchPowerEvidence {
         if (contactAt != null) appendLine("$label, ${time(contactAt)}")
         val sample = power
         if (sample == null) appendLine("  power state: unknown (no sample in this session)")
-        else appendLine("  sampled ${time(sample.sampledAt)}: power save ${sample.powerSave}, device idle ${sample.idle}, background restricted ${sample.restricted}, battery-optimization exempt ${sample.exempt}")
+        else appendLine("  sampled ${time(sample.sampledAt)}: power save ${sample.powerSave}, device idle ${sample.idle}, background restricted ${sample.restricted}, battery-optimization exempt ${sample.exempt}, interactive at sample ${sample.interactive}")
     }
 }

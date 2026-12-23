@@ -113,7 +113,7 @@ class SharedGroupEngine(private val port:TargetPort,private val journal:Journal,
             automaticReapply?.requireRegistered(p,registered,before.first{it.identity.packageName==p},fw.key)
             // B-10: same rule as single apps (SafetyEngine.prepare): a restored, unregistered record or an old install's record
             // does not block registering the group again; the fresh read is the original.
-            registered?.takeUnless{!it.enabled&&(it.state==TargetState.INACTIVE_INSTALL||hide&&it.state==TargetState.NOT_APPLIED)}}
+            registered?.takeUnless{!it.enabled&&(it.state==TargetState.INACTIVE_INSTALL||hide&&it.completedRegistration)}}
         if(old.any{it!=null}&&old.any{it==null})throw SafetyException("묶음 앱 중 일부만 기록이 있어서 바꾸지 않았어요.")
         if(!hide&&old.any{it==null})throw SafetyException("되돌릴 묶음 기록이 없어요.")
         old.filterNotNull().forEachIndexed{i,e->
@@ -228,9 +228,10 @@ object SharedGroupReconcile {
         // B-10: not registered (enabled=false; registered or interrupted records are enabled) and a member is gone or
         // reinstalled -> an old install's record, like a single app's INACTIVE_INSTALL. Registered groups keep every check.
         // If this record's own app is uninstalled it is MISSING_TARGET like a single app (not listed as "새 설치").
-        if(!e.enabled&&e.state in setOf(TargetState.NOT_APPLIED,TargetState.INACTIVE_INSTALL,TargetState.NEEDS_REVIEW,TargetState.UNSUPPORTED_STATE,TargetState.MISSING_TARGET)&&
+        if(!e.enabled&&(e.completedRegistration||e.state in setOf(TargetState.INACTIVE_INSTALL,TargetState.NEEDS_REVIEW,TargetState.UNSUPPORTED_STATE,TargetState.MISSING_TARGET))&&
             e.groupIdentities.any{id->all[id.packageName]?.identity?.let{!id.sameInstall(it)}?:true})
             return e.copy(state=if(all[e.identity.packageName]==null)TargetState.MISSING_TARGET else TargetState.INACTIVE_INSTALL)
+        if(e.completedRegistration)return if(e.state==TargetState.NOT_APPLIED)e else e.copy(state=TargetState.NOT_APPLIED)
         // A registered group locked only by this read-time install check (no write involved) is read again: before
         // 1.3.2 a key rotation counted as a new install (Google Play services, 2026-11-12). A real change locks it again.
         // Any lock on that read keeps the original record, so a member missing from one read cannot swap in a reason that

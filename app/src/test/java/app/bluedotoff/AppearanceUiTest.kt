@@ -135,7 +135,7 @@ class AppearanceUiTest {
                 compose.waitForIdle()
                 compose.onNodeWithText(HomeOverview(state).headline,useUnmergedTree=true).assertExists()
                 compose.onNodeWithText("앱 추가").assertExists()
-                if(tag=="recent")compose.onNodeWithText("최근 위치 사용 앱").assertExists()
+                if(tag=="recent")compose.onAllNodesWithText("위치 사용",substring=true)[0].assertHasClickAction()
                 if(tag=="refresh"){
                     compose.onAllNodesWithText("재적용 필요 · 마지막 확인 기준").assertCountEquals(2)
                     compose.onNodeWithText("다시 적용할 앱 2개").assertDoesNotExist()
@@ -145,7 +145,7 @@ class AppearanceUiTest {
                     compose.onNodeWithText("앱을 닫아도 감시가 계속 확인해요.").assertExists()
                     compose.onNodeWithText("다시 적용할 앱 2개").assertDoesNotExist()
                 }
-                if(tag=="returned")compose.onNodeWithText("백그라운드 감시 중").assertIsDisplayed()
+                if(tag=="returned")compose.onNodeWithText("작동 중").assertIsDisplayed().assertHasClickAction()
                 if(tag=="returned")compose.onNodeWithText("다시 적용할 앱 2개").assertHasClickAction()
                 save("123-$mode-${style.id}-$tag")
             }
@@ -171,7 +171,8 @@ class AppearanceUiTest {
                 BlueDotApp(state,{destination=it},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{})
             }
         }
-        compose.onNodeWithContentDescription("설정").performClick()
+        compose.onNodeWithContentDescription("설정").assertDoesNotExist()
+        compose.onNodeWithText("설정").assertIsDisplayed().performClick()
         compose.runOnIdle{assertEquals(Page.SETTINGS,destination)}
         compose.onNodeWithText("사용 기록 2").performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle{assertEquals(Page.HISTORY,destination)}
@@ -183,6 +184,39 @@ class AppearanceUiTest {
             compose.runOnIdle{state=live.copy(journalProblem=true)}
             compose.onNodeWithText("앱 추가").assertDoesNotExist()
             compose.onNodeWithText("기록 다시 확인").assertHasClickAction()
+        }
+    }
+
+    @Test fun homeRefreshStaysAtTopAndSettingsInBottomBar() {
+        val appearance=Appearance(controller.get())
+        val live=model(applied=true).copy(lastCheckedAt=System.currentTimeMillis())
+        val previous=live.copy(connected=false,automaticReady=false,freshPackages=emptySet())
+        var state by mutableStateOf(live)
+        var checks=0
+        var destination:Page?=null
+        controller.get().setContent {
+            CompositionLocalProvider(LocalAppearance provides appearance) {
+                BlueDotApp(state,{destination=it},{},{},{},{},{},{},{},{},{},{},{},{},{},{},recheck={checks++})
+            }
+        }
+        for((index,style) in HomeStyle.entries.withIndex()){
+            for(screen in listOf(previous,live)){
+                compose.runOnIdle{appearance.choose(style);state=screen;destination=null}
+                compose.onNodeWithContentDescription("설정").assertDoesNotExist()
+                val refresh=compose.onNodeWithContentDescription("다시 확인").assertIsDisplayed()
+                val settings=compose.onNodeWithText("설정").assertIsDisplayed()
+                val header=refresh.fetchSemanticsNode().boundsInRoot.center
+                val tab=settings.fetchSemanticsNode().boundsInRoot.center
+                assertTrue(header.x>300 && header.y<90 && tab.x>245 && tab.y>700)
+                if(screen.connected)refresh.assertIsEnabled().performClick() else refresh.assertIsNotEnabled()
+                settings.performClick()
+                compose.runOnIdle {
+                    assertEquals(Page.SETTINGS,destination)
+                    assertEquals(if(screen.connected)index+1 else index,checks)
+                }
+            }
+            compose.runOnIdle{state=live.copy(entries=emptyList())}
+            compose.onNodeWithContentDescription("다시 확인").assertDoesNotExist()
         }
     }
 
@@ -470,6 +504,16 @@ class AppearanceUiTest {
         compose.onNodeWithText("이 테마 적용").performClick()
         compose.waitForIdle()
         assertEquals(HomeStyle.CAT,Appearance(c).style)
+        compose.onNodeWithText("홈 테마").performScrollTo().performClick()
+        compose.onNodeWithText("장독대").performScrollTo().performClick()
+        compose.onNodeWithText("등록 후").performScrollTo().performClick()
+        compose.onNodeWithText("취소").performClick()
+        assertEquals(HomeStyle.CAT,Appearance(c).style)
+        compose.onNodeWithText("홈 테마").performScrollTo().performClick()
+        compose.onNodeWithText("장독대").performScrollTo().performClick()
+        compose.onNodeWithText("이 테마 적용").performClick()
+        compose.waitForIdle()
+        assertEquals(HomeStyle.YARD,Appearance(c).style)
         assertEquals(old,prefs.all)
     }
     @Test fun keepClassicAndNeverCoverCorruptRecords() {
@@ -484,7 +528,7 @@ class AppearanceUiTest {
         assertFalse(Appearance(controller.get()).firstChoice)
         assertEquals(HomeStyle.CLASSIC,Appearance(controller.get()).style)
     }
-    @Test fun firstChoiceWaitsForResolutionAndGridNeedsConfirmedApps() {
+    @Test fun firstChoiceWaitsForResolutionAndSeaUsesList() {
         val a=Appearance(controller.get())
         val state=mutableStateOf(model())
         present(a,state)
@@ -500,9 +544,10 @@ class AppearanceUiTest {
         compose.runOnIdle { state.value=model() }
         compose.onNodeWithContentDescription("목록 보기").assertDoesNotExist()
         compose.runOnIdle { state.value=model(true) }
-        compose.onNodeWithContentDescription("목록 보기").assertExists()
-        compose.onNodeWithText("날씨").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription,"숨김 확인"))
+        compose.onNodeWithContentDescription("목록 보기").assertDoesNotExist()
+        compose.onNodeWithContentDescription("앱 서랍").assertDoesNotExist()
+        compose.onNodeWithText("날씨").assertExists()
+        compose.onNodeWithText("숨김 확인").assertExists()
     }
     @Test fun scenesAreSemanticNotBasedOnCountsAlone() {
         val m=model(true)
@@ -533,7 +578,7 @@ class AppearanceUiTest {
         compose.runOnIdle { state.value=base.copy(page=Page.SETTINGS,loadingApps=false) }
         compose.onNodeWithText("홈 테마").performScrollTo().performClick()
         val apply=y("이 테마 적용")
-        for (name in listOf("클래식","상태 중심","윤슬","고양이")){
+        for (name in HomeStyle.entries.map { it.label }){
             compose.onNode(hasText(name) and hasAnyAncestor(isDialog())).performScrollTo().performClick()
             for(stateName in listOf("등록 후","처음 화면")){
                 compose.onNodeWithText(stateName).performScrollTo().performClick()
@@ -561,7 +606,7 @@ class AppearanceUiTest {
         present(a,state)
         for(style in listOf(HomeStyle.STATUS,HomeStyle.SEA,HomeStyle.CAT)){
             compose.runOnIdle{a.choose(style);state.value=base}
-            compose.onNodeWithText("최근 위치 사용 앱").assertExists()
+            compose.onAllNodesWithText("위치 사용",substring=true)[0].assertHasClickAction()
             save("120-real-${style.id}-home")
             compose.runOnIdle{state.value=base.copy(page=Page.HISTORY)}
             compose.onNodeWithText("어젯밤 기록").assertDoesNotExist()
@@ -579,26 +624,23 @@ class AppearanceUiTest {
 
 
     @Test @Config(qualifiers="ko-rKR-w411dp-h960dp-night-mdpi",fontScale=1.5f)
-    fun stableViewToggleAndFoldedWarning(){
+    fun seaListAndFoldedWarning(){
         val appearance=Appearance(controller.get())
         val state=mutableStateOf(sample())
         appearance.choose(HomeStyle.CLASSIC)
         present(appearance,state)
-        compose.onAllNodesWithText("백그라운드 감시 중").assertCountEquals(1)
+        compose.onAllNodesWithText("작동 중").assertCountEquals(1)
         compose.runOnIdle{appearance.choose(HomeStyle.SEA)}
-        compose.onAllNodesWithText("백그라운드 감시 중").assertCountEquals(1)
-        val switch=compose.onNodeWithContentDescription("목록 보기").performScrollTo()
-        val pos=switch.fetchSemanticsNode().boundsInRoot
-        switch.performClick()
-        switch.assertIsSelected()
-        assertEquals(pos.left,switch.fetchSemanticsNode().boundsInRoot.left,1f)
-        assertEquals(pos.top,switch.fetchSemanticsNode().boundsInRoot.top,1f)
+        compose.onAllNodesWithText("작동 중").assertCountEquals(1)
+        compose.onNodeWithContentDescription("목록 보기").assertDoesNotExist()
+        compose.onNodeWithContentDescription("앱 서랍").assertDoesNotExist()
+        compose.onNodeWithText("편집").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("날씨").performScrollTo().assertExists()
         compose.onNodeWithText("등록한 앱 · 12개").performScrollTo().performClick()
         compose.onNodeWithText("동네지도").assertExists()
         compose.onNodeWithText("날씨").assertDoesNotExist()
         compose.onNodeWithText("등록한 앱 · 12개").performScrollTo().performClick()
         compose.onNodeWithText("날씨").assertExists()
-        compose.onNodeWithContentDescription("앱 서랍").performClick().assertIsSelected()
     }
 
     @Test fun visibleLockedRecordKeepsItsRowAndDoesNotDistortTheTitle(){
@@ -673,21 +715,23 @@ class AppearanceUiTest {
             compose.onNodeWithText("앱 복원").assertExists()
             compose.onNodeWithText("기록").assertExists()
             compose.onNodeWithText("설정").assertExists()
-            if(style==HomeStyle.SEA && controller.get().resources.configuration.fontScale<1.35f) {
-                compose.onNodeWithContentDescription("목록 보기").performScrollTo().performClick()
-                compose.onNodeWithContentDescription("앱 서랍").assertExists()
+            if(style.landscape && controller.get().resources.configuration.fontScale<1.35f) {
+                compose.onNodeWithContentDescription("목록 보기").assertDoesNotExist()
+                compose.onNodeWithContentDescription("앱 서랍").assertDoesNotExist()
+                compose.onNodeWithText("편집").performScrollTo().assertExists()
+                compose.onNodeWithText("날씨").performScrollTo().assertExists()
             }
             if(style==HomeStyle.CAT) {
                 compose.onNodeWithText("등록한 앱 · 12개").performScrollTo().performClick()
                 compose.onNodeWithText("동네지도").assertExists()
             }
         }
-        assertEquals(4,reviewed)
+        assertEquals(HomeStyle.entries.size,reviewed)
         val hidden = sample().let{it.copy(entries=it.entries.drop(2))}
         compose.runOnIdle { m.value=hidden }
         for(style in listOf(HomeStyle.CAT,HomeStyle.SEA,HomeStyle.STATUS)) {
             compose.runOnIdle { a.choose(style) }
-            compose.onNodeWithText("모두 숨겨졌어요").performScrollTo().assertExists()
+            compose.onNodeWithText("등록 앱 10개 확인 완료").performScrollTo().assertExists()
             save("$tag-${style.id}-hidden")
         }
     }
@@ -732,7 +776,7 @@ class AppearanceUiTest {
             save("120-$tag-${style.id}-empty")
             val hidden=base.entries.map { it.copy(state=TargetState.APPLIED,settlingVerified=true) }
             compose.runOnIdle { state.value=base.copy(entries=hidden,freshPackages=hidden.map{it.identity.packageName}.toSet()) }
-            compose.onNodeWithText("모두 숨겨졌어요").assertExists()
+            compose.onNodeWithText("등록 앱 12개 확인 완료").assertExists()
             compose.onNodeWithText("앱 복원").assertExists()
             save("120-$tag-${style.id}-hidden")
             compose.runOnIdle { state.value=base }

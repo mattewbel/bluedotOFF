@@ -140,10 +140,19 @@ class SetupFlowTest {
         assertFalse(steps.single{it.number==6}.complete)
         assertEquals(11,steps.size)
     }
-    /** A phone that worked before and now fails the structure check says so (re-pairing will not help). */
-    @Test fun pairedUnsupportedExplainsAnOsChange(){
-        val f=SetupFacts(supported=true,paired=true,welcomed=true,notificationResolved=true,developer=true,wifiConnected=true,nearbyResolved=true,wireless=true,error=SetupStage.UNSUPPORTED)
-        org.junit.Assert.assertEquals(SetupFlow.OS_CHANGED,SetupFlow.presentation(f).body)
-        org.junit.Assert.assertNotEquals(SetupFlow.OS_CHANGED,SetupFlow.presentation(f.copy(paired=false)).body)
+    @Test fun pairingIsNotEvidenceOfAnOsChangeOrExistingRecords(){
+        for(pc in listOf(false,true))for(paired in listOf(false,true)){
+            val f=SetupFacts(supported=true,paired=paired,pcStart=pc,pcHelper=pc,error=SetupStage.UNSUPPORTED)
+            val p=SetupFlow.presentation(f)
+            assertEquals(SetupStage.UNSUPPORTED,p.stage)
+            assertTrue("삭제" in p.body && "데이터" in p.body)
+            assertFalse("업데이트" in p.title+p.body)
+        }
+        assertTrue("One UI" in SetupFlow.presentation(SetupFacts(supported=false)).body)
+    }
+    @Test fun timeoutDoesNotAssumeACodeWasShown(){
+        val p=SetupFlow.presentation(SetupFacts(wireless=false,error=SetupStage.SESSION_EXPIRED))
+        assertEquals(SetupAction.RESUME,p.action)
+        assertTrue(p.button in p.body && "코드" !in p.body)
     }
 }

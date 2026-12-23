@@ -50,10 +50,10 @@ class HolidayIconTest {
         val off=PackageManager.COMPONENT_ENABLED_STATE_DISABLED
         val default=PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
         val states = listOf(default, on, off)
-        for (a in states) for (b in states) for (festive in listOf(true,false)) {
+        for (a in states) for (b in states) {
             val before=mapOf(regular to a, christmas to b)
-            val changes=HolidayIcon.aliasChanges(regular,christmas,a,b,festive)
-            val expected=if (festive) mapOf(regular to off,christmas to on) else mapOf(regular to default,christmas to default)
+            val changes=HolidayIcon.aliasChanges(regular,christmas,a,b)
+            val expected=if ((a!=off) != (b==on)) before else mapOf(regular to default,christmas to default)
             assertEquals(if(before==expected)0 else 2,changes.size)
             assertTrue(changes.all{it.enabledFlags==PackageManager.DONT_KILL_APP})
             assertEquals(expected, before+changes.associate{it.componentName to it.enabledState})
@@ -96,6 +96,7 @@ class HolidayIconTest {
         val aliases = elements("activity-alias")
         assertEquals(2, aliases.size)
         for (alias in aliases) {
+            assertEquals("@mipmap/ic_launcher", alias.attr("icon"))
             assertEquals(".MainActivity", alias.attr("targetActivity"))
             assertEquals("true", alias.attr("exported"))
             val filters = alias.getElementsByTagName("action")
@@ -107,19 +108,21 @@ class HolidayIconTest {
         assertEquals("false", aliases.single { it.attr("name") == ".ChristmasLauncher" }.attr("enabled"))
     }
 
-    @Test fun evenLegacyOffReschedulesWithoutStartingTheApp() {
+    @Test fun upgradeCancelsTheOldBoundaryWithoutSchedulingOrLaunching() {
         val context = RuntimeEnvironment.getApplication()
-        val prefs = context.getSharedPreferences(HolidayIcon.PREFERENCES, 0)
-        val alarms = shadowOf(context.getSystemService(AlarmManager::class.java)!!)
-        prefs.edit().putBoolean("christmas", true).commit()
-        HolidayIcon.reconcile(context, date("2026-12-24T12:00:00+09:00"))
+        val manager = requireNotNull(context.getSystemService(AlarmManager::class.java))
+        val alarms = shadowOf(manager)
+        val intent = Intent(context, HolidayIconReceiver::class.java).setAction(HolidayIcon.TICK)
+        val op = android.app.PendingIntent.getBroadcast(context,0,intent,android.app.PendingIntent.FLAG_IMMUTABLE)
+        manager.set(AlarmManager.RTC, System.currentTimeMillis()+86_400_000, op)
         assertEquals(1, alarms.scheduledAlarms.size)
-        HolidayIcon.reconcile(context, date("2026-12-27T12:00:00+09:00"))
-        assertEquals(1, alarms.scheduledAlarms.size)
-        prefs.edit().putBoolean("christmas", false).commit()
-        HolidayIcon.reconcile(context, date("2026-12-25T12:00:00+09:00"))
-        assertEquals(1, alarms.scheduledAlarms.size)
-        assertEquals(date("2026-12-26T00:00:00+09:00").toInstant().toEpochMilli(), alarms.scheduledAlarms.single().triggerAtTime)
+        for (legacy in listOf(false,true)) {
+            context.getSharedPreferences(HolidayIcon.PREFERENCES,0).edit().putBoolean("christmas",legacy).commit()
+            for (action in listOf(Intent.ACTION_MY_PACKAGE_REPLACED,HolidayIcon.TICK,Intent.ACTION_TIME_CHANGED)) {
+                HolidayIconReceiver().onReceive(context,Intent(action))
+                assertEquals(0, alarms.scheduledAlarms.size)
+            }
+        }
         assertNull(shadowOf(context).nextStartedActivity)
         assertNull(shadowOf(context).nextStartedService)
     }

@@ -18,7 +18,8 @@ internal object BatchPipeline {
         reapplying:Set<String>,autoSource:ReapplySource,canStart:()->Boolean,background:Boolean,report:(BatchProgress)->Unit,
         expectedInstalls:Map<String,Identity> = emptyMap(), connectedHelpers:BatchHelpers?=null, assumeOn:Map<String,Int> = emptyMap(), lockedRestore:LockedRestore.Request?=null,
         pinned:Map<String,Entry> = emptyMap(), imported:Map<String,Snapshot> = emptyMap(),
-        onOpen:Map<String,OpenRecheck> = emptyMap(), reconnectRetry:(()->Boolean)?=null,heldLinkOnly:Boolean=false):BatchOutcome {
+        onOpen:Map<String,OpenRecheck> = emptyMap(), reconnectRetry:(()->Boolean)?=null,heldLinkOnly:Boolean=false,
+        idlePort:(()->Int?)?=null):BatchOutcome {
         require(!heldLinkOnly || auto && !background && hide && !show && !beforeUninstall &&
             autoSource==ReapplySource.APP_OPEN && reconnectRetry==null && targets.none { it in groupMap } &&
             targets.toSet()==pinned.keys+onOpen.keys && expectedInstalls.keys==targets.toSet())
@@ -81,6 +82,7 @@ internal object BatchPipeline {
                         if(phase=="settled_1500ms")observed[snapshot.identity.packageName]=snapshot
                     })
                     if(targets[cursor] in groupMap){
+                        report(BatchProgress(cursor,targets.size,BatchPhase.CHECKING))
                         // Up to 8 consecutive shared groups in this helper (was one helper each: ~2 s start and close per group),
                         // their checks overlapped (1.1.4).
                         val groups=mutableListOf<List<String>>();var at=cursor
@@ -98,6 +100,7 @@ internal object BatchPipeline {
                             }
                         if(!delivered){interruptedByException=true;pipelineStopped=true}
                     } else if(targets.size>1 || (reconnectRetry!=null && onOpen.isEmpty())) {
+                        report(BatchProgress(cursor,targets.size,BatchPhase.CHECKING))
                         val completedBefore=results.size
                         var completed=0
                         val chunk=targets.drop(cursor).takeWhile{it !in groupMap}.take(BatchWindow.MAX_TARGETS)
@@ -141,7 +144,7 @@ internal object BatchPipeline {
         try {
             if(connectedHelpers!=null)process(connectedHelpers)
             else WirelessWork.runBatch(app,!background && !heldLinkOnly,onCleanup={if(it.isNotBlank())warning=it},
-                hold=!background,background=background,stillWanted=if(heldLinkOnly)canStart else ({true})) { session ->
+                hold=!background,background=background,idlePort=idlePort,stillWanted=if(heldLinkOnly)canStart else ({true})) { session ->
                 process(BatchHelpers { work -> session.run(work) })
             }
         }catch(e:Exception){interruptedByException=true;failure=e.message?:"현재 상태를 확인하지 못했어요."}

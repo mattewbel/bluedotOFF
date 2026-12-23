@@ -52,4 +52,35 @@ class PairingLifetimeServiceTest {
         assertTrue(shadowOf(controller.get()).isStoppedBySelf);assertNull(shadowOf(controller.get()).lastForegroundNotification)
         controller.destroy()
     }
+    @Test fun cancelledQueuedDeliveryCannotStopANewerRequest(){
+        ForegroundState.started();SetupSession.acquire(app)
+        assertTrue(PairingLifetimeService.ensure(app))
+        val old=shadowOf(app).nextStartedService
+        PairingLifetimeService.stop(app)
+        assertTrue(PairingLifetimeService.ensure(app))
+        val current=shadowOf(app).nextStartedService
+        val controller=Robolectric.buildService(PairingLifetimeService::class.java).create()
+        controller.get().onStartCommand(old,0,1)
+        assertFalse(shadowOf(controller.get()).isStoppedBySelf)
+        controller.get().onStartCommand(current,0,2)
+        assertTrue(PairingLifetimeService.isRequested)
+        assertNotNull(shadowOf(controller.get()).lastForegroundNotification)
+        controller.destroy()
+    }
+    @Test fun timeoutFromOldRequestCannotExpireRenewedSession(){
+        val (controller,_)=start()
+        val service=controller.get()
+        val main=shadowOf(Looper.getMainLooper())
+        main.idleFor(120,TimeUnit.SECONDS)
+        PairingLifetimeService.stop(app)
+        assertTrue(PairingLifetimeService.ensure(app))
+        service.onStartCommand(shadowOf(app).nextStartedService,0,2)
+        service.onTimeout(1)
+        main.idleFor(31,TimeUnit.SECONDS)
+        assertTrue(PairingLifetimeService.isRequested)
+        assertNull(SetupSession.current()!!.facts.error)
+        main.idleFor(120,TimeUnit.SECONDS)
+        assertFalse(PairingLifetimeService.isRequested)
+        controller.destroy()
+    }
 }

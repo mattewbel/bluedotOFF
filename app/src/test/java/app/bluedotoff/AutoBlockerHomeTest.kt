@@ -72,6 +72,199 @@ class AutoBlockerHomeTest {
         while(!model(a).lastCheckFailed&&System.nanoTime()<until){shadowOf(Looper.getMainLooper()).idle();Thread.sleep(10)}
         assertTrue(model(a).lastCheckFailed)
     }
+    private fun withHomeReview(test:(MainActivity,HomeSignals,String)->Unit){
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val a=controller.get()
+            val visit=activityType.getDeclaredField("watchVisit").apply{isAccessible=true}
+            visit.set(a,visit.type.getDeclaredConstructor().apply{isAccessible=true}.newInstance())
+            val pending=entry.copy(state=TargetState.NEEDS_REAPPLY_UPDATE)
+            val other=entry.copy(identity=entry.identity.copy(packageName="fixture.other",uid=10722),invariantDigest="fixture",bootSession="count:1")
+            listOf(pending,other).forEach{assertTrue(JournalStore(app).commit(it))}
+            app.getSharedPreferences("ui-state",0).edit().putBoolean("autoReapply",true).putBoolean("backgroundWatch",false).commit()
+            seed(a,UiModel(gate=Gate.READY,entries=listOf(pending,other),paired=true,connected=true,
+                automaticReady=true,autoManagement=true,autoPermission=true,autoReapply=true,scopeResolved=true,wifiConnected=true))
+            RefusedWirelessSettings.rejectWrite=true
+            val signals=activityType.getDeclaredField("homeSignals").apply{isAccessible=true}.get(a) as HomeSignals
+            test(a,signals,other.identity.packageName)
+            assertFalse(BatchRuntime.state.value.busy)
+        }finally{controller.destroy()}
+    }
+    @Test fun reviewingNeverDropsAnUnrelatedHintOrReusesItsInFlightRead()=withHomeReview { a,signals,pkg ->
+        val blocker=kotlinx.coroutines.Job()
+        try{
+            activityType.getDeclaredField("refreshJob").apply{isAccessible=true}.set(a,blocker)
+            assertTrue(signals.offer(model(a),pkg))
+            val prior=checkNotNull(signals.take(model(a)){true})
+            call(a,"openReapplyReview")
+            assertFalse(prior.current())
+            assertEquals(setOf(pkg),signals.pending())
+            call(a,"drainHomeSignals")
+            call(a,"closeReapplyReview")
+            assertEquals(setOf(pkg),signals.pending())
+            activityType.getDeclaredMethod("autoReapplyChanged",Boolean::class.javaPrimitiveType)
+                .apply{isAccessible=true}.invoke(a,false)
+            assertTrue(signals.pending().isEmpty())
+        }finally{blocker.cancel()}
+    }
+    @Test fun unrelatedHintsDuringReviewResumeOnlyAfterDismissal()=withHomeReview { a,signals,pkg ->
+        val hint=activityType.getDeclaredMethod("onHomePackageChanged",String::class.java).apply{isAccessible=true}
+        call(a,"openReapplyReview")
+        repeat(4){hint.invoke(a,pkg);hint.invoke(a,entry.identity.packageName)}
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(2500))
+        assertEquals(setOf(pkg),signals.pending())
+        assertNull(activityType.getDeclaredField("refreshJob").apply{isAccessible=true}.get(a))
+        call(a,"closeReapplyReview")
+        assertEquals(setOf(pkg),signals.pending())
+        assertTrue((activityType.getDeclaredField("signalJob").apply{isAccessible=true}.get(a) as kotlinx.coroutines.Job).isActive)
+    }
+    @Test fun dismissalDoesNotPreventALaterIndependentChangeOfAVerifiedApp()=withHomeReview { a,signals,_ ->
+        val hint=activityType.getDeclaredMethod("onHomePackageChanged",String::class.java).apply{isAccessible=true}
+        call(a,"openReapplyReview")
+        val applied=entry.copy(invariantDigest="fixture",bootSession="count:1")
+        seed(a,model(a).copy(entries=listOf(applied)))
+        hint.invoke(a,entry.identity.packageName)
+        assertTrue(signals.pending().isEmpty())
+        call(a,"closeReapplyReview")
+        assertTrue(signals.pending().isEmpty())
+        hint.invoke(a,entry.identity.packageName)
+        assertEquals(setOf(entry.identity.packageName),signals.pending())
+    }
+    @Test fun wifiReturnWaitsForReviewInsteadOfSpendingAdmissionRetry()=withHomeReview { a,_,_ ->
+        val cm=app.getSystemService(ConnectivityManager::class.java)
+        val network=checkNotNull(cm.activeNetwork)
+        val caps=checkNotNull(cm.getNetworkCapabilities(network))
+        for(cap in NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build().capabilities)
+            NetworkCapabilities::class.java.getMethod("addCapability",Int::class.javaPrimitiveType).invoke(caps,cap)
+        val wifi=activityType.getDeclaredField("wifiReturn").apply{isAccessible=true}.get(a) as WifiReturnCheck
+        val read=activityType.getDeclaredField("refreshJob").apply{isAccessible=true}
+        shadowOf(cm).setNetworkCapabilities(network,NetworkCapabilities())
+        wifi.linkLost(true)
+        call(a,"openReapplyReview")
+        assertTrue(model(a).reapplyReview!!.waitingForWifi)
+        shadowOf(cm).setNetworkCapabilities(network,caps)
+        assertTrue(HomeWifiObserver.connected(a,true))
+        activityType.getDeclaredMethod("homeWifiChanged",HomeWifiObserver.Change::class.java)
+            .apply{isAccessible=true}.invoke(a,HomeWifiObserver.Change.READY)
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(4))
+        assertTrue(wifi.waiting);assertNull(read.get(a))
+        assertNull(activityType.getDeclaredField("admissionRetry").apply{isAccessible=true}.get(a))
+        call(a,"closeReapplyReview")
+        settle{read.get(a)!=null}
+    }
+    private fun offlineReview(block:(MainActivity,()->Unit)->Unit) {
+        val cm=app.getSystemService(ConnectivityManager::class.java)
+        val network=checkNotNull(cm.activeNetwork)
+        val caps=checkNotNull(cm.getNetworkCapabilities(network))
+        shadowOf(cm).setNetworkCapabilities(network,NetworkCapabilities())
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create()
+        try {
+            val a=controller.get()
+            val visit=activityType.getDeclaredField("watchVisit").apply{isAccessible=true}
+            visit.set(a,visit.type.getDeclaredConstructor().apply{isAccessible=true}.newInstance())
+            val pending=entry.copy(state=TargetState.NEEDS_REAPPLY_UPDATE)
+            assertTrue(JournalStore(app).commit(pending))
+            seed(a,UiModel(gate=Gate.READY,entries=listOf(pending),lastCheckedAt=123L,paired=true,
+                autoManagement=true,autoPermission=true,autoReapply=false,scopeResolved=true))
+            app.getSharedPreferences("ui-state",0).edit().putBoolean("autoReapply",false).commit()
+            assertFalse(WifiConnection.connected(app))
+            assertFalse(WatchClient.available(app))
+            RefusedWirelessSettings.rejectWrite=true
+            block(a){shadowOf(cm).setNetworkCapabilities(network,caps)}
+            assertFalse(BatchRuntime.state.value.busy)
+            assertFalse(model(a).autoReapply)
+            assertEquals(123L,model(a).lastCheckedAt)
+            assertEquals(listOf(pending),model(a).entries)
+        }finally{controller.destroy()}
+    }
+    private fun settle(predicate:()->Boolean){
+        val until=System.nanoTime()+6_000_000_000L
+        while(!predicate()&&System.nanoTime()<until){
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50))
+            Thread.sleep(4)
+        }
+        assertTrue(predicate())
+    }
+    @Test fun offlineReviewSurvivesWifiPanelAndRetriesOnlyOnceEvenWithAutoOff()=offlineReview { a,online ->
+        call(a,"openReapplyReview")
+        val waiting=checkNotNull(model(a).reapplyReview)
+        assertTrue(waiting.waitingForWifi);assertFalse(waiting.loading);assertTrue(waiting.error.isEmpty())
+        assertEquals(0,RefusedWirelessSettings.enableAttempts)
+        call(a,"openReviewWifi")
+        assertEquals(Settings.Panel.ACTION_WIFI,shadowOf(a).nextStartedActivity.action)
+        online()
+        repeat(3){call(a,"resumeWaitingReview")}
+        val checking=checkNotNull(model(a).reapplyReview)
+        assertTrue(checking.loading);assertFalse(checking.waitingForWifi)
+        assertEquals(waiting.generation+1,checking.generation)
+        settle{model(a).reapplyReview?.error?.isNotBlank()==true}
+        val failed=checkNotNull(model(a).reapplyReview)
+        assertFalse(failed.waitingForWifi);assertFalse(failed.loading)
+        assertNotEquals(WirelessWork.WirelessRequired().message,failed.error)
+        call(a,"resumeWaitingReview")
+        assertEquals(failed,model(a).reapplyReview)
+        assertEquals(1,RefusedWirelessSettings.enableAttempts)
+        call(a,"openReapplyReview")
+        assertTrue(model(a).reapplyReview!!.loading)
+        settle{model(a).reapplyReview?.error?.isNotBlank()==true}
+        assertEquals(2,RefusedWirelessSettings.enableAttempts)
+    }
+    @Test fun dismissCancelsWifiWaitAndAnyLateCompletion()=offlineReview { a,online ->
+        call(a,"openReapplyReview");call(a,"closeReapplyReview")
+        online();call(a,"resumeWaitingReview")
+        assertNull(model(a).reapplyReview);assertEquals(0,RefusedWirelessSettings.enableAttempts)
+        call(a,"openReapplyReview");call(a,"closeReapplyReview")
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+        assertNull(model(a).reapplyReview)
+    }
+    @Test fun waitingReviewUsesRealWifiCallbackAndWaitsForTheGetter()=offlineReview { a,online ->
+        call(a,"openReapplyReview")
+        val edge=activityType.getDeclaredMethod("homeWifiChanged",HomeWifiObserver.Change::class.java).apply{isAccessible=true}
+        edge.invoke(a,HomeWifiObserver.Change.READY)
+        assertTrue(model(a).reapplyReview!!.waitingForWifi)
+        online()
+        settle{model(a).reapplyReview?.error?.isNotBlank()==true}
+        assertEquals(1,RefusedWirelessSettings.enableAttempts)
+    }
+    @Test fun fullSettingsRoundTripWaitsForResumeWhenNetworkComesBackEarly(){
+        val cm=app.getSystemService(ConnectivityManager::class.java)
+        val network=checkNotNull(cm.activeNetwork)
+        val caps=checkNotNull(cm.getNetworkCapabilities(network))
+        shadowOf(cm).setNetworkCapabilities(network,NetworkCapabilities())
+        // This case uses real activity callbacks instead of the synthetic foreground in start().
+        ForegroundState.paused();ForegroundState.stopped()
+        val controller=Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+        try{
+            val a=controller.get()
+            // Finish the SDK 34 test environment's unsupported-device startup before seeding the Home visit.
+            settle{model(a).gate==Gate.UNSUPPORTED}
+            val pending=entry.copy(state=TargetState.NEEDS_REAPPLY_UPDATE)
+            assertTrue(JournalStore(app).commit(pending))
+            seed(a,UiModel(gate=Gate.READY,entries=listOf(pending),lastCheckedAt=123L,paired=true,
+                autoManagement=true,autoPermission=true,autoReapply=false,scopeResolved=true))
+            RefusedWirelessSettings.rejectWrite=true
+            call(a,"openReapplyReview");call(a,"openReviewWifi")
+            controller.pause().stop()
+            assertFalse(ForegroundState.active)
+            assertTrue(model(a).reapplyReview!!.waitingForWifi)
+            val edge=activityType.getDeclaredMethod("homeWifiChanged",HomeWifiObserver.Change::class.java).apply{isAccessible=true}
+            edge.invoke(a,HomeWifiObserver.Change.READY)
+            assertEquals(0,RefusedWirelessSettings.enableAttempts)
+            controller.restart().start().resume()
+            shadowOf(cm).setNetworkCapabilities(network,caps)
+            settle{model(a).reapplyReview?.error?.isNotBlank()==true}
+            assertEquals(1,RefusedWirelessSettings.enableAttempts)
+            assertNull(activityType.getDeclaredField("reviewPlan").apply{isAccessible=true}.get(a))
+        }finally{controller.pause().stop().destroy()}
+    }
+    @Test fun otherConnectionModesNeverPromoteReviewToWifiWait()=offlineReview { a,_ ->
+        val prefs=app.getSharedPreferences("ui-state",0)
+        for(key in listOf("pcStart","shizukuStart")){
+            prefs.edit().putBoolean(key,true).commit()
+            assertEquals(false,call(a,"reviewNeedsWifi"))
+            prefs.edit().remove(key).commit()
+        }
+    }
     @Test fun theRefusedHomeAttemptShowsItsReasonWithoutOpeningSettingsOrRetrying(){
         val controller=Robolectric.buildActivity(MainActivity::class.java).create()
         try{

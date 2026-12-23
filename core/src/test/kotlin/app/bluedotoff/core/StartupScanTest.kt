@@ -10,6 +10,15 @@ class StartupScanTest {
     private val result=DiscoveryResult(listOf(DiscoveredApp("example.app","App",10001)),true,ScanMetrics(installed=1))
     private fun prepared()=PreparedStartupScan(firmware,"boot",listOf(entry),listOf(snapshot),result)
     private fun fails(block:()->Unit){try{block();fail("Expected rejection")}catch(_:IllegalStateException){}catch(_:java.util.concurrent.CancellationException){}}
+    @Test fun onlyAnExplicitMissingPackageReadCarriesAbsenceAcrossHandoff(){
+        val absent=StartupScan.read({firmware},{listOf(entry)},{result},{null},
+            {_,_->listOf(entry)},"boot"){true}
+        assertEquals(setOf(entry.identity),absent.confirmedAbsent)
+        assertTrue(absent.snapshots.isEmpty())
+        assertTrue(prepared().confirmedAbsent.isEmpty())
+        fails{StartupScan.read({firmware},{listOf(entry)},{result},{error("read interrupted")},
+            {_,_->listOf(entry)},"boot"){true}}
+    }
     @Test fun firmwareFailurePrecedesAnyPackageOrPermissionRead(){
         var reads=0
         fails{StartupScan.read({firmware.copy(oneUi="80000")},{reads++;listOf(entry)},{reads++;result},{reads++;snapshot},{_,_->reads++;listOf(entry)},"boot"){true}}

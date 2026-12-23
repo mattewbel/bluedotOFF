@@ -79,6 +79,15 @@ internal object HomeWifiObserver {
         }
     }.getOrDefault(false)
 
+    @Suppress("DEPRECATION")
+    fun singleLink(context:Context):Network?=runCatching {
+        val manager=context.getSystemService(ConnectivityManager::class.java)
+        manager.allNetworks.singleOrNull { n->
+            manager.getNetworkCapabilities(n)?.let{usable(it)}==true &&
+                manager.getLinkProperties(n)?.interfaceName!=null
+        }
+    }.getOrNull()
+
     fun observe(context:Context,changed:(Change)->Unit):AutoCloseable {
         val manager=context.getSystemService(ConnectivityManager::class.java)
         @Suppress("DEPRECATION")

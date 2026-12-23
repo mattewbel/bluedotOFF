@@ -36,6 +36,8 @@ class SetupScanClearsFailureTest {
             ReflectionHelpers.setStaticField(Build::class.java,"MANUFACTURER","samsung")
             ReflectionHelpers.setStaticField(Build::class.java,"SUPPORTED_ABIS",arrayOf("arm64-v8a"))
             Settings.Global.putInt(c.contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,1)
+            // Advancing only elapsedRealtime must not look like a different boot.
+            Settings.Global.putInt(c.contentResolver,Settings.Global.BOOT_COUNT,7)
             Settings.Global.putInt(c.contentResolver,"adb_wifi_enabled",1)
             c.getSharedPreferences("ui-state",0).edit().putBoolean("welcomed",true).commit()
             c.getSharedPreferences("local-adb",0).edit().putString("pairedGuid","synthetic-guid").commit()
@@ -52,7 +54,11 @@ class SetupScanClearsFailureTest {
             val entry=Entry(id,"Map",256,true,TargetState.APPLIED,1,fw.key,BootSession.current(c),true,settlingVerified=true)
             assertTrue(JournalStore(c).commit(entry))
             val scan=PreparedStartupScan(fw,BootSession.current(c),listOf(entry),listOf(snapshot),DiscoveryResult(listOf(DiscoveredApp(id.packageName,"Map",id.uid)),true,ScanMetrics()))
+            val startedAt=System.currentTimeMillis()
             val cache=StartupScanHandoff.cache;assertTrue(cache.publish(cache.revision(),scan))
+            val measuredAt=System.currentTimeMillis()
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(15))
+            assertEquals(scan.boot,BootSession.current(c))
             setter.invoke(controller.get(),UiModel(gate=Gate.READY,entries=listOf(entry),lastCheckFailed=true))
             val refresh=MainActivity::class.java.declaredMethods.single{it.name=="refresh"}.apply{isAccessible=true}
             val auto=refresh.parameterTypes[1].enumConstants.single{it.toString()=="AUTO"}
@@ -61,6 +67,8 @@ class SetupScanClearsFailureTest {
             while((getter.invoke(controller.get()) as UiModel).lastCheckedAt==0L&&System.nanoTime()<until){shadowOf(Looper.getMainLooper()).idle();Thread.sleep(10)}
             val model=getter.invoke(controller.get()) as UiModel
             assertTrue("The real prepared-scan handoff was not reached: ${model.compatibility}",model.lastCheckedAt>0L)
+            assertTrue("Adopting the result must preserve the original time",model.lastCheckedAt in startedAt..measuredAt)
+            assertTrue(model.freshPackages.isEmpty())
             assertEquals("앱 확인 완료",model.compatibility)
             assertFalse("Setup succeeded but Home keeps saying the latest check failed",model.lastCheckFailed)
         }finally{

@@ -34,61 +34,47 @@ internal object HolidayIcon {
         return Plan(date == christmas, next.atStartOfDay(now.zone).toInstant().toEpochMilli())
     }
 
-    // Older platforms lack atomic alias changes. Keep the default launcher on unsupported devices.
-    @androidx.annotation.RequiresApi(33)
-    private fun setAlias(context: Context, festive: Boolean): Boolean {
-        val pm = context.packageManager
-        val regular = ComponentName(context, REGULAR)
-        val christmas = ComponentName(context, SEASONAL)
-        val changes = aliasChanges(regular, christmas, pm.getComponentEnabledSetting(regular),
-            pm.getComponentEnabledSetting(christmas), festive)
-        if (changes.isEmpty()) return false
-        pm.setComponentEnabledSettings(changes)
-        return true
-    }
+    fun inAppToday() = plan(ZonedDateTime.now()).festive
 
+    // Both names are permanent compatibility entries with the same normal icon.
+    // Retain whichever one was active at upgrade, including on Christmas Day.
     @androidx.annotation.RequiresApi(33)
     internal fun aliasChanges(regular: ComponentName, christmas: ComponentName, status: Int,
-        other: Int, festive: Boolean): List<PackageManager.ComponentEnabledSetting> {
-        val on = PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-        val off = PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        other: Int): List<PackageManager.ComponentEnabledSetting> {
         val default = PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
-        val desired = if (festive) off else default
-        val alternate = if (festive) on else default
-        if (status == desired && other == alternate) return emptyList()
-        return listOf(
-            PackageManager.ComponentEnabledSetting(regular, desired, PackageManager.DONT_KILL_APP),
-            PackageManager.ComponentEnabledSetting(christmas, alternate, PackageManager.DONT_KILL_APP)
-        )
+        val on = PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        if ((status == default || status == on) != (other == on)) return emptyList()
+        return listOf(regular, christmas).map {
+            PackageManager.ComponentEnabledSetting(it, default, PackageManager.DONT_KILL_APP)
+        }
     }
 
-    /** Recompute from actual local date, including late deliveries and manual clock changes. */
-    fun reconcile(context: Context, now: ZonedDateTime = ZonedDateTime.now(), refreshShortcuts: Boolean = false) {
-        if (Build.VERSION.SDK_INT < 33) {
-            if (refreshShortcuts) HomeShortcuts.publish(context)
-            return
-        }
-        val state = plan(now)
-        // Keep the next correction even if an OEM rejects a component change.
-        val scheduled = runCatching {
-            val alarms = context.getSystemService(AlarmManager::class.java)
+    fun reconcile(context: Context, refreshShortcuts: Boolean = false) {
+        // Remove any 2.0.0/2.0.1 boundary alarm. Never create another one.
+        runCatching {
             val intent = Intent(context, HolidayIconReceiver::class.java).setAction(TICK)
-            val operation = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-            alarms.set(AlarmManager.RTC, state.next, operation)
-        }.isSuccess
-        // A temporary icon must have a scheduled way back. Reverting never depends on alarm success.
-        val switched = runCatching { setAlias(context, state.festive && scheduled) }.getOrDefault(false)
-        if (switched || refreshShortcuts) HomeShortcuts.publish(context)
+            PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or
+                PendingIntent.FLAG_NO_CREATE)?.let {
+                context.getSystemService(AlarmManager::class.java).cancel(it)
+                it.cancel()
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33) runCatching {
+            val pm = context.packageManager
+            val regular = ComponentName(context, REGULAR)
+            val christmas = ComponentName(context, SEASONAL)
+            val changes = aliasChanges(regular, christmas, pm.getComponentEnabledSetting(regular),
+                pm.getComponentEnabledSetting(christmas))
+            if (changes.isNotEmpty()) pm.setComponentEnabledSettings(changes)
+        }
+        if (refreshShortcuts) HomeShortcuts.publish(context)
     }
 }
 
 class HolidayIconReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
-            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED, HolidayIcon.TICK ->
-                HolidayIcon.reconcile(context, refreshShortcuts = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED)
-        }
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED)
+            HolidayIcon.reconcile(context, refreshShortcuts = true)
     }
 }
 

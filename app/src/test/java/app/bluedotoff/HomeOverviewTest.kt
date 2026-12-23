@@ -21,6 +21,71 @@ class HomeOverviewTest {
     private val all=(1..216).map{entry("demo.$it")}
     private val base=UiModel(gate=Gate.READY,entries=all,connected=true,freshPackages=all.map{it.identity.packageName}.toSet())
 
+    @Test fun aContradictoryDetailReadIsStillAWarningAfterDisconnectionOnlyForThatEvidence(){
+        val e=all.first()
+        val seen=app.bluedotoff.core.Snapshot(e.identity,"demo",listOf("demo.1"),
+            true,true,true,false,0x100,0,0,4,4,false,singletonVerified=true)
+        val model=base.withDetailRead(seen)
+        val offline=model.copy(connected=false,freshPackages=emptySet())
+        for(m in listOf(model,offline)) {
+            val h=HomeOverview(m)
+            assertEquals(215,h.confirmed)
+            assertTrue(h.keepWhenFolded(e))
+            assertFalse(h.previous)
+            assertEquals("확인 필요",h.status(e))
+            assertTrue(m.reapplyEntries.isEmpty())
+            assertEquals(base.entries,m.entries)
+        }
+        assertEquals(216,HomeOverview(offline.withDetailRead(seen.copy(fineFlags=0))).confirmed)
+        val replacement=e.copy(identity=e.identity.copy(versionCode=2))
+        assertEquals(216,HomeOverview(offline.copy(entries=listOf(replacement)+all.drop(1))).confirmed)
+    }
+
+    @Test fun cachedUpdateDoesNotClaimTheAppIsStillVisible(){
+        val update=entry("demo.1",TargetState.NEEDS_REAPPLY_UPDATE)
+        val present=base.copy(entries=listOf(update)+all.drop(1))
+        val offline=HomeOverview(present.copy(connected=false))
+        assertEquals("다시 확인할 앱이 있어요",offline.headline)
+        assertEquals("다시 확인할 앱 1개",offline.manualLabel)
+        assertEquals("지난 확인 때 재적용 필요",offline.status(update))
+        assertEquals(215,offline.confirmed)
+        assertEquals("지난 확인 때 재적용 필요",HomeOverview(present.copy(lastCheckFailed=true)).status(update))
+        assertEquals("지난 확인 때 재적용 필요",HomeOverview(present.copy(freshPackages=setOf("demo.2"))).status(update))
+        assertEquals("다시 확인할 앱 1개",HomeOverview(present.copy(freshPackages=setOf("demo.2"))).manualLabel)
+        assertEquals("다시 적용할 앱 1개",HomeOverview(present.copy(freshPackages=setOf("demo.1"))).manualLabel)
+        assertEquals("업데이트 · 재적용 필요",HomeOverview(present.copy(freshPackages=setOf("demo.1"))).status(update))
+        assertEquals("다시 적용할 앱 1개",HomeOverview(present).manualLabel)
+    }
+    @Test fun aReviewCanOnlyConfirmItsOwnUnchangedRowOnTheSameConnection(){
+        val e=all.first().copy(state=TargetState.NEEDS_REAPPLY_UPDATE)
+        val now=app.bluedotoff.core.Snapshot(e.identity.copy(versionCode=2),"demo",listOf("demo.1"),
+            true,true,true,false,0x200,0x300,0,4,4,false,singletonVerified=true)
+        val m=base.copy(entries=listOf(e)+all.drop(1),hiddenAtReview=mapOf(e to now),freshPackages=emptySet())
+        val h=HomeOverview(m)
+        assertEquals(0,h.manual);assertEquals(216,h.confirmed)
+        assertFalse(h.current);assertEquals("숨김 확인",h.status(e))
+        val remainder=m.copy(freshPackages=base.freshPackages-"demo.1")
+        assertEquals("모두 숨겨졌어요",HomeOverview(remainder).headline)
+        assertTrue(HomeOverview(remainder).current)
+        assertFalse(HomeOverview(remainder).previous)
+        assertFalse(HomeOverview(remainder.copy(readRetryInterrupted=true)).current)
+        assertFalse(HomeOverview(remainder.copy(lastCheckFailed=true)).current)
+        assertFalse(HomeOverview(remainder.copy(connected=false)).current)
+        assertFalse(HomeOverview(remainder.copy(hiddenAtReview=mapOf(e to now.copy(fineFlags=0x300)))).current)
+        val replaced=now.copy(identity=now.identity.copy(firstInstallTime=77))
+        assertFalse(HomeOverview(remainder.copy(hiddenAtReview=mapOf(e to replaced))).current)
+        assertFalse(HomeOverview(remainder.copy(candidates=listOf(now.copy(fineFlags=0x300)),
+            freshPackages=base.freshPackages)).confirmed==216)
+        assertEquals(1,HomeOverview(m.copy(connected=false)).manual)
+        assertEquals(1,HomeOverview(m.copy(entries=listOf(e.copy(managementRevision=1)))).manual)
+        assertEquals(1,HomeOverview(m.copy(entries=listOf(e.copy(restoreRequested=true)))).direct.size)
+        assertEquals(1,m.reapplyCount)
+        val checked=m.copy(freshPackages=setOf("demo.1"))
+        assertEquals(m.hiddenAtReview,checked.retainedReviewEvidence(emptySet(),listOf(now)))
+        assertTrue(checked.retainedReviewEvidence(emptySet(),listOf(now.copy(fineFlags=0x300))).isEmpty())
+        assertTrue(checked.retainedReviewEvidence(emptySet(),listOf(now.copy(identity=e.identity))).isEmpty())
+        assertTrue(m.retainedReviewEvidence(emptySet(),listOf(now)).isEmpty())
+    }
     @Test fun pendingReadsAreNeitherHiddenNorManual(){
         val m=base.copy(pendingReadPackages=setOf("demo.1","demo.2","demo.3","gone"))
         val h=HomeOverview(m)

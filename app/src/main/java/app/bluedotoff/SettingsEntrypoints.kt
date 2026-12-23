@@ -44,8 +44,9 @@ object SettingsEntrypoints {
             if(runCatching{context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(":settings:fragment_args_key","enable_adb")
                     .putExtra(":settings:show_fragment_args",Bundle().apply{putString(":settings:fragment_args_key","enable_adb")}))}.isSuccess)return
     }
-    fun wifi(context:Context) {
+    fun wifi(context:Context):Boolean {
         for(action in listOf(Settings.Panel.ACTION_WIFI,Settings.ACTION_WIFI_SETTINGS,Settings.ACTION_SETTINGS))
-            if(runCatching{context.startActivity(Intent(action))}.isSuccess)return
+            if(runCatching{context.startActivity(Intent(action))}.isSuccess)return true
+        return false
     }
 }

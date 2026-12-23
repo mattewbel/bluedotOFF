@@ -19,6 +19,16 @@ class UiTextTest {
         assertEquals("홈",UiText.text(language("ko-KR"),"홈"))
         assertEquals("Home",UiText.text(language("en-GB"),"홈"))
     }
+    @Test fun offlineReviewCountIsTranslatedBeforeTheGenericCountSuffix(){
+        for(tag in UiText.LANGUAGES){
+            val context=language(tag)
+            val label=UiText.text(context,"다시 확인할 앱 12개")
+            assertFalse(tag,label.any{it in '가'..'힣'})
+            assertTrue(tag,label.contains("12"))
+            assertFalse(tag,UiText.text(context,"Wi-Fi 설정 열기").any{it in '가'..'힣'})
+        }
+        assertEquals("Apps to recheck · 12",UiText.text(language("en"),"다시 확인할 앱 12개"))
+    }
     /** 1.1.2: one catalog per language; unsupported languages use English; zh splits by script/region. */
     @Test fun catalogIsChosenPerLanguageWithEnglishForTheRest(){
         val cases=mapOf("ko-KR" to null,"en-US" to "en","fr-FR" to "en","ru-RU" to "en","de" to "de","de-AT" to "de","ja-JP" to "ja","id-ID" to "id","in-ID" to "id","es-MX" to "es","pt-PT" to "pt-BR","pt-BR" to "pt-BR",
@@ -109,5 +119,20 @@ class UiTextTest {
         assertTrue(model.allLastVerifiedApplied)
         assertEquals("Applied · Last checked",UiText.text(language("en"),model.status(entry)))
         assertFalse(model.copy(entries=listOf(entry.copy(state=app.bluedotoff.core.TargetState.NEEDS_REAPPLY_BOOT))).allLastVerifiedApplied)
+    }
+
+    @Test fun homeLabelsFollowTheCurrentLanguage(){
+        for(tag in UiText.LANGUAGES){
+            val ctx=language(tag)
+            val labels=listOf("작동 중","감시","백그라운드 감시 중","어제","아직 전체 확인 전","전체 확인",
+                "최근 확인 실패","위치","위치 사용","자세히 보기","옵션","마지막 확인 기준")
+            for(key in labels){
+                val value=UiText.text(ctx,key)
+                assertTrue("$tag / $key",value.isNotBlank() && value.none{it in '가'..'힣'})
+            }
+            val age=UiText.text(ctx,"3분 전")
+            val line=UiText.text(ctx,"{0} 위치 사용").replace("{0}",age)
+            assertTrue("$tag / $line",line.contains(age) && line.none{it in '가'..'힣'})
+        }
     }
 }

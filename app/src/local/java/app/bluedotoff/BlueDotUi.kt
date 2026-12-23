@@ -111,7 +111,7 @@ private fun Entry.reviewReason(): String? = when {
 
 @Composable
 fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, hide: (String)->Unit, restore: (String)->Unit, hideAll: ()->Unit, restoreAll: ()->Unit, openBackend: ()->Unit, setupBackend: ()->Unit, authorize: ()->Unit, refresh: ()->Unit, allowNotifications: ()->Unit, dismissNotifications: ()->Unit, begin: ()->Unit, loadApps: ()->Unit, clearNotice: ()->Unit, togglePick:(String)->Unit={}, addSelected:()->Unit={}, queryChanged:(String)->Unit={},filterChanged:(AppFilter)->Unit={},editHome:()->Unit={},toggleHome:(String)->Unit={},restoreSelected:()->Unit={},contentShown:()->Unit={},pickerRevision:Long=0L,historyViewChanged:(HistoryView)->Unit={},pickerViewChanged:(PickerView)->Unit={},wirelessExit:()->Unit={},toggleAll:()->Unit={},managementChanged:(Boolean)->Unit={},removeManagementPermission:()->Unit={},sharedInspect:(String)->Unit={},sharedAccept:()->Unit={},sharedDismiss:()->Unit={},scopeChange:()->Unit={},reapplyNeeded:(List<String>)->Unit={},notificationChanged:(Boolean)->Unit={},recheck:()->Unit={},bigGroupsAccept:()->Unit={},bigGroupsDismiss:()->Unit={},restorePickAll:(List<String>)->Unit={},rejectedDismiss:()->Unit={},showPick:(String)->Unit={},showPickAll:(List<String>)->Unit={},showSelected:()->Unit={},refreshHistory:()->Unit={},autoReapplyChanged:(Boolean)->Unit={},openShow:()->Unit={},beforeUninstall:()->Unit={},uninstallDismiss:()->Unit={},openAppInfo:()->Unit={},copyDiagnostics:()->Unit={},backgroundWatchChanged:(Boolean)->Unit={},openDeveloperOptions:()->Unit={},openBattery:(Boolean)->Unit={},dismissFirmwareNotice:()->Unit={},updateOfferAnswer:(Boolean)->Unit={},updateCheckChanged:(Boolean)->Unit={},checkUpdateNow:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},wifiSetup:()->Unit={},watchAfterUsb:()->Unit={},openSecurity:()->Unit={},useShizuku:()->Unit={},openReapplyReview:(()->Unit)?=null,closeReapplyReview:()->Unit={},confirmReapplyReview:(Set<String>)->Unit={},excludeManagement:(String)->Unit={},resumeManagement:(String)->Unit={},openExcluded:()->Unit={},
-    introMethod:(String)->Unit={begin()},dismissUpgrade:()->Unit={},clearPick:()->Unit={}) {
+    introMethod:(String)->Unit={begin()},dismissUpgrade:()->Unit={},clearPick:()->Unit={},openReviewWifi:()->Unit={},openHomeWifi:()->Unit=openBackend) {
     // The preview is an explicit request for this visit. Don't reopen an old request on a
     // different page, after an intervening operation, or after restoring the activity.
     var requestedUpdate by remember { mutableStateOf<String?>(null) }
@@ -131,8 +131,10 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
     LaunchedEffect(model.page,pickerRevision){if(model.page==Page.PICK&&model.discovered.isNotEmpty()&&model.pickerRows!=null){withFrameNanos{};contentShown()}}
     val tint by animateFloatAsState(model.blueRemaining, if(motion) tween(580) else snap(), label="blue tint")
     val home = LocalAppearance.current?.style ?: HomeStyle.CLASSIC
+    val festive = LocalFestive.current
+    val previousHome = remember(model){ model.page==Page.HOME && model.gate==Gate.READY && HomeOverview(model).previous }
     val themed = model.gate == Gate.READY && home != HomeStyle.CLASSIC
-    val base = BlueDotAppearance.scheme(context,dark,if(themed) 0f else tint)
+    val base = BlueDotAppearance.scheme(context,dark,if(themed)0f else if(previousHome)1f else tint)
     val scheme = if (!themed) base else homeColors(base,dark,home)
     val surface = if(themed)scheme.surface else BlueDotAppearance.scheme(context,dark,0f).surface
     // A restore that skipped apps keeps its card: the 5-second snackbar alone read as "everything was restored".
@@ -178,53 +180,58 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     val restoring=!model.operationHide
                     if(restoring)Box(Modifier.fillMaxSize().background(DotBlue))
                     BlueWaterBackground(tint,if(restoring)Color(0xFF191C20)else DotBlue,Modifier.fillMaxSize(),moving=motion)
-                }else if(!themed) BlueWaterBackground(tint,BlueDotAppearance.scheme(context,dark,1f).surface,Modifier.fillMaxSize())
+                }else if(!themed) BlueWaterBackground(if(previousHome)1f else tint,BlueDotAppearance.scheme(context,dark,1f).surface,Modifier.fillMaxSize())
                 val wide=maxWidth>=760.dp || (themed && maxWidth>=600.dp && maxHeight<500.dp)
                 val catHeader = themed && home==HomeStyle.CAT && model.page==Page.HOME && !wide && model.unbrokenSky()
                 val seaHeader = themed && home==HomeStyle.SEA && model.page==Page.HOME && !wide && model.unbrokenSky()
+                val yardHeader = themed && home==HomeStyle.YARD && model.page==Page.HOME && !wide && model.unbrokenSky()
                 val sky=if(seaHeader) seaLight(remember(model){homeScene(model)},dark,motion) else null
-                val headerInk=sky?.ink?.value ?: if(catHeader) Color(0xff201f25) else scheme.onSurface
+                val headerInk=if(yardHeader)yardInk(dark) else if(previousHome && seaHeader)Color.White else sky?.ink?.value ?: if(catHeader) Color(0xff201f25) else scheme.onSurface
                 // Keep scroll/selection composition alive, but hide the page behind
                 // the work overlay visually and from accessibility services.
                 val pageVisibility=if(model.busy&&!model.scopePreview&&!model.autoReapplying)Modifier.alpha(0f).clearAndSetSemantics{} else Modifier
                 Column(Modifier.fillMaxSize().then(pageVisibility).padding(horizontal=if(wide)BlueDotAppearance.WIDE_GUTTER.dp else BlueDotAppearance.PAGE_GUTTER.dp)) {
-                    if(model.page==Page.HOME||model.gate!=Gate.READY)Row(Modifier.fillMaxWidth()
+                    if(model.page==Page.HOME||model.gate!=Gate.READY)Box(Modifier.fillMaxWidth()){
+                    Row(Modifier.fillMaxWidth()
                         .then(when {
+                            yardHeader -> Modifier.edgeArtwork().then(yardLayer(previousHome,true)).padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)
+                            seaHeader && previousHome -> Modifier.edgeArtwork().background(Color(0xff172746)).padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)
                             sky!=null -> Modifier.edgeArtwork().seaHeader(sky).padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)
                             catHeader -> Modifier.edgeArtwork().background(catSky(dark)).padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)
                             else -> Modifier
                         })
-                        .heightIn(min=if(seaHeader)68.dp else BlueDotAppearance.HEADER_HEIGHT.dp),verticalAlignment=Alignment.CenterVertically) {
+                        .heightIn(min=if(seaHeader||yardHeader)68.dp else BlueDotAppearance.HEADER_HEIGHT.dp),verticalAlignment=Alignment.CenterVertically) {
                         var dotOff by remember{mutableStateOf(false)}
                         val dotScale by animateFloatAsState(if(dotOff)0f else 1f,tween(240),label="logoDot")
                         LaunchedEffect(dotOff){if(dotOff){kotlinx.coroutines.delay(800);dotOff=false}}
-                        if(themed){
-                            val mark=Modifier.padding(end=8.dp).size(22.dp)
+                        if(model.gate==Gate.READY){
+                            val markSize=22.dp
+                            val mark=Modifier.padding(end=8.dp).size(markSize)
                                 .graphicsLayer{scaleX=dotScale;scaleY=dotScale}
                                 .clickable{dotOff=true}.semantics { contentDescription=UiText.text(context,"bluedotOFF 아이콘") }
-                            if(seaHeader||catHeader)IllustratedMark(headerInk,mark) else PeekingMark(mark)
+                            when {
+                                festive -> HolidayMark(mark)
+                                seaHeader||catHeader||yardHeader -> IllustratedMark(headerInk,mark)
+                                themed -> PeekingMark(mark)
+                                previousHome -> LastCheckClassic(mark)
+                                else -> Box(mark.background(DotBlue,CircleShape))
+                            }
                         }
-                        Text(androidx.compose.ui.res.stringResource(R.string.brand_name),color=if(catHeader||seaHeader)headerInk else Color.Unspecified,style=if(themed)MaterialTheme.typography.titleLarge.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold) else MaterialTheme.typography.headlineSmall,letterSpacing=(-0.8).sp,modifier=Modifier.weight(1f))
+                        Text(androidx.compose.ui.res.stringResource(R.string.brand_name),color=if(catHeader||seaHeader||yardHeader)headerInk else Color.Unspecified,style=if(themed)MaterialTheme.typography.titleLarge.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold) else MaterialTheme.typography.headlineSmall,letterSpacing=(-0.8).sp,modifier=Modifier.weight(1f))
                         if(model.page==Page.HELP) TextButton(onClick={navigate(Page.HOME)},enabled=!model.busy){Text("홈")}
-                        if(themed) {
-                            val standard=LocalDensity.current.fontScale<=1.12f &&
-                                androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=366
-                            val contrast=if(catHeader||seaHeader)scheme.copy(primary=headerInk,
+                        if(model.gate==Gate.READY) {
+                            val contrast=if(catHeader||seaHeader||yardHeader)scheme.copy(primary=headerInk,
                                 onSurface=headerInk,onSurfaceVariant=headerInk) else scheme
                             MaterialTheme(colorScheme=contrast){
-                                if(!model.journalProblem&&model.visibleEntries.isNotEmpty()){
-                                    if((home!=HomeStyle.CAT||wide) && !model.lastCheckFailed && standard)
-                                        Box(Modifier.weight(1f)){CheckLine(model,recheck)}
-                                    else RefreshButton(model.rechecking,!model.busy&&model.canOperate,recheck)
-                                }
-                                if(catHeader && standard)IconButton(onClick={navigate(Page.SETTINGS)}, enabled=!model.busy){
-                                    Icon(androidx.compose.material.icons.Icons.Outlined.Settings,
-                                        UiText.text(context,"설정"),Modifier.size(23.dp),tint=headerInk)
+                                if(!model.journalProblem&&model.visibleEntries.any{themed||it.enabled}){
+                                    RefreshButton(model.rechecking,!model.busy&&model.canOperate,recheck)
                                 }
                             }
                         } else Box(Modifier.padding(start=12.dp).size(18.dp).graphicsLayer{scaleX=dotScale;scaleY=dotScale}.background(DotBlue,CircleShape)
                             .clickable(interactionSource=remember{androidx.compose.foundation.interaction.MutableInteractionSource()},indication=null){dotOff=true}
                             .semantics { contentDescription=UiText.text(context,"bluedotOFF 아이콘") })
+                    }
+                    if(festive && model.gate==Gate.READY) HeaderLights(home)
                     }
                     if(!(model.page==Page.HOME||model.gate!=Gate.READY))Spacer(Modifier.height(16.dp))
                     // Automatic re-apply and quiet checks never push the page down (owner 2026-10-22): Home shows them in its
@@ -264,7 +271,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     if(model.page==Page.HELP) HelpScreen(openBackend,setupBackend,{navigate(model.pageBack)},setupFirst=model.gate!=Gate.READY,pcOnly=model.pcOnly,shizuku=model.shizuku)
                     else if(model.gate!=Gate.READY) Wizard(model,openBackend,begin,{navigate(Page.HELP)},copyDiagnostics,introMethod)
                     else when(model.page) {
-                        Page.HOME -> homeState.SaveableStateProvider("home"){HomeScreen(model,wide,{navigate(Page.PICK)},{showRestoreMenu=true},select,openBackend,{navigate(Page.HISTORY)},hide,editHome,toggleHome,restoreSelected,wirelessExit,{if(openReapplyReview!=null)openReapplyReview() else showReapplyNeeded=true},recheck,openDeveloperOptions=openDeveloperOptions,dismissFirmwareNotice=dismissFirmwareNotice,openUpdate=requestPreview,skipUpdate=skipUpdate,dismissUpgrade=dismissUpgrade,settings={navigate(Page.SETTINGS)},pcStart=pcStart,watchRetry={backgroundWatchChanged(true)},openSecurity=openSecurity,reviewChecks=openReapplyReview!=null,sky=sky)}
+                        Page.HOME -> homeState.SaveableStateProvider("home"){HomeScreen(model,wide,{navigate(Page.PICK)},{showRestoreMenu=true},select,openBackend,{navigate(Page.HISTORY)},hide,editHome,toggleHome,restoreSelected,wirelessExit,{if(openReapplyReview!=null)openReapplyReview() else showReapplyNeeded=true},recheck,openDeveloperOptions=openDeveloperOptions,dismissFirmwareNotice=dismissFirmwareNotice,openUpdate=requestPreview,skipUpdate=skipUpdate,dismissUpgrade=dismissUpgrade,settings={navigate(Page.SETTINGS)},pcStart=pcStart,watchRetry={backgroundWatchChanged(true)},openSecurity=openSecurity,reviewChecks=openReapplyReview!=null,sky=sky,openHomeWifi=openHomeWifi)}
                         Page.HISTORY -> HistoryScreen(model,hide,openBackend,historyViewChanged,select,refreshHistory)
                         Page.RESTORE -> RestoreScreen(model,toggleHome,restorePickAll,restoreSelected,openBackend)
                         Page.SHOW -> ShowScreen(model,showPick,showPickAll,showSelected)
@@ -281,7 +288,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                     // Transparent so the bar follows the blue/system page background instead of floating as a gray block.
                     NavigationBar(containerColor=Color.Transparent,tonalElevation=0.dp) {
                         listOf(Page.HOME to "홈",Page.HISTORY to "기록",Page.SETTINGS to "설정").forEach{(page,label)->
-                            NavigationBarItem(selected=model.page==page,onClick={navigate(page)},enabled=!model.busy||model.autoReapplying,icon={NavIcon(page)},label={Text(label,maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.labelMedium.let{st->val scale=LocalDensity.current.fontScale;if(scale>1.5f)st.copy(fontSize=st.fontSize*(1.5f/scale))else st})})
+                            NavigationBarItem(selected=model.page==page,onClick={navigate(page)},enabled=!model.busy||model.autoReapplying,icon={NavIcon(page)},label={NavLabel(label)})
                         }
                     }
                     }
@@ -289,7 +296,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                 if(model.busy&&!model.scopePreview&&!model.autoReapplying) Surface(Modifier.fillMaxSize(),color=Color.Transparent) {
                     Box(Modifier.fillMaxSize().padding(24.dp),contentAlignment=Alignment.Center){
                     Surface(shape=RoundedCornerShape(24.dp),color=surface,contentColor=scheme.onSurface,modifier=Modifier.widthIn(max=560.dp)){
-                    Column(Modifier.padding(24.dp).semantics { liveRegion=LiveRegionMode.Polite },horizontalAlignment=Alignment.CenterHorizontally) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp).semantics { liveRegion=LiveRegionMode.Polite },horizontalAlignment=Alignment.CenterHorizontally) {
                         val p=model.progress
                         CircularProgressIndicator();Spacer(Modifier.height(24.dp))
                         Text(if(model.managementBusy)"관리 상태를 저장하고 있어요" else when(p?.phase){BatchPhase.CONNECTING->"연결을 준비하고 있어요";BatchPhase.CLOSING->"결과를 저장하고 연결을 마무리하고 있어요";else->if(model.operationHide)"적용하고 안전하게 확인하고 있어요" else if(model.operationShow)"숨김을 풀고 안전하게 확인하고 있어요" else "복원하고 안전하게 확인하고 있어요"},style=MaterialTheme.typography.titleMedium)
@@ -347,7 +354,7 @@ fun BlueDotApp(model: UiModel, navigate: (Page)->Unit, select: (String)->Unit, h
                 }
             },confirmButton={if(!offer.loading&&offer.error.isBlank())DialogAction(onClick=sharedAccept){Text(if(!offer.hide)"함께 복원" else if(offer.direct)"함께 재적용" else "묶음 전체 선택")}},dismissButton={DialogCancel(onClick=sharedDismiss){Text("취소")}})
         }
-        if(model.reapplyReview!=null&&model.page==Page.HOME&&!model.busy)HomeReapplySheet(model.reapplyReview,closeReapplyReview,{openReapplyReview?.invoke()},confirmReapplyReview)
+        if(model.reapplyReview!=null&&model.page==Page.HOME&&!model.busy)HomeReapplySheet(model.reapplyReview,closeReapplyReview,{openReapplyReview?.invoke()},confirmReapplyReview,openReviewWifi)
         if(showSkipped&&model.otherCheckCount>0)CheckNeededDialog(model,{showSkipped=false}){pkg->showSkipped=false;select(pkg)}
         if(showReapplyNeeded&&model.gate==Gate.READY&&!model.busy&&model.reapplyCount>0) ReapplyNeededDialog(model,{showReapplyNeeded=false},{packages->showReapplyNeeded=false;reapplyNeeded(packages)},{showReapplyNeeded=false;openBackend()})
         if(showRestoreMenu) PanelAlert(onDismissRequest={showRestoreMenu=false},title={Text("앱 복원")},
@@ -559,7 +566,7 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
 }
 
 
-@Composable private fun HomeScreen(m:UiModel,wide:Boolean,add:()->Unit,restoreMenu:()->Unit,select:(String)->Unit,open:()->Unit,history:()->Unit,hide:(String)->Unit,edit:()->Unit,toggle:(String)->Unit,restoreSelected:()->Unit,wirelessExit:()->Unit,showNeeded:()->Unit,recheck:()->Unit={},openDeveloperOptions:()->Unit={},dismissFirmwareNotice:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},watchRetry:()->Unit={},openSecurity:()->Unit={},reviewChecks:Boolean=false,dismissUpgrade:()->Unit={},settings:()->Unit={},sky:SeaLight?=null) {
+@Composable private fun HomeScreen(m:UiModel,wide:Boolean,add:()->Unit,restoreMenu:()->Unit,select:(String)->Unit,open:()->Unit,history:()->Unit,hide:(String)->Unit,edit:()->Unit,toggle:(String)->Unit,restoreSelected:()->Unit,wirelessExit:()->Unit,showNeeded:()->Unit,recheck:()->Unit={},openDeveloperOptions:()->Unit={},dismissFirmwareNotice:()->Unit={},openUpdate:(String)->Unit={},skipUpdate:(String)->Unit={},pcStart:()->Unit={},watchRetry:()->Unit={},openSecurity:()->Unit={},reviewChecks:Boolean=false,dismissUpgrade:()->Unit={},settings:()->Unit={},sky:SeaLight?=null,openHomeWifi:()->Unit) {
     val overview=remember(m){HomeOverview(m)}
     val config=androidx.compose.ui.platform.LocalConfiguration.current
     var rowShown by remember(m.afterUpdate){mutableStateOf(false)}
@@ -573,6 +580,7 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
 
     val style=LocalAppearance.current?.style ?: HomeStyle.CLASSIC
     val modern=style!=HomeStyle.CLASSIC
+    val connection=m.homeConnection()
     val firstChoice=LocalAppearance.current?.firstChoice==true
     val offerFirst=firstChoice && !m.journalProblem && !m.busy && !overview.refreshing && !overview.retrying &&
         !m.pairingExpired && !m.readRetryInterrupted && !m.lastCheckFailed && !m.firmwareNotice &&
@@ -611,126 +619,64 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
         review=if(reviewChecks&&!overview.refreshing&&!m.busy&&m.otherCheckCount>0)({showCheck=false;showNeeded()}) else null
     ){pkg->showCheck=false;select(pkg)}
     val attention=overview.manual>0||overview.direct.isNotEmpty()
-    val watchTime=style==HomeStyle.CAT && !wide && m.backgroundWatch && m.watchRunning &&
-        overview.total>0 && m.lastCheckedAt>0 && !m.lastCheckFailed && !m.rechecking && !m.busy && LocalDensity.current.fontScale<=1.12f &&
-        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=366
-    /** The whole card opens History; "숨기기" is its own button and only hides (owner + Codex 2026-10-22). The saved
-     *  card has the same rows as the live one, so the card keeps its size when the check finishes. */
-    @Composable fun RecentPanel(label:String,time:Long?,saved:Boolean,hideApp:(()->Unit)?,pkg:String?=null) {
-        val ctx=LocalContext.current;val muted=MaterialTheme.colorScheme.onSurfaceVariant
-        Surface(onClick=history,shape=RoundedCornerShape(18.dp),
-            color=if(modern)Color.Transparent else MaterialTheme.colorScheme.surfaceContainer) {
-            Column(Modifier.fillMaxWidth().padding(if(modern)10.dp else 16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
-                // The link moves below the title when both don't fit: squeezed beside it, German split
-                // "Standortnutzu-ng" mid-word on the Fold7 cover screen (owner 2026-10-28).
-                FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-                    Text("최근 위치 사용 앱",Modifier.align(Alignment.CenterVertically).padding(end=12.dp),style=MaterialTheme.typography.labelLarge,color=muted)
-                    Row(Modifier.align(Alignment.CenterVertically)){
-                        Text("기록 보기",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)
-                        Text(" ›",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary,translate=false)
-                    }
-                }
-                Row(Modifier.heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                    if(modern&&pkg!=null)AppIcon(pkg,label,32)
-                    Column(Modifier.weight(1f)){
-                        Text(label,style=MaterialTheme.typography.titleMedium,translate=false)
-                        Text(UiText.text(ctx,accessAge(time))+if(saved)" · "+UiText.text(ctx,"마지막 확인 기준") else "",style=MaterialTheme.typography.bodyMedium,color=muted,translate=false)
-                    }
-                    hideApp?.let{Secondary("숨기기",it,enabled=m.canOperate&&!m.busy,fill=false)}
-                }
-            }
-        }
-    }
-    // Keep the current History policy. Only show real, available entries, never pad with samples.
-    @Composable fun IllustratedRecent(apps:List<DiscoveredApp>){
-        val cat=style==HomeStyle.CAT
-        val first=apps.firstOrNull() ?: return
-        val canHide=m.canActFromHistory(first) && m.entries.none{it.enabled &&
-            it.identity.packageName==first.packageName && it.state==TargetState.APPLIED && it.settlingVerified}
-        val colors=MaterialTheme.colorScheme
-        val muted=colors.onSurfaceVariant
-        val title=homeText("최근 위치 사용 앱")
-        val open=homeText("기록 보기")
-        val short=!cat && !canHide && first.label.length<=7 && title.length<=10 &&
-            LocalDensity.current.fontScale<=1.1f && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=370
-        val link=Modifier.clip(RoundedCornerShape(12.dp)).clickable(
-            role=androidx.compose.ui.semantics.Role.Button,onClickLabel=open,onClick=history)
-        Column(Modifier.fillMaxWidth().then(if(canHide)Modifier else link)
-            .padding(vertical=if(cat)4.dp else 0.dp)){
-            if(!short)FlowRow(Modifier.fillMaxWidth().then(if(canHide)link.heightIn(min=48.dp) else Modifier.heightIn(min=39.dp)),
-                horizontalArrangement=Arrangement.SpaceBetween){
-                Text(title,Modifier.align(Alignment.CenterVertically).padding(end=10.dp),
-                    style=MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold),
-                    translate=false)
-                Row(Modifier.align(Alignment.CenterVertically)){
-                    Text(open,color=muted,style=MaterialTheme.typography.labelLarge,translate=false)
-                    Text("  ›",Modifier.clearAndSetSemantics{},color=muted,translate=false)
-                }
-            }
-            apps.forEachIndexed { index,app ->
-                val age=homeText(accessAge(app.access.latest))
-                Row(Modifier.fillMaxWidth().heightIn(min=if(short)54.dp else if(canHide)48.dp else 42.dp).padding(vertical=3.dp),
-                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                    if(short){
-                        androidx.compose.foundation.Canvas(Modifier.size(20.dp)){
-                            val u=size.width/20f
-                            val pin=androidx.compose.ui.graphics.Path().apply{
-                                moveTo(10*u,18*u)
-                                cubicTo(7*u,15*u,3.9f*u,12*u,3.9f*u,8*u)
-                                cubicTo(3.9f*u,0f,16.1f*u,0f,16.1f*u,8*u)
-                                cubicTo(16.1f*u,12*u,13*u,15*u,10*u,18*u); close()
-                            }
-                            drawPath(pin,muted,style=androidx.compose.ui.graphics.drawscope.Stroke(1.6f*u))
-                            drawCircle(muted,2.1f*u,androidx.compose.ui.geometry.Offset(10*u,8*u))
-                        }
-                        Text(title,Modifier.weight(1f),style=MaterialTheme.typography.titleSmall,translate=false)
-                    }
-                    if(short)AppIcon(app.packageName,app.label,25)
-                    if(short){
-                        Text("${app.label} · $age",Modifier.weight(.95f),
-                            textAlign=androidx.compose.ui.text.style.TextAlign.End,
-                            color=muted,style=MaterialTheme.typography.bodyMedium,translate=false)
-                        Text("›",Modifier.clearAndSetSemantics{},color=muted,translate=false)
-                    } else {
-                        Row(Modifier.weight(1f).then(if(canHide)link.heightIn(min=48.dp) else Modifier),
-                            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                            AppIcon(app.packageName,app.label,32)
-                            Column(Modifier.weight(1f)){
-                                Text(app.label,style=MaterialTheme.typography.titleSmall,translate=false)
-                                if(index==0&&canHide) Text(age,color=muted,style=MaterialTheme.typography.bodySmall,translate=false)
-                            }
-                            if(index!=0||!canHide)Text(age,color=muted,style=MaterialTheme.typography.bodyMedium,translate=false)
-                        }
-                        if(index==0&&canHide)Secondary("숨기기",{hide(app.packageName)},enabled=m.canOperate&&!m.busy,fill=false)
-                    }
-                }
-            }
-        }
-    }
+
+    val pairedStatus=overview.total>0 && m.lastCheckedAt>0L
     @Composable fun RecentCard() {
-        if(style==HomeStyle.CAT||style==HomeStyle.SEA){
-            val apps=remember(m,style){m.appHistory.take(if(style==HomeStyle.CAT)3 else 1)}
-            if(apps.isNotEmpty()){
-                IllustratedRecent(apps)
-                return
-            }
-        }
-        // Before this run has read the location history, or when reading it failed: the last card seen, display only.
-        if(m.recentHistoryApp==null&&!(m.historyAvailable&&m.discovered.isNotEmpty()))m.savedRecent?.let{a->RecentPanel(a.label,a.time,true,null)}
-        m.recentHistoryApp?.let{a->
-            val canHide=m.canActFromHistory(a)&&m.entries.none{it.enabled&&it.identity.packageName==a.packageName&&it.state==TargetState.APPLIED&&it.settlingVerified}
-            RecentPanel(a.label,a.access.latest,false,if(canHide)({hide(a.packageName)}) else null,a.packageName)
-        }
+        if(!m.journalProblem)RecentUse(style,m,history,hide)
     }
     @Composable fun AttentionRow(label:String,action:String,onClick:()->Unit) {
-        Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(RoundedCornerShape(12.dp)).clickable(role=androidx.compose.ui.semantics.Role.Button,onClick=onClick).padding(vertical=12.dp),verticalAlignment=Alignment.CenterVertically) {
-            Text(label,Modifier.weight(1f),style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurface)
-            Text(action,Modifier.padding(start=12.dp),style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.primary)
-            Text(" ›",style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.primary)
+        val ink=MaterialTheme.colorScheme.primary
+        FlowRow(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(role=androidx.compose.ui.semantics.Role.Button,onClick=onClick).padding(vertical=10.dp),
+            horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.spacedBy(4.dp)){
+            Text(label,Modifier.align(Alignment.CenterVertically).padding(end=8.dp),
+                style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurface)
+            Row(Modifier.align(Alignment.CenterVertically),verticalAlignment=Alignment.CenterVertically){
+                Text(action,style=MaterialTheme.typography.bodyLarge,color=ink)
+                Text(" ›",Modifier.clearAndSetSemantics{},style=MaterialTheme.typography.bodyLarge,color=ink)
+            }
         }
     }
+    @Composable fun WatchStopNotice() {
+            // Background watch is chosen but not running: say why and what brings it back (USB debugging first).
+            // Not while it is being started again (opening the app restarts it), nor when the pairing expired (said above).
+            if(m.backgroundWatch&&!m.watchRunning&&!m.pairingExpired&&!(m.watchStarting&&m.watchDebuggingReady)&&m.gate==Gate.READY)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
+                Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    Text(if(watchUnconfirmed)"백그라운드 감시 연결을 확인하지 못했어요" else "백그라운드 감시가 멈춰 있어요",style=MaterialTheme.typography.titleMedium)
+                    if(!watchUnconfirmed&&watchNoticeBlocked)Text("감시가 멈췄을 때 알림을 보내지 못했어요.",style=MaterialTheme.typography.bodyMedium)
+                    // Already open on Wi-Fi: "open bluedotOFF on Wi-Fi" is done, so offer the start itself (owner 2026-10-29).
+                    // Shizuku mode: what Shizuku needs comes first; there is no Wi-Fi way (owner 2026-11-29).
+                    val retry=m.watchDebuggingReady&&if(m.shizuku)m.shizukuIssue.isEmpty() else m.wifiConnected&&!m.pcOnly
+                    if(!watchUnconfirmed && connection!=HomeConnection.WIFI)Text(when{retry->"감시를 다시 켜지 못했어요.";m.shizuku&&m.watchDebuggingReady->m.shizukuIssue;m.shizuku->"Shizuku와 USB 디버깅 또는 무선 디버깅 중 하나를 켜고 bluedotOFF를 열어주세요. 조건이 없으면 다른 연결 방식으로 자동 전환하지 않아요.";else->WatchNotification.advice(m.watchDebuggingReady,m.autoManagement,m.pcOnly,false)},style=MaterialTheme.typography.bodyMedium)
+                    if(retry)TextButton(onClick=watchRetry){Text("감시 다시 켜기")}
+                    if(!m.watchDebuggingReady)TextButton(onClick=openDeveloperOptions){Text(if(m.shizuku)"USB 또는 무선 디버깅 켜기" else "USB 디버깅 켜기")}
+                    // Without Wi-Fi a Wi-Fi user is stuck here too, so everyone gets the PC way (owner 2026-10-21).
+                    if(!m.shizuku||m.shizukuInstalled)TextButton(onClick=pcStart){
+                        val pcLabel=if(m.shizuku)"Shizuku 열기" else if(m.pcOnly)"PC로 시작하는 방법" else "Wi-Fi가 없나요? PC로 시작하기"
+                        if(LocalDensity.current.fontScale>=1.3f)ArtworkText(pcLabel,LocalContentColor.current,
+                            androidx.compose.ui.text.style.TextAlign.Start,LocalTextStyle.current)
+                        else Text(pcLabel)
+                    }
+                }
+            }
+    }
+    @Composable fun UpdateNotice() {
+        m.updateCard?.let{tag->Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
+            Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                Text("새 버전 받기",style=MaterialTheme.typography.titleMedium)
+                Text("bluedotOFF ${tag}이 나왔어요. GitHub 출시 페이지에서 받을 수 있어요.",style=MaterialTheme.typography.bodyMedium)
+                FlowRow{TextButton(onClick={openUpdate(tag)}){Text("출시 페이지 열기")};TextButton(onClick={skipUpdate(tag)}){Text("이 버전 건너뛰기")}}
+            }
+        }}
+    }
     @Composable fun Hero(viewport:androidx.compose.ui.unit.Dp?=null) {
-        Column(Modifier.padding(top=if(modern)0.dp else 10.dp,bottom=if(!modern)20.dp else if(style==HomeStyle.STATUS)8.dp else 0.dp),verticalArrangement=Arrangement.spacedBy(if(modern)11.dp else 18.dp)) {
+        Column(Modifier.padding(top=if(modern)0.dp else 10.dp,
+            bottom=if(!modern||style==HomeStyle.STATUS)2.dp else 0.dp),
+            verticalArrangement=Arrangement.spacedBy(when{
+                LocalDensity.current.fontScale>=1.25f && !wide -> 6.dp
+                modern -> 11.dp
+                else -> 12.dp
+            })) {
             if(m.journalProblem){
                 Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.errorContainer,contentColor=MaterialTheme.colorScheme.onErrorContainer){
                     Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
@@ -743,7 +689,7 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                 }
                 return
             }
-            if(!m.busy)PendingWorkLink(m,select)
+            if(!modern && !m.busy)PendingWorkLink(m,select)
             if(m.firmwareNotice)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.tertiaryContainer,contentColor=MaterialTheme.colorScheme.onTertiaryContainer,border=BorderStroke(1.dp,MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha=0.18f))){
                 Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text("확인되지 않은 시스템 안내",style=MaterialTheme.typography.titleMedium)
@@ -751,22 +697,16 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                     TextButton(onClick=dismissFirmwareNotice){Text("확인했어요")}
                 }
             }
-            m.updateCard?.let{tag->Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
-                Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                    Text("새 버전 받기",style=MaterialTheme.typography.titleMedium)
-                    Text("bluedotOFF ${tag}이 나왔어요. GitHub 출시 페이지에서 받을 수 있어요.",style=MaterialTheme.typography.bodyMedium)
-                    FlowRow{TextButton(onClick={openUpdate(tag)}){Text("출시 페이지 열기")};TextButton(onClick={skipUpdate(tag)}){Text("이 버전 건너뛰기")}}
-                }
-            }}
+            if(!modern)UpdateNotice()
             // After a phone update the structure check can fail: that is not a connection problem, so no "연결 준비" here.
             val osChanged=m.compatibility==SetupFlow.OS_CHANGED
             val refused=m.compatibility==app.bluedotoff.adb.AutoBlocker.MESSAGE
             val connectionGuide=app.bluedotoff.adb.AutoBlocker.isGuide(m.compatibility)&&m.wifiConnected&&!m.connected
-            val showConnection=osChanged || (!m.connected && (!m.automaticReady || connectionGuide))
+            val showConnection=osChanged || connection!=HomeConnection.NONE || connectionGuide
             // Ordinary setup help belongs with the last known result. Keep explicit refusals and
             // incompatible-system warnings prominent on every theme.
             val inlineConnection=showConnection && !osChanged && !refused
-            val illustratedGuide=inlineConnection && (style==HomeStyle.CAT || style==HomeStyle.SEA)
+            val illustratedGuide=inlineConnection && (style==HomeStyle.CAT || style.landscape)
             // Fitting the actions must not depend on whether last time's result was successful.
             val offlineArt=illustratedGuide && style==HomeStyle.SEA && !connectionGuide && m.canShowLastSea(overview)
             val compactGuide=illustratedGuide && viewport!=null && LocalDensity.current.fontScale>=1.25f
@@ -796,28 +736,24 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                     }
                 }
             }
-            // Background watch is chosen but not running: say why and what brings it back (USB debugging first).
-            // Not while it is being started again (opening the app restarts it), nor when the pairing expired (said above).
-            if(m.backgroundWatch&&!m.watchRunning&&!m.pairingExpired&&!(m.watchStarting&&m.watchDebuggingReady)&&m.gate==Gate.READY)Surface(shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.secondaryContainer,contentColor=MaterialTheme.colorScheme.onSecondaryContainer){
-                Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-                    Text(if(watchUnconfirmed)"백그라운드 감시 연결을 확인하지 못했어요" else "백그라운드 감시가 멈춰 있어요",style=MaterialTheme.typography.titleMedium)
-                    if(!watchUnconfirmed&&watchNoticeBlocked)Text("감시가 멈췄을 때 알림을 보내지 못했어요.",style=MaterialTheme.typography.bodyMedium)
-                    // Already open on Wi-Fi: "open bluedotOFF on Wi-Fi" is done, so offer the start itself (owner 2026-10-29).
-                    // Shizuku mode: what Shizuku needs comes first; there is no Wi-Fi way (owner 2026-11-29).
-                    val retry=m.watchDebuggingReady&&if(m.shizuku)m.shizukuIssue.isEmpty() else m.wifiConnected&&!m.pcOnly
-                    if(!watchUnconfirmed)Text(when{retry->"감시를 다시 켜지 못했어요.";m.shizuku&&m.watchDebuggingReady->m.shizukuIssue;m.shizuku->"Shizuku와 USB 디버깅 또는 무선 디버깅 중 하나를 켜고 bluedotOFF를 열어주세요. 조건이 없으면 다른 연결 방식으로 자동 전환하지 않아요.";else->WatchNotification.advice(m.watchDebuggingReady,m.autoManagement,m.pcOnly,false)},style=MaterialTheme.typography.bodyMedium)
-                    if(retry)TextButton(onClick=watchRetry){Text("감시 다시 켜기")}
-                    if(!m.watchDebuggingReady)TextButton(onClick=openDeveloperOptions){Text(if(m.shizuku)"USB 또는 무선 디버깅 켜기" else "USB 디버깅 켜기")}
-                    // Without Wi-Fi a Wi-Fi user is stuck here too, so everyone gets the PC way (owner 2026-10-21).
-                    if(!m.shizuku||m.shizukuInstalled)TextButton(onClick=pcStart){Text(if(m.shizuku)"Shizuku 열기" else if(m.pcOnly)"PC로 시작하는 방법" else "Wi-Fi가 없나요? PC로 시작하기")}
-                }
-            }
+            if(!modern)WatchStopNotice()
             if(modern)Box(if(!wide && style!=HomeStyle.STATUS)Modifier.edgeArtwork() else Modifier.fillMaxWidth()){
                 IllustratedStatus(style,m,overview,sky,offlineArt,if(compactGuide) viewport else null)
             }
+            // In two columns the illustration occupies the left pane. Keep the
+            // stopped-watch instructions at the top of the action pane so they
+            // remain visible even on a short landscape screen.
+            if(modern && !wide)WatchStopNotice()
+            if(modern && !m.busy)PendingWorkLink(m,select)
+            if(modern)UpdateNotice()
             if(!modern||overview.retrying||m.readRetryInterrupted)Column(verticalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.semantics{liveRegion=LiveRegionMode.Polite}){
-                if(!modern)Text(overview.headline,Modifier.fillMaxWidth(),style=if(LocalDensity.current.fontScale>=1.5f)MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium)
-                if(!modern)overview.summary?.let{Text(it,style=MaterialTheme.typography.bodyLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)}
+                if(!modern)ClassicHeadline(overview.headline,overview.summary,overview.current && overview.direct.isEmpty() && !overview.retrying,overview.total)
+                if(!modern)overview.summary?.let{
+                    val body=MaterialTheme.typography.bodyLarge
+                    HomeLine(overview.total,false,body,balance=false){
+                        Text(it,style=body,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
                 if(overview.retrying){
                     if(overview.waiting>0&&overview.current&&overview.total>0)
                         LinearProgressIndicator(progress={overview.confirmed.toFloat()/overview.total},modifier=Modifier.fillMaxWidth())
@@ -832,26 +768,67 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                 }
                 if(overview.total>0&&m.readRetryInterrupted)Text("확인하지 못한 앱이 있어요. 다시 확인해 주세요.",style=MaterialTheme.typography.bodySmall)
             }
-            if(attention)Column{
+            if(attention && (connection!=HomeConnection.WIFI || overview.direct.isNotEmpty()))Column{
                 if(overview.direct.isNotEmpty())AttentionRow("직접 확인할 앱 ${overview.direct.size}개","이유 보기",{showCheck=true})
-                if(overview.manual>0&&overview.direct.isNotEmpty())HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
-                if(overview.manual>0){
+                if(overview.manual>0&&overview.direct.isNotEmpty()&&connection!=HomeConnection.WIFI)HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
+                if(overview.manual>0 && connection!=HomeConnection.WIFI){
                     if(modern&&style!=HomeStyle.STATUS)Button(onClick=showNeeded,enabled=!m.busy,
                         modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),contentPadding=PaddingValues(12.dp),shape=RoundedCornerShape(16.dp)){
                         Spacer(Modifier.width(18.dp))
-                        ActionLabel("다시 적용할 앱 ${overview.manual}개",Modifier.weight(1f),
+                        ActionLabel(overview.manualLabel,Modifier.weight(1f),
                             textAlign=androidx.compose.ui.text.style.TextAlign.Center,
                             style=MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold))
                         Text("›",Modifier.width(18.dp).clearAndSetSemantics{},fontSize=23.sp,translate=false)
                     }
-                    else if(modern)Primary("다시 적용할 앱 ${overview.manual}개",showNeeded,enabled=!m.busy)
-                    else AttentionRow("다시 적용할 앱 ${overview.manual}개","재적용",showNeeded)
+                    else if(modern)Primary(overview.manualLabel,showNeeded,enabled=!m.busy)
+                    else AttentionRow(overview.manualLabel,if(overview.needsCheck)"다시 확인" else "재적용",showNeeded)
                 }
             }
-            if(overview.total>0&&!modern)CheckLine(m,recheck)
-            if(overview.total>0&&modern&&!watchTime&&(m.lastCheckFailed||(style==HomeStyle.CAT&&!wide)||LocalDensity.current.fontScale>1.12f||androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp<366))
-                CheckLine(m,recheck,withRefresh=false)
-            if(inlineConnection){
+            if(connection!=HomeConnection.WIFI && overview.total>0)
+                CheckLine(m,style,overview.previous){watchInfo=true}
+            if(connection==HomeConnection.WIFI){
+                Column {
+                    CheckLine(m,style,overview.previous){watchInfo=true}
+                    val scale=LocalDensity.current.fontScale
+                    val hint=if(scale>=1.25f)"Wi-Fi 연결 후 확인할게요." else "Wi-Fi에 연결하면 다시 확인할게요."
+                    // At large accessibility sizes the explanation can fill the rest of a short screen.
+                    val actionFirst=scale>=1.6f && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp<=720
+                    if(!actionFirst)Text(hint,style=MaterialTheme.typography.bodyLarge)
+                    Spacer(Modifier.height(11.dp))
+                    HomeReconnectButton(style,"Wi-Fi 설정 열기",true,!m.busy&&!m.rechecking,openHomeWifi)
+                    if(actionFirst)Text(hint,Modifier.padding(top=6.dp),style=MaterialTheme.typography.bodyLarge)
+                }
+                if(overview.manual>0) {
+                    TextButton(onClick=showNeeded,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp),
+                        contentPadding=PaddingValues(horizontal=2.dp,vertical=4.dp)){
+                        ActionLabel(overview.manualLabel,Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                        if(LocalDensity.current.fontScale>1.25f) Text("›",fontSize=23.sp,translate=false)
+                        else {
+                            Text("목록 보기",style=MaterialTheme.typography.bodyMedium)
+                            Text("  ›",Modifier.clearAndSetSemantics{},translate=false)
+                        }
+                    }
+                }
+            }else if(connection in setOf(HomeConnection.PC,HomeConnection.SHIZUKU,HomeConnection.DEBUGGING,HomeConnection.RETRY)){
+                val prompt=when(connection){
+                    HomeConnection.PC->"PC에서 bluedotOFF를 다시 시작해주세요."
+                    HomeConnection.SHIZUKU->m.shizukuIssue.ifBlank{"Shizuku를 켠 뒤 bluedotOFF를 다시 열어주세요."}
+                    HomeConnection.DEBUGGING->"무선 디버깅을 켜주세요."
+                    else->"다시 확인해 주세요"
+                }
+                val button=when(connection){
+                    HomeConnection.PC->"PC로 시작하는 방법"
+                    HomeConnection.SHIZUKU->"Shizuku 열기"
+                    HomeConnection.DEBUGGING->"디버깅 설정 열기"
+                    else->"다시 시도"
+                }
+                if(connection!=HomeConnection.RETRY)Text(prompt,style=MaterialTheme.typography.bodyMedium)
+                HomeReconnectButton(style,button,false,!m.busy&&!m.rechecking,when(connection){
+                    HomeConnection.DEBUGGING->openDeveloperOptions
+                    HomeConnection.RETRY->recheck
+                    else->pcStart
+                })
+            }else if(inlineConnection){
                 Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     @Composable fun GuideTitle(){
                         ArtworkText("설정을 변경하려면 연결이 필요해요",MaterialTheme.colorScheme.onSurface,
@@ -894,15 +871,15 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                 }
             }
             if(showUpgrade)UpdateRow({summaryOpen=true},dismissUpgrade)
-            if(!modern&&m.backgroundWatch&&m.watchRunning)AttentionRow("백그라운드 감시 중","상태 보기",{watchInfo=true})
+            if(!modern&&!pairedStatus&&m.backgroundWatch&&m.watchRunning)AttentionRow("백그라운드 감시 중","상태 보기",{watchInfo=true})
             // Owner choice (2026-10-17): when apps need attention the list comes first, so this card moves below it.
             if(!modern&&!m.welcomeHome(overview)&&(wide||!attention))RecentCard()
-            if(!modern)Primary("앱 추가",add,enabled=!m.busy)
+            if(!modern && wide)HomeClassicAction("앱 추가",add,!m.busy,true)
             if(offerFirst)FirstThemeChoice()
             if(!modern&&m.welcomeHome(overview)&&!wide)RecentCard()
             // Not with background watch: it connects over USB debugging, wireless debugging may be off (owner 2026-10-21).
             if(m.successToken>0&&!m.busy&&m.connected&&!m.autoManagement&&!m.backgroundWatch){Text("작업을 마쳤다면 무선 디버깅을 꺼두세요.",style=MaterialTheme.typography.bodySmall);TextButton(onClick=wirelessExit){Text("무선 디버깅 끄기")}}
-            if(!modern&&m.visibleEntries.any{it.enabled})Secondary("앱 복원",restoreMenu,enabled=!m.busy)
+            if(!modern&&wide&&m.visibleEntries.any{it.enabled})HomeClassicAction("앱 복원",restoreMenu,!m.busy)
         }
     }
     @Composable fun Registered() {
@@ -911,73 +888,37 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
             ThemeEntries(style,m,overview,select,edit){pkg,label,size->AppIcon(pkg,label,size)}
             return
         }
-        Column(Modifier.fillMaxWidth().padding(top=20.dp)) {
+        Column(Modifier.fillMaxWidth().padding(top=8.dp)) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text("등록한 앱 · ${m.visibleEntries.count{it.enabled}}개",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f));if(m.visibleEntries.isNotEmpty())TextButton(onClick=edit){Text("편집")}}
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(5.dp))
             Surface(shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceContainerLow,border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant)) { Box { val list=rememberLazyListState();val rows=m.registeredDisplayEntries
-                LazyColumn(Modifier.heightIn(max=460.dp).padding(start=12.dp,end=ScrollbarWidth),state=list) { items(rows,key={it.identity.packageName}) { e -> AppRow(e.identity.packageName,e.label,overview.status(e),{select(e.identity.packageName)});HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.55f)) } }
+                LazyColumn(Modifier.heightIn(max=460.dp).padding(start=12.dp,end=ScrollbarWidth),state=list) { items(rows,key={it.identity.packageName}) { e -> AppRow(e.identity.packageName,e.label,overview.status(e),{select(e.identity.packageName)},compact=overview.previous);HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=0.55f)) } }
                 ListScrollbar(list,rows.size,Modifier.matchParentSize()) } }
             if(m.visibleEntries.size>8)Text("총 ${m.visibleEntries.count{it.enabled}}개 앱 등록",Modifier.padding(top=12.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     @Composable fun ContextRows(showWatch:Boolean=true,showRecent:Boolean=true){
         if(m.journalProblem)return
-        val watch=showWatch && modern&&m.backgroundWatch&&m.watchRunning
-        val recent=showRecent && (m.recentHistoryApp!=null || !(m.historyAvailable&&m.discovered.isNotEmpty()) && m.savedRecent!=null)
-        if(!watch&&!recent)return
-        val status=style==HomeStyle.STATUS
-        val colors=MaterialTheme.colorScheme
-        Surface(shape=RoundedCornerShape(if(status)18.dp else 0.dp),
-            color=if(status)colors.surfaceContainer else Color.Transparent){
-            Column(Modifier.fillMaxWidth().padding(horizontal=if(status)5.dp else 0.dp)){
-                if(watch)Row(Modifier.fillMaxWidth().heightIn(min=54.dp).clip(RoundedCornerShape(14.dp))
-                    .clickable(role=androidx.compose.ui.semantics.Role.Button,onClickLabel=homeText("상태 보기")){watchInfo=true}
-                    .padding(horizontal=if(status)10.dp else 1.dp,vertical=9.dp),
-                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                    val cat=style==HomeStyle.CAT
-                    val ink=if(status)colors.primary else colors.onSurface
-                    val badge=if(cat)Modifier.size(36.dp).background(colors.secondaryContainer,CircleShape).padding(9.dp) else Modifier.size(20.dp)
-                    androidx.compose.foundation.Canvas(badge){
-                        val p=androidx.compose.ui.graphics.Path()
-                        p.moveTo(0f,center.y);p.lineTo(size.width*.25f,center.y);p.lineTo(size.width*.39f,size.height*.14f)
-                        p.lineTo(size.width*.58f,size.height*.85f);p.lineTo(size.width*.72f,center.y);p.lineTo(size.width,center.y)
-                        drawPath(p,ink,style=androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
-                    }
-                    FlowRow(Modifier.weight(1f),horizontalArrangement=Arrangement.SpaceBetween,verticalArrangement=Arrangement.spacedBy(4.dp)){
-                        Text("백그라운드 감시 중",Modifier.align(Alignment.CenterVertically).padding(end=10.dp),
-                            style=(if(status)MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium).copy(lineBreak=LineBreak.Heading))
-                        Row(Modifier.align(Alignment.CenterVertically),verticalAlignment=Alignment.CenterVertically){
-                            if(watchTime){
-                                val ctx=LocalContext.current
-                                Text(UiText.text(ctx,"전체 확인")+" "+UiText.text(ctx,lastCheckAge(m.lastCheckedAt)),Modifier.weight(1f,fill=false),
-                                    color=colors.onSurfaceVariant,style=MaterialTheme.typography.labelLarge,translate=false)
-                            } else Text("상태 보기",Modifier.weight(1f,fill=false),color=if(status)colors.primary else colors.onSurfaceVariant,style=MaterialTheme.typography.labelLarge)
-                            Text("›",Modifier.padding(start=8.dp).clearAndSetSemantics{},color=colors.onSurfaceVariant,translate=false)
-                        }
-                    }
-                }
-                if(watch&&recent)HorizontalDivider(Modifier.padding(start=if(style==HomeStyle.SEA)30.dp else 0.dp),color=colors.outlineVariant.copy(alpha=.58f))
-                if(recent)RecentCard()
-                if(!status)HorizontalDivider(color=colors.outlineVariant.copy(alpha=.65f))
-            }
-        }
+        if(showWatch && !pairedStatus && m.backgroundWatch && m.watchRunning)
+            AttentionRow("백그라운드 감시 중","상태 보기"){watchInfo=true}
+        if(showRecent)RecentCard()
     }
     @Composable fun HomeActions(){
         val restore=m.visibleEntries.any{it.enabled}
         val enlarged=LocalDensity.current.fontScale>=1.25f
         @Composable fun Add(){
-            Button(onClick=add,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),
-                colors=if(attention && style!=HomeStyle.STATUS)ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors(),
-                contentPadding=PaddingValues(horizontal=10.dp,vertical=10.dp),shape=RoundedCornerShape(15.dp)){
+            Button(onClick=add,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=HomeActionHeight),
+                colors=if(attention || (restore && connection!=HomeConnection.NONE))ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors(),
+                contentPadding=PaddingValues(horizontal=10.dp,vertical=10.dp),shape=HomeActionShape){
                 Icon(androidx.compose.material.icons.Icons.Filled.Add,null,Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("앱 추가",style=if(style==HomeStyle.STATUS)MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold))
             }
         }
         @Composable fun Restore(){
-            FilledTonalButton(onClick=restoreMenu,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=52.dp),
-                contentPadding=PaddingValues(horizontal=8.dp,vertical=10.dp),shape=RoundedCornerShape(15.dp)){
-                if(style!=HomeStyle.STATUS){
+            FilledTonalButton(onClick=restoreMenu,enabled=!m.busy,modifier=Modifier.fillMaxWidth().heightIn(min=HomeActionHeight),
+                contentPadding=PaddingValues(horizontal=8.dp,vertical=10.dp),shape=HomeActionShape){
+                run {
                     val ink=LocalContentColor.current
                     androidx.compose.foundation.Canvas(Modifier.size(18.dp)){
                         val u=size.width/18f
@@ -994,14 +935,13 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                 Text("앱 복원",style=if(style==HomeStyle.STATUS)MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium.copy(fontWeight=androidx.compose.ui.text.font.FontWeight.Bold))
             }
         }
-        if(enlarged && restore && style!=HomeStyle.STATUS && !wide){
+        if(enlarged && restore && !wide){
             LargeIllustratedActions({Add()},{Restore()})
         }
         else if(enlarged&&restore)Column(verticalArrangement=Arrangement.spacedBy(6.dp)){Add();Restore()}
         else Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
-            if(restore&&style!=HomeStyle.STATUS)Box(Modifier.weight(1f)){Restore()}
-            Box(Modifier.weight(1.32f)){Add()}
-            if(restore&&style==HomeStyle.STATUS)Box(Modifier.weight(1f)){Restore()}
+            if(restore)Box(Modifier.weight(1f)){Restore()}
+            Box(Modifier.weight(1f)){Add()}
         }
     }
     if(modern){
@@ -1012,9 +952,15 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
         BoxWithConstraints(Modifier.fillMaxSize()){
         // A fixed footer can cover the guide when a review row or longer labels
         // need extra space. Let those buttons scroll with the page instead.
-        val flowAfterGuide=!status && !wide && !m.connected &&
+        val flowAfterGuide=!wide && !m.connected &&
             LocalDensity.current.fontScale>=1.25f && (attention || !homeActionsFit(constraints.maxWidth))
-        val inline=firstIllustration || flowAfterGuide || status || wide || narrowHeight ||
+        // With large text, the stopped-watch explanation may be taller than
+        // the space above the fixed footer. Let the actions follow the page
+        // so every line and button can be reached by scrolling.
+        val scrollStopActions=!wide && LocalDensity.current.fontScale>=1.25f &&
+            m.backgroundWatch && !m.watchRunning && !m.pairingExpired &&
+            !(m.watchStarting && m.watchDebuggingReady)
+        val inline=firstIllustration || flowAfterGuide || scrollStopActions || wide || narrowHeight ||
             (LocalDensity.current.fontScale>=1.5f && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp<680)
         Column(Modifier.fillMaxSize()){
             if(wide){
@@ -1024,6 +970,7 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                     }
                     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical=8.dp),
                         verticalArrangement=Arrangement.spacedBy(14.dp)){
+                        WatchStopNotice()
                         if(!m.journalProblem)HomeActions()
                         Registered()
                     }
@@ -1048,7 +995,7 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
                         if(!attention)ContextRows()
                         else if(!status)ContextRows(showRecent=false)
                         if(!firstIllustration && !m.journalProblem && inline){
-                            if(!status)Spacer(Modifier.height(20.dp))
+                            if(!status)Spacer(Modifier.height(if(LocalDensity.current.fontScale>1.25f)10.dp else 20.dp))
                             HomeActions()
                         }
                     }
@@ -1064,7 +1011,19 @@ internal fun UiModel.showUpgrade(o:HomeOverview,width:Int,height:Int,fontScale:F
         }
         }
     } else if(wide) Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(44.dp)) { Box(Modifier.weight(1f)){Hero()};Box(Modifier.weight(1.15f)){if(m.welcomeHome(overview))RecentCard() else Registered()} }
-    else Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom=36.dp)) { Hero();Registered();if(attention)Box(Modifier.padding(top=20.dp)){RecentCard()} }
+    else Column(Modifier.fillMaxSize()) {
+        val flowing = LocalDensity.current.fontScale>=1.25f && androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp<=680
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom=14.dp)) {
+            Hero()
+            if(flowing && !m.journalProblem)Box(Modifier.padding(vertical=8.dp)){HomeActions()}
+            Registered()
+            if(attention)Box(Modifier.padding(top=20.dp)){RecentCard()}
+        }
+        if(!m.journalProblem && !flowing)Column(Modifier.fillMaxWidth().bottomActions()){
+            HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.65f))
+            Box(Modifier.padding(vertical=8.dp)){HomeActions()}
+        }
+    }
 }
 
 /** "표시 켜기": apps whose location indicator is OFF with no bluedotOFF record. Same layout as the restore page.
@@ -1399,35 +1358,37 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
 }
 /** Home's one status line: the last check, or the running check or re-apply in the same place, so nothing above or
  *  below moves (owner 2026-10-22). Counts only when the total is known. */
-@Composable private fun CheckLine(m:UiModel,recheck:()->Unit,withRefresh:Boolean=true){
+@Composable private fun CheckLine(m:UiModel,theme:HomeStyle,previous:Boolean,watch:()->Unit){
     val ctx=LocalContext.current;val style=MaterialTheme.typography.bodySmall;val color=MaterialTheme.colorScheme.onSurfaceVariant
     val auto=m.busy&&m.autoReapplying
     val shown=delayedShown(auto||m.rechecking)
     val count=if(auto)m.progress?.let{it.completed to it.total} else m.scanProgress?.let{it.completed to it.total}
-    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
-            if(shown){
-                val label=if(auto)"자동 재적용 중" else if(count==null)(if(m.wirelessConnecting)"무선 디버깅에 연결하는 중…" else "앱 상태 확인 중…") else "앱 상태 확인 중"
-                // Largest text on a narrow screen: a short word instead of a cut "앱 상태…", and with a count only the
-                // count and the spinning ⟳ if even that word does not fit (DeepSeek review 2026-10-22).
-                var level by remember(label){mutableStateOf(0)}
-                val text=when(level){0->label;1->if(auto)"재적용 중" else if(count==null)(if(m.wirelessConnecting)"연결 중…" else "확인 중…") else "확인 중";else->null}
-                text?.let{androidx.compose.material3.Text(UiText.text(ctx,it),Modifier.weight(1f,fill=false),style=style,color=color,maxLines=1,overflow=TextOverflow.Ellipsis,onTextLayout={r->if(r.hasVisualOverflow&&(level==0||count!=null))level++})}
-                // Same-width digits, the done count padded to the total's width: 9 -> 10 does not move anything,
-                // and this part is never cut by the ellipsis above.
-                count?.let{(done,total)->Text("${if(text!=null)" · " else ""}${done.toString().padStart(total.toString().length,'\u2007')} / $total",style=style.copy(fontFeatureSettings="tnum"),color=color,maxLines=1,translate=false)}
-            }else if(m.lastCheckedAt>0L)
-                // Use a lower-case time phrase after the full check label.
-                Text("${UiText.text(ctx,"전체 확인")} ${UiText.text(ctx,lastCheckAge(m.lastCheckedAt)).replaceFirstChar{it.lowercase()}}"+(if(m.lastCheckFailed)" · "+UiText.text(ctx,"최근 확인 실패") else ""),style=style,color=color,maxLines=if(m.lastCheckFailed)Int.MAX_VALUE else 1,overflow=TextOverflow.Ellipsis,translate=false)
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
+        Box(Modifier.weight(1f),contentAlignment=Alignment.CenterStart){
+            @Composable fun Progress(){
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                    val label=if(auto)"자동 재적용 중" else if(count==null)(if(m.wirelessConnecting)"무선 디버깅에 연결하는 중…" else "앱 상태 확인 중…") else "앱 상태 확인 중"
+                    // Largest text on a narrow screen: a short word instead of a cut "앱 상태…", and with a count only the
+                    // count and the spinning ⟳ if even that word does not fit (DeepSeek review 2026-10-22).
+                    var level by remember(label){mutableStateOf(0)}
+                    val text=when(level){0->label;1->if(auto)"재적용 중" else if(count==null)(if(m.wirelessConnecting)"연결 중…" else "확인 중…") else "확인 중";else->null}
+                    text?.let{androidx.compose.material3.Text(UiText.text(ctx,it),Modifier.weight(1f,fill=false),style=style,color=color,maxLines=1,overflow=TextOverflow.Ellipsis,onTextLayout={r->if(r.hasVisualOverflow&&(level==0||count!=null))level++})}
+                    // Same-width digits, the done count padded to the total's width: 9 -> 10 does not move anything,
+                    // and this part is never cut by the ellipsis above.
+                    count?.let{(done,total)->Text("${if(text!=null)" · " else ""}${done.toString().padStart(total.toString().length,'\u2007')} / $total",style=style.copy(fontFeatureSettings="tnum"),color=color,maxLines=1,translate=false)}
+                }
+            }
+            if(m.lastCheckedAt>0L)HomeCheckTime(theme,m.lastCheckedAt,m.lastCheckFailed,
+                previous||!m.connected,shown,m.backgroundWatch&&m.watchRunning,watch){Progress()}
+            else if(shown)Progress()
             // No finished check yet (e.g. the watch stopped right after the update): not a lone ⟳.
-            else Text(if(m.lastCheckFailed)"최근 확인 실패" else if(m.lastVerifiedAppliedCount>0)"마지막 확인 기준" else "아직 확인 전",style=style,color=color,maxLines=if(m.lastCheckFailed)Int.MAX_VALUE else 1,overflow=TextOverflow.Ellipsis)
+            else Text(if(m.lastCheckFailed)"최근 확인 실패" else if(m.lastVerifiedAppliedCount>0)"마지막 확인 기준" else "아직 전체 확인 전",style=style,color=color)
         }
-        if(withRefresh)RefreshButton(shown,!m.busy&&m.canOperate,recheck,modifier=Modifier.offset(x=if(LocalAppearance.current?.style in listOf(HomeStyle.STATUS, HomeStyle.SEA, HomeStyle.CAT))0.dp else 14.dp))
     }
 }
-@Composable private fun RefreshButton(spinning:Boolean,enabled:Boolean,onClick:()->Unit,label:String="다시 확인",modifier:Modifier=Modifier){
+@Composable private fun RefreshButton(spinning:Boolean,enabled:Boolean,onClick:()->Unit,label:String="다시 확인"){
     val ctx=LocalContext.current;val color=MaterialTheme.colorScheme.primary
-    IconButton(onClick=onClick,enabled=enabled&&!spinning,modifier=modifier.semantics{contentDescription=UiText.text(ctx,label)}){
+    IconButton(onClick=onClick,enabled=enabled&&!spinning,modifier=Modifier.semantics{contentDescription=UiText.text(ctx,label)}){
         if(spinning)CircularProgressIndicator(Modifier.size(18.dp),color=color,trackColor=color.copy(alpha=.24f),strokeWidth=2.dp)
         else androidx.compose.foundation.Canvas(Modifier.size(20.dp).alpha(if(enabled)1f else 0.38f)){
             val stroke=2.dp.toPx();val r=size.minDimension/2f-stroke*1.5f;val c=center
@@ -1440,21 +1401,27 @@ private fun pickerReason(a:DiscoveredApp,scope:ApplicationScope=ApplicationScope
 }
 /** Display only. Resume immediately and tick at the next relative minute, with no background timer. */
 @Composable
-internal fun lastCheckAge(time:Long,now:()->Long=System::currentTimeMillis):String {
-    if(time<=0)return accessAge(time,now())
+internal fun lastCheckAge(time:Long,now:()->Long=System::currentTimeMillis):String =
+    accessAge(time,lastCheckNow(time,now))
+
+@Composable internal fun lastCheckNow(time:Long,now:()->Long=System::currentTimeMillis):Long {
+    if(time<=0L)return now()
     val lifecycle=LocalLifecycleOwner.current.lifecycle
-    var text by remember(time){mutableStateOf(accessAge(time,now()))}
+    var tick by remember(time){mutableLongStateOf(now())}
     val clock by rememberUpdatedState(now)
     LaunchedEffect(time,lifecycle){
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED){
             while(true){
                 val current=clock()
-                text=accessAge(time,current)
-                kotlinx.coroutines.delay(60_000L-(current-time).coerceAtLeast(0L)%60_000L)
+                tick=current
+                val untilMinute=60_000L-(current-time).coerceAtLeast(0L)%60_000L
+                val instant=java.time.Instant.ofEpochMilli(current).atZone(java.time.ZoneId.systemDefault())
+                val midnight=instant.toLocalDate().plusDays(1).atStartOfDay(instant.zone).toInstant().toEpochMilli()
+                kotlinx.coroutines.delay(minOf(untilMinute,(midnight-current).coerceAtLeast(1L)))
             }
         }
     }
-    return text
+    return tick
 }
 
 fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
@@ -1462,6 +1429,26 @@ fun accessAge(time:Long?,now:Long=System.currentTimeMillis()):String {
     val seconds=((now-time).coerceAtLeast(0)/1000)
     return when{seconds<60->"방금 전";seconds<3600->"${seconds/60}분 전";seconds<86400->"${seconds/3600}시간 전";else->"${seconds/86400}일 전"}
 }
+@Composable private fun NavLabel(label:String){
+    val scale=LocalDensity.current.fontScale
+    val style=MaterialTheme.typography.labelMedium.let{
+        if(scale>1.5f)it.copy(fontSize=it.fontSize*(1.5f/scale))else it
+    }
+    val full=homeText(label)
+    val short=if(label=="설정")homeText("옵션") else full
+    val probe=androidx.compose.ui.text.rememberTextMeasurer()
+    BoxWithConstraints {
+        // Use a little of the item's side padding for long labels. The full touch
+        // target and its centre are unchanged. Do not shrink the label's font.
+        val text=if(short!=full && probe.measure(full,style=style,softWrap=false).size.width>constraints.maxWidth)short else full
+        val snug=probe.measure(text,style=style,softWrap=false).size.width>constraints.maxWidth
+        Text(text,if(snug)Modifier.requiredWidth(maxWidth+12.dp) else Modifier,
+            textAlign=androidx.compose.ui.text.style.TextAlign.Center,
+            style=if(snug)style.copy(letterSpacing=0.sp) else style,
+            maxLines=1,overflow=TextOverflow.Ellipsis,translate=false)
+    }
+}
+
 @Composable private fun pageTitle()=(if(LocalDensity.current.fontScale>1.6f)MaterialTheme.typography.titleLarge
     else MaterialTheme.typography.headlineMedium).copy(
     fontWeight=androidx.compose.ui.text.font.FontWeight.Bold,lineBreak=LineBreak.Heading)
@@ -1966,15 +1953,29 @@ internal val ScrollbarWidth=20.dp
 /** The less important action next to [Primary]: same height and corners, outline instead of fill (owner 2026-10-22). */
 @Composable private fun Secondary(label:String,action:()->Unit,enabled:Boolean=true,fill:Boolean=true) { OutlinedButton(onClick=action,enabled=enabled,modifier=(if(fill)Modifier.fillMaxWidth().heightIn(min=BlueDotAppearance.BUTTON_HEIGHT.dp) else Modifier.heightIn(min=48.dp)),shape=RoundedCornerShape(BlueDotAppearance.BUTTON_RADIUS.dp)){Text(label,style=MaterialTheme.typography.titleSmall)} }
 @Composable private fun Primary(label:String,action:()->Unit,enabled:Boolean=true) { Button(onClick=action,enabled=enabled,modifier=Modifier.fillMaxWidth().heightIn(min=BlueDotAppearance.BUTTON_HEIGHT.dp),shape=RoundedCornerShape(BlueDotAppearance.BUTTON_RADIUS.dp)){Text(label,style=MaterialTheme.typography.titleSmall)} }
-@Composable private fun AppRow(pkg:String,label:String,state:String,select:()->Unit) { Row(Modifier.fillMaxWidth().heightIn(min=84.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick=select).padding(vertical=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)){AppIcon(pkg,label,44);Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){Text(label,translate=false,style=MaterialTheme.typography.titleSmall);Text(state,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)};Text("›",fontSize=26.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)} }
-@Composable private fun AppIcon(pkg:String,label:String,size:Int) {
+@Composable private fun AppRow(pkg:String,label:String,state:String,select:()->Unit,compact:Boolean=false) {
+    if(compact && LocalDensity.current.fontScale<=1.12f && label.length<=10 &&
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp>=355 &&
+        androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language=="ko"){
+        Row(Modifier.fillMaxWidth().heightIn(min=56.dp).clickable(onClick=select).padding(vertical=8.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+            AppIcon(pkg,label,34)
+            Text(label,Modifier.weight(1f),translate=false,style=MaterialTheme.typography.titleSmall)
+            Text(state,Modifier.weight(1.18f),textAlign=androidx.compose.ui.text.style.TextAlign.End,
+                style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("›",fontSize=21.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min=84.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick=select).padding(vertical=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)){AppIcon(pkg,label,44);Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){Text(label,translate=false,style=MaterialTheme.typography.titleSmall);Text(state,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)};Text("›",fontSize=26.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)} }
+@Composable internal fun AppIcon(pkg:String,label:String,size:Int) {
     val context=LocalContext.current
     var bitmap by remember(pkg){mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)}
     LaunchedEffect(pkg){bitmap=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){runCatching{context.packageManager.getApplicationIcon(pkg).toBitmap(128,128).asImageBitmap()}.getOrNull()}}
     val icon=bitmap
     if(icon!=null)Image(icon,contentDescription=UiText.text(context,"$label 아이콘"),modifier=Modifier.size(size.dp).clip(RoundedCornerShape((size/4).dp)))
     else Box(Modifier.size(size.dp).background(MaterialTheme.colorScheme.secondaryContainer,RoundedCornerShape((size/4).dp)),contentAlignment=Alignment.Center){
-        Text(label.substring(0,label.offsetByCodePoints(0,if(label.isEmpty())0 else 1)),translate=false,style=MaterialTheme.typography.titleSmall, maxLines=1,
+        Text(label.substring(0,label.offsetByCodePoints(0,if(label.isEmpty())0 else 1)),translate=false,style=MaterialTheme.typography.titleSmall.copy(lineHeight=(size*.78f/LocalDensity.current.fontScale).sp), maxLines=1,
             fontSize=(size*.52f/LocalDensity.current.fontScale).sp,color=MaterialTheme.colorScheme.onSecondaryContainer)
     }
 }

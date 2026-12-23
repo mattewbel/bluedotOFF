@@ -37,6 +37,7 @@ class WatchPowerEvidence78Test {
     @Test fun frameworkReadingsAndOnlyOwnMainProcessExitsReachTheReport() {
         val power=shadowOf(context.getSystemService(PowerManager::class.java))
         power.setIsPowerSaveMode(true)
+        power.setIsInteractive(false)
         power.setIsDeviceIdleMode(false)
         power.setIgnoringBatteryOptimizations(context.packageName,true)
         val manager=shadowOf(context.getSystemService(ActivityManager::class.java))
@@ -53,6 +54,7 @@ class WatchPowerEvidence78Test {
         WatchPowerEvidence.sample(context,WatchPowerEvidence.reserveContact()!!)
         WatchPowerEvidence.died(context)
         val report=WatchPowerEvidence.report(context)
+        assertTrue(report.contains("interactive at sample no"))
         assertTrue(report.contains("power save yes, device idle no, background restricted yes, battery-optimization exempt yes"))
         assertTrue(report.contains(WatchDiagnostics.age(1000)+": low memory"))
         assertFalse(report.contains("1970-"))

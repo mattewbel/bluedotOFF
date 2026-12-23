@@ -53,6 +53,8 @@ object SetupFlow {
         !f.wifiConnected->SetupStage.WIFI_NOT_CONNECTED
         f.verified&&f.completedOffline&&f.paired->completed(f)
         !f.nearbyResolved&&(!f.paired||f.forcePairing)->SetupStage.NEARBY_PERMISSION
+        f.error==SetupStage.SESSION_EXPIRED->SetupStage.SESSION_EXPIRED
+        f.completedOffline&&f.paired&&f.error==SetupStage.CONNECTION_RECOVERY->SetupStage.CONNECTION_RECOVERY
         !f.wireless->SetupStage.WIRELESS_DEBUGGING_OFF
         f.pairing->SetupStage.PAIRING
         f.connecting->SetupStage.CONNECTING
@@ -91,14 +93,15 @@ object SetupFlow {
             // PC start: re-pairing is not the way out (Codex R5); a second helper is refused while the first lives, hence the restart.
             SetupStage.CONNECTION_RECOVERY->SetupPresentation(s,8,"기기 연결을 다시 확인해주세요",if(f.shizuku)"Shizuku로 시작한 백그라운드 감시를 확인하지 못했어요. ‘연결 다시 확인’을 눌러주세요. 계속 안 되면 휴대폰을 다시 시작하고 Shizuku를 켠 뒤 이 화면을 다시 열어주세요." else if(f.pcStart)"PC에서 시작한 백그라운드 감시를 확인하지 못했어요. ‘연결 다시 확인’을 눌러주세요. 계속 안 되면 휴대폰을 다시 시작한 뒤 PC에서 시작 명령을 다시 실행해주세요." else "연결 승인이 해제됐거나 연결이 끊겼을 수 있어요. 다시 확인해도 연결되지 않으면 한 번만 다시 페어링해주세요.",SetupAction.RETRY_CONNECTION,"연결 다시 확인")
             SetupStage.DISCOVERY_RECOVERY->SetupPresentation(s,8,"이 기기의 연결을 선택해주세요","무선 디버깅이 켜져 있는지 확인한 뒤, 목록에서 이 휴대폰을 선택해주세요.",SetupAction.CHOOSE_CONNECTION,"연결할 기기 선택")
-            SetupStage.SESSION_EXPIRED->SetupPresentation(s,7,"연결 준비가 잠시 중단됐어요","코드 화면을 다시 열어 이어서 연결할 수 있어요.",SetupAction.RESUME,"이어서 연결")
+            SetupStage.SESSION_EXPIRED->SetupPresentation(s,7,"연결 준비가 잠시 중단됐어요","‘이어서 연결’을 누르면 다음 단계를 안내해요.",SetupAction.RESUME,"이어서 연결")
             // A phone that worked before (paired) and now fails the structure check was most likely updated: re-pairing
             // will not help, and the restore record must be kept.
             SetupStage.PC_START->SetupPresentation(s,4,"PC에서 bluedotOFF를 시작해주세요","Wi-Fi 없이 쓰려면 PC에서 명령을 한 번 실행해야 해요. 실행하면 이 화면이 자동으로 다음 단계로 넘어가요.",SetupAction.NONE)
             SetupStage.SHIZUKU_OFFER->SetupPresentation(s,4,"Shizuku로 연결할까요?","이 휴대폰에 Shizuku가 있어요. Shizuku로 백그라운드 감시를 시작할 수 있어요. 감시 중에는 USB 디버깅이나 무선 디버깅 중 하나를 켜 두세요. Shizuku가 켜져 있으면 bluedotOFF 업데이트 뒤에도 감시를 다시 시작해요.",SetupAction.SHIZUKU,"Shizuku로 연결")
             SetupStage.SHIZUKU_START->SetupPresentation(s,4,"Shizuku로 시작해요","Shizuku에서 bluedotOFF를 허용하면 백그라운드 감시를 시작해요. 시작하면 이 화면이 자동으로 다음 단계로 넘어가요.",SetupAction.NONE)
-            SetupStage.UNSUPPORTED->if(f.supported&&f.paired)SetupPresentation(s,3,"휴대폰 업데이트로 내부 구조가 바뀌었어요",OS_CHANGED,SetupAction.NONE)
-                else SetupPresentation(s,3,"이 기기의 지원 여부를 확인할 수 없어요","Samsung One UI 9 이상에서 지원 여부를 확인할 수 있어요. 대상 앱의 설정은 변경하지 않았어요.",SetupAction.NONE)
+            SetupStage.UNSUPPORTED->SetupPresentation(s,3,"이 기기의 지원 여부를 확인할 수 없어요",
+                if(f.supported)"지금은 연결할 수 없어요. 복원할 앱이 있다면 bluedotOFF를 삭제하거나 앱 데이터를 지우지 마세요."
+                else "Samsung One UI 9 이상에서 지원 여부를 확인할 수 있어요. 대상 앱의 설정은 변경하지 않았어요.",SetupAction.NONE)
         }
         if(f.pcStart)return p.copy(progress=pcProgress(s,extra),total=7+extra)
         return p.copy(total=11+extra)

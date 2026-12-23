@@ -37,7 +37,7 @@ object ShizukuStart {
     fun choose(c:Context,on:Boolean){
         val changed=chosen(c)!=on||PcStart.chosen(c)!=on
         val carry=if(changed && !on)app.bluedotoff.RestartRecoveryJob.leavingShizuku(c) else null
-        check(prefs(c).edit().putBoolean("shizukuStart",on).putBoolean("pcStart",on).putBoolean("shizukuOffered",true).commit())
+        WirelessWork.changeRoute(c){prefs(c).edit().putBoolean("shizukuStart",on).putBoolean("pcStart",on).putBoolean("shizukuOffered",true).commit()}
         if(changed){
             app.bluedotoff.WatchRecoveryJob.cancel(c)
             app.bluedotoff.RestartRecoveryJob.directModeSelected(c,carry)
@@ -123,17 +123,26 @@ object ShizukuStart {
     }
 }
 
-/** Runs inside the shell-UID process Shizuku starts from this APK (Shizuku's UserService; no Context, no app state).
+/** Runs inside the shell-UID process Shizuku starts from this APK (Shizuku's UserService).
  *  Its only call runs the "PC로 시작" script from this APK (not the shared file, Codex review), which starts the watch
  *  helper in its own session and exits; only as shell (2000). */
-class ShizukuStartService:android.os.Binder() {
+class ShizukuStartService @JvmOverloads constructor(private val serviceContext:Context?=null):android.os.Binder() {
     companion object {
         const val START=1
         /** Shizuku's UserService destroy call (ShizukuApiConstants.USER_SERVICE_TRANSACTION_destroy). */
         private const val DESTROY=16777115
     }
+    // v13 provides a package context. Older UserService versions use the no-arg constructor.
+    // Resolve our package independently of the request. A missing or foreign UID always fails.
+    internal fun ownCaller(uid:Int):Boolean = runCatching {
+        val context=serviceContext ?: run {
+            val thread=Class.forName("android.app.ActivityThread").getMethod("currentActivityThread").invoke(null)
+            thread.javaClass.getMethod("getSystemContext").invoke(thread) as Context
+        }
+        uid >= 0 && uid == context.packageManager.getPackageUid(app.bluedotoff.BuildConfig.APPLICATION_ID,0)
+    }.getOrDefault(false)
     override fun onTransact(code:Int,data:Parcel,reply:Parcel?,flags:Int):Boolean=when(code){
-        START->{reply?.writeInt(start());true}
+        START->{reply?.writeInt(if(ownCaller(android.os.Binder.getCallingUid()))start() else -1);true}
         DESTROY->{System.exit(0);true}
         else->super.onTransact(code,data,reply,flags)
     }

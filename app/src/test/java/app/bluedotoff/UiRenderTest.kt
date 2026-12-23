@@ -138,7 +138,8 @@ class UiRenderTest {
     @Test fun homeShowsLastCheckAndRefreshWithoutTakingOverTheScreen(){
         val base=model(applied=true).copy(lastCheckedAt=System.currentTimeMillis()-3*60_000L)
         render("90-home-last-checked",base)
-        compose.onNodeWithText("전체 확인 3분 전").assertExists();compose.onNodeWithContentDescription("다시 확인").assertExists()
+        compose.onNodeWithText("마지막 전체 확인").assertExists()
+        compose.onNodeWithText("3분 전",substring=true).assertExists();compose.onNodeWithContentDescription("다시 확인").assertExists()
         // A recheck for a set-up user keeps Home and shows a small progress line instead of the setup-style screen.
         render("90-home-rechecking",base.copy(rechecking=true,scanProgress=ScanProgress(12,40)))
         compose.onNodeWithText("앱 상태 확인 중").assertExists();compose.onNodeWithText(" · 12 / 40").assertExists();compose.onNodeWithText("앱 추가").assertExists()
@@ -162,7 +163,7 @@ class UiRenderTest {
         compose.runOnIdle{current.value=current.value.copy(scanProgress=ScanProgress(10,100))};compose.mainClock.advanceTimeBy(50)
         org.junit.Assert.assertEquals(nine,compose.onNodeWithText(" · \u200710 / 100").fetchSemanticsNode().boundsInRoot.width,0.5f)
         compose.runOnIdle{current.value=base.copy(rechecking=false,lastCheckedAt=System.currentTimeMillis())};compose.mainClock.advanceTimeBy(50)
-        compose.onNodeWithText("전체 확인 방금 전").assertExists();org.junit.Assert.assertEquals(before,top("앱 추가"),0.5f)
+        compose.onNodeWithText("방금 전",substring=true).assertExists();org.junit.Assert.assertEquals(before,top("앱 추가"),0.5f)
         compose.mainClock.autoAdvance=true
         val settings=model(page=Page.SETTINGS)
         current.value=settings;val title=top("선택할 수 있는 앱")
@@ -211,7 +212,8 @@ class UiRenderTest {
         current.value=base.copy(rechecking=true,wirelessConnecting=false,scanProgress=ScanProgress(12,260));compose.waitForIdle()
         compose.onNodeWithText("무선 디버깅에 연결하는 중…").assertDoesNotExist();compose.onNodeWithText("앱 상태 확인 중").assertIsDisplayed()
         current.value=base.copy(lastCheckFailed=true);compose.waitForIdle()
-        compose.onNodeWithText("전체 확인 3분 전 · 최근 확인 실패").assertIsDisplayed()
+        compose.onNodeWithText("3분 전",substring=true).assertIsDisplayed()
+        compose.onNodeWithText("최근 확인 실패").assertIsDisplayed()
         current.value=base.copy(lastCheckedAt=0L,lastCheckFailed=true);compose.waitForIdle()
         compose.onNodeWithText("최근 확인 실패").assertIsDisplayed()
     }
@@ -219,7 +221,7 @@ class UiRenderTest {
     @Test fun restoreMenuPicksFirstAndCanBeCancelled(){
         var editing=0
         controller.get().setContent{BlueDotApp(model(applied=true).copy(connected=true),{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},editHome={editing++})}
-        compose.onNodeWithText("앱 복원").performScrollTo().performClick()
+        compose.onNodeWithText("앱 복원").assertIsDisplayed().performClick()
         compose.onNodeWithText("취소").performClick();compose.onNodeWithText("골라서 복원").assertDoesNotExist();org.junit.Assert.assertEquals(0,editing)
         compose.onNodeWithText("앱 복원").performClick();compose.onNodeWithText("골라서 복원").performClick();org.junit.Assert.assertEquals(1,editing)
         compose.onNodeWithText("앱 복원").performClick();compose.onNodeWithText("모두 복원").performClick()
@@ -275,7 +277,7 @@ class UiRenderTest {
     @Test fun savedRecentCardIsDisplayOnlyAndClearedByAnEmptyRead(){
         val saved=SavedRecent("com.example.map","Map",System.currentTimeMillis()-5*60_000L)
         render("97-saved-recent",model(applied=true).copy(savedRecent=saved))
-        compose.onNodeWithText("Map").assertExists();compose.onNodeWithText("5분 전 · 마지막 확인 기준").assertExists()
+        compose.onNodeWithText("Map").assertExists();compose.onNodeWithText("5분 전 위치 사용 · 마지막 확인 기준").assertExists()
         compose.onNodeWithText("숨기기").assertDoesNotExist()
         render("97-saved-recent-read",model(applied=true).copy(savedRecent=saved,historyAvailable=true,discovered=listOf(app.bluedotoff.core.DiscoveredApp("com.example.other","Other",10500))))
         compose.onNodeWithText("Map").assertDoesNotExist()
@@ -287,20 +289,29 @@ class UiRenderTest {
         val m=model(applied=true).copy(historyAvailable=true,discovered=listOf(app),connected=true)
         val pages=mutableListOf<Page>();val hidden=mutableListOf<String>()
         controller.get().setContent{BlueDotApp(m,{pages+=it},{},{hidden+=it},{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})}
-        compose.onNodeWithText("3분 전").assertExists()
+        compose.onNodeWithText("3분 전 위치 사용").assertExists()
         compose.onNodeWithText("숨기기").performClick()
         org.junit.Assert.assertEquals(listOf("com.example.map"),hidden);org.junit.Assert.assertTrue(pages.isEmpty())
         compose.onNodeWithText("Map").performClick()
         org.junit.Assert.assertEquals(listOf(Page.HISTORY),pages);org.junit.Assert.assertEquals(1,hidden.size)
         render("97-recent-hide",m)
     }
-    /** Squeezed beside "Verlauf ansehen", German split "Standortnutzu-ng" mid-word; the link now moves below the title. */
-    @Test @Config(qualifiers="de-rDE-w360dp-h780dp-xxhdpi",fontScale=1.3f) fun germanRecentCardLinkMovesBelowTheTitle(){
+    /** The compact history row must leave room for both the translated age and the separate action. */
+    @Test @Config(qualifiers="de-rDE-w360dp-h780dp-xxhdpi",fontScale=1.3f) fun germanRecentAppAndHideRemainSeparate(){
         val app=app.bluedotoff.core.DiscoveredApp("com.example.map","Map",10500,launcher=true,access=LocationAccess(fine=System.currentTimeMillis()-60_000L))
         render("97-recent-de-large",model(applied=true).copy(historyAvailable=true,discovered=listOf(app),connected=true))
-        val title=compose.onNodeWithText("Apps mit kürzlicher Standortnutzung",useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
-        val link=compose.onNodeWithText("Verlauf ansehen",useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
-        assertTrue("$title / $link",link.top>=title.bottom)
+        val history=compose.onNodeWithText("Map").assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        val hide=compose.onNodeWithText(UiText.text(controller.get(),"숨기기")).assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        assertTrue("$history / $hide",!history.overlaps(hide))
+        val age=compose.onNodeWithText("Standort",substring=true,useUnmergedTree=true).fetchSemanticsNode()
+        val layout=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        age.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action?.invoke(layout)
+        val result=layout.single()
+        assertTrue(result.lineCount in 1..2 && result.multiParagraph.height<=result.size.height+1)
+        for(line in 0 until result.lineCount){
+            assertFalse(result.isLineEllipsized(line))
+            assertTrue(result.getLineRight(line)-result.getLineLeft(line)<=result.size.width+1f)
+        }
     }
     @Test fun failedBatchShowsTheSameErrorOnCardAndSnackbar(){
         // Screenshot for the owner: a partly failed apply shows its error on the result card and as a snackbar.
@@ -331,7 +342,7 @@ class UiRenderTest {
         val base=model(applied=true).entries.single()
         val needed=base.copy(identity=base.identity.copy(packageName="demo.needs"),label="재적용 대상",state=TargetState.NEEDS_REAPPLY_POLICY)
         var called:List<String>?=null;var allCalled=false
-        val m=model(applied=true).copy(entries=listOf(base,needed))
+        val m=model(applied=true).copy(entries=listOf(base,needed),freshPackages=setOf(base.identity.packageName,needed.identity.packageName))
         controller.get().setContent{BlueDotApp(m,{}, {}, {}, {}, {allCalled=true}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},reapplyNeeded={called=it})}
         compose.onNodeWithText("다시 적용할 앱 1개").performClick()
         compose.onNodeWithText("재적용이 필요한 앱").assertExists()
@@ -347,7 +358,7 @@ class UiRenderTest {
     @Test fun reapplyDialogShowsSharedPeersAndCancelDoesNotApply(){
         val base=model(applied=true).entries.single();val identities=sharedMembers().map{it.identity}
         val entries=identities.mapIndexed{i,id->base.copy(identity=id,label=if(i==0)"전화" else "114 서비스",groupIdentities=identities,state=if(i==0)TargetState.NEEDS_REAPPLY_UPDATE else TargetState.APPLIED)}
-        val m=model(applied=true).copy(entries=listOf(base)+entries)
+        val m=model(applied=true).copy(entries=listOf(base)+entries,freshPackages=(listOf(base)+entries).map{it.identity.packageName}.toSet())
         var called=false
         controller.get().setContent{BlueDotApp(m,{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},reapplyNeeded={called=true})}
         compose.onNodeWithText("다시 적용할 앱 1개").performClick()
@@ -361,7 +372,8 @@ class UiRenderTest {
         var opened=false;var applied=false
         val m=model().copy(connected=false,automaticReady=false)
         controller.get().setContent{BlueDotApp(m,{}, {}, {}, {}, {}, {}, {opened=true}, {}, {}, {}, {}, {}, {}, {}, {},reapplyNeeded={applied=true})}
-        compose.onNodeWithText("Apps to reapply: 1").performClick()
+        compose.onNodeWithText("Apps to reapply: 1").assertDoesNotExist()
+        compose.onNodeWithText("Apps to recheck · 1").performClick()
         compose.onNodeWithText("Apps that need reapplying").assertExists()
         captureDialog("25-reapply-offline-en")
         compose.onNode(hasText("Reapply to 1 app") and hasAnyAncestor(isDialog())).assertDoesNotExist()
@@ -394,7 +406,7 @@ class UiRenderTest {
     @Test fun restoreAllUsesCountedSharedStyleConfirmationAndExplicitAction(){
         // Restore moved from Settings to the Home "앱 복원" button.
         render("84-restore-settings",model(applied=true))
-        compose.onNodeWithText("앱 복원").performScrollTo().performClick()
+        compose.onNodeWithText("앱 복원").assertIsDisplayed().performClick()
         compose.onNodeWithText("골라서 복원").assertExists()
         compose.onNodeWithText("모두 복원").performClick()
         compose.onNodeWithText("등록한 1개 앱을 원래 표시 상태로 복원할까요?").assertExists()
@@ -413,7 +425,8 @@ class UiRenderTest {
         render("83-home-attention",model(applied=true).copy(entries=listOf(entries[0],entries[1].copy(state=TargetState.NEEDS_REAPPLY_POLICY),entries[2].copy(state=TargetState.SHIZUKU_REQUIRED))))
         compose.onNodeWithText("앱 1개를 확인해 주세요").assertExists()
         compose.onNodeWithText("마지막 확인 때 1개 숨김").assertExists()
-        compose.onNodeWithText("다시 적용할 앱 1개").assertExists()
+        compose.onNodeWithText("다시 확인할 앱 1개").assertExists()
+        compose.onNodeWithText("다시 적용할 앱 1개").assertDoesNotExist()
         compose.onNodeWithText("직접 확인할 앱 1개").assertExists()
     }
     private fun p3Entries():Map<String,List<Entry>>{
@@ -425,7 +438,7 @@ class UiRenderTest {
     /** P-3: each Home attention row shows alone or together in the same style; with neither, no row is left. */
     @Test fun homeAttentionRowsForEveryCombination(){
         for((name,entries) in p3Entries()){
-            render("95-home-p3-$name",model(applied=true).copy(entries=entries))
+            render("95-home-p3-$name",model(applied=true).copy(entries=entries,freshPackages=entries.map{it.identity.packageName}.toSet()))
             val reapply=name=="reapply"||name=="both";val check=name=="check"||name=="both"
             if(reapply){compose.onNodeWithText("다시 적용할 앱 1개").assertExists();compose.onNodeWithText("재적용").assertExists()}
             else compose.onNodeWithText("다시 적용할 앱",substring=true).assertDoesNotExist()
@@ -436,7 +449,8 @@ class UiRenderTest {
     /** P-3: the links only open the existing dialogs; nothing is applied by the tap itself. */
     @Test fun homeAttentionLinksOnlyOpenDialogs(){
         var acted=false
-        val m=model(applied=true).copy(entries=p3Entries().getValue("both"))
+        val entries=p3Entries().getValue("both")
+        val m=model(applied=true).copy(entries=entries,freshPackages=entries.map{it.identity.packageName}.toSet())
         controller.get().setContent{BlueDotApp(m,{}, {acted=true}, {acted=true}, {acted=true}, {acted=true}, {acted=true}, {}, {}, {}, {}, {}, {}, {}, {}, {},reapplyNeeded={acted=true})}
         compose.onNodeWithText("재적용").performClick()
         compose.onNodeWithText("재적용이 필요한 앱").assertExists()
@@ -446,7 +460,8 @@ class UiRenderTest {
         org.junit.Assert.assertFalse(acted)
     }
     @Test @Config(qualifiers="de-rDE-w360dp-h780dp-xxhdpi",fontScale=1.3f) fun homeAttentionRowsGermanLargeNarrow(){
-        render("95-home-p3-both-de-large",model(applied=true).copy(entries=p3Entries().getValue("both")))
+        val entries=p3Entries().getValue("both")
+        render("95-home-p3-both-de-large",model(applied=true).copy(entries=entries,freshPackages=entries.map{it.identity.packageName}.toSet()))
         compose.onNodeWithText("Apps zum erneuten Anwenden: 1").assertExists();compose.onNodeWithText("Grund ansehen").assertExists()
     }
     @Test @Config(qualifiers="en-rUS-w360dp-h780dp-xxhdpi",fontScale=2.0f) fun homeAttentionRowsEnglishLargestText(){
@@ -614,9 +629,9 @@ class UiRenderTest {
         val base=model(applied=true).entries.single()
         fun top(text:String)=compose.onNodeWithText(text,useUnmergedTree=true).fetchSemanticsNode().positionInRoot.y
         render("98-home-normal-order",model(applied=true).copy(discovered=listOf(recent),historyAvailable=true))
-        assertTrue(top("최근 위치 사용 앱")<top("등록한 앱 · 1개"))
+        assertTrue(top("최근 앱")<top("등록한 앱 · 1개"))
         render("98b-home-attention-order",model(applied=true).copy(entries=listOf(base.copy(state=TargetState.NEEDS_REAPPLY_POLICY)),discovered=listOf(recent),historyAvailable=true))
-        assertTrue(top("최근 위치 사용 앱")>top("등록한 앱 · 1개"))
+        assertTrue(top("최근 앱")>top("등록한 앱 · 1개"))
     }
     /** U-14: English + large text + narrow screen (cover-screen width). Screenshots for review; key controls on screen. */
     @Test @Config(qualifiers="en-rUS-w360dp-h780dp-night-xxhdpi",fontScale=1.3f) fun englishLargeNarrowScreens(){
@@ -941,14 +956,17 @@ class UiRenderTest {
         render("79-home-light",model(applied=true))
         val icon=compose.onNodeWithContentDescription("bluedotOFF 아이콘").fetchSemanticsNode().boundsInRoot
         val brand=compose.onNodeWithText("bluedotOFF").fetchSemanticsNode().boundsInRoot
-        org.junit.Assert.assertTrue(icon.center.x>brand.center.x)
+        val refresh=compose.onNodeWithContentDescription("다시 확인").fetchSemanticsNode().boundsInRoot
+        org.junit.Assert.assertTrue(icon.right<=brand.left && brand.right<=refresh.left)
         org.junit.Assert.assertTrue(kotlin.math.abs(icon.center.y-brand.center.y)<30f)
+        org.junit.Assert.assertTrue(kotlin.math.abs(refresh.center.y-brand.center.y)<30f)
         compose.onNodeWithContentDescription("Blue Dot").assertDoesNotExist()
     }
     @Test @Config(qualifiers="ko-rKR-w412dp-h915dp-night-xxhdpi") fun registeredListAndConnectionNoticeInDarkTheme(){render("79-home-dark-offline",model(applied=true).copy(connected=false,automaticReady=false))}
     @Test @Config(qualifiers="en-rUS-w412dp-h915dp-xxhdpi") fun englishLastCheckedReadsAsOneSentence(){
         render("79-home-en-last-checked",model(applied=true).copy(lastCheckedAt=System.currentTimeMillis()))
-        compose.onNodeWithText("Full check just now").assertExists()
+        compose.onNodeWithText("Last full check").assertExists()
+        compose.onNodeWithText("Just now",substring=true).assertExists()
     }
     @Test @Config(qualifiers="en-rUS-w412dp-h915dp-xxhdpi") fun simpleEnglishHomeAndHiddenPicker(){
         render("79-home-en",model(applied=true))
@@ -1008,7 +1026,7 @@ class UiRenderTest {
     @Test fun uninstalledAppShowsAsNoActionNeeded(){
         val base=model(applied=true);val gone=base.entries.single().let{it.copy(identity=it.identity.copy(packageName="demo.gone"),label="삭제앱",state=TargetState.MISSING_TARGET,settlingVerified=false)}
         render("87-home-uninstalled",base.copy(entries=base.entries+gone))
-        compose.onNodeWithText("삭제앱").assertDoesNotExist();compose.onNodeWithText("등록한 앱 · 1개").assertExists();compose.onNodeWithText("등록한 1개 중 1개 숨김 확인").assertExists();compose.onNodeWithText("직접 확인할 앱",substring=true).assertDoesNotExist()
+        compose.onNodeWithText("삭제앱").assertDoesNotExist();compose.onNodeWithText("등록한 앱 · 1개").assertExists();compose.onNodeWithText("등록 앱 1개 확인 완료").assertExists();compose.onNodeWithText("직접 확인할 앱",substring=true).assertDoesNotExist()
     }
     @Test fun advancedSettingsListsOpenSourceLicenses(){
         render("88-settings",model(page=Page.SETTINGS))
@@ -1238,6 +1256,12 @@ class UiRenderTest {
     @Test fun compatibilityChecking(){render("04-compatibility",model(gate=Gate.CHECKING));compose.onNodeWithText("기기를 확인하고 있어요").assertExists()}
     @Test fun blueHome(){render("05-blue-home",model());compose.onNodeWithText("앱 추가").assertExists()}
     @Test fun scopeChoiceDoesNotRewindProgressDuringFinalRead(){render("81-scope-final-read",model(gate=Gate.CHECKING).copy(scopeResolved=true));compose.onNodeWithText("앱 선택   3 / 3").assertExists();compose.onNodeWithText("관리 방법   2 / 3").assertDoesNotExist()}
+    @Test @Config(qualifiers="ko-rKR-w640dp-h320dp-land-mdpi",fontScale=2f)
+    fun compactProgressStillReachesTheLastInstruction(){
+        render("compact-progress",model().copy(busy=true))
+        compose.onNodeWithText("일부 앱은 Android가",substring=true).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("적용하고 안전하게 확인하고 있어요").performScrollTo().assertIsDisplayed()
+    }
     @Test fun applying(){render("06-applying",model().copy(busy=true));compose.onNodeWithText("적용하고 안전하게 확인하고 있어요").assertExists();compose.onNodeWithText("끝날 때까지 이 화면을 열어 두세요. 앱을 나가면 남은 앱은 바꾸지 않아요.").assertExists()}
     @Test fun appliedHome(){render("07-applied-system-theme",model(applied=true));compose.onNodeWithText("모두 숨겨졌어요").assertExists()}
     @Test fun cachedHomeNamesLastResult(){
@@ -1259,7 +1283,7 @@ class UiRenderTest {
         val done=BatchOutcome(true,listOf(BatchResult("demo.weather",base.entries.single())),base.entries,emptyList())
         render("24-home-applied",base.copy(completion=done))
         compose.onNodeWithText(done.summary()).assertDoesNotExist()
-        compose.onNodeWithText("등록한 1개 중 1개 숨김 확인").assertExists()
+        compose.onNodeWithText("등록 앱 1개 확인 완료").assertExists()
         compose.onNodeWithText("설정 변경 연결").assertDoesNotExist()
         render("24-home-closure-warning",base.copy(completion=done.copy(cleanupWarning="연결 종료 확인 필요"),wirelessWarning="연결 종료 확인 필요"))
         compose.onNodeWithText("연결 종료 확인 필요").assertExists()
@@ -1553,7 +1577,7 @@ class UiRenderTest {
         val excluded=one.copy(identity=one.identity.copy(packageName="demo.hold"),state=TargetState.FAILED_ROLLBACK,managementExcluded=true,managementRevision=1)
         val missing=one.copy(identity=one.identity.copy(packageName="demo.gone"),state=TargetState.MISSING_TARGET)
         render("106-restore-count",base.copy(entries=listOf(one,excluded,missing)))
-        compose.onNodeWithText("앱 복원").performScrollTo().performClick()
+        compose.onNodeWithText("앱 복원").assertIsDisplayed().performClick()
         compose.onNodeWithText("모두 복원").performClick()
         compose.onNodeWithText("등록한 1개 앱을 원래 표시 상태로 복원할까요?").assertExists()
         compose.onNodeWithText("관리에서 제외한 앱 1개는 이번 복원에 포함되지 않아요.").assertExists()

@@ -35,6 +35,15 @@ data class Entry(val identity: Identity, val label: String, val originalBit: Int
     /** Changes only with an explicit management choice; rejects older asynchronous record replacements. */
     val managementRevision:Long=0) {
     init { require(originalBit == 0 || originalBit == SENSITIVITY_BIT);require(managementRevision>=0) }
+    // A completed restore is history. Older builds could reclassify it during a later scan.
+    // Require a settled, unmodified record for those legacy states. Never infer completion from a lock.
+    internal val completedRegistration get() = !enabled && !managementExcluded && (
+        state == TargetState.NOT_APPLIED ||
+        settlingVerified && !changedByUs && !retryHide && when(state) {
+            TargetState.NEEDS_RECHECK_FIRMWARE, TargetState.MISSING_TARGET,
+            TargetState.UNSUPPORTED_STATE, TargetState.SHARED_UID_BLOCKED -> true
+            else -> false
+        })
     val manualHold get() = state == TargetState.FAILED_SAFE && !retryHide && groupIdentities.isEmpty()
     // Keep the original owner, signing history and restore values. Only the observed update is consumed.
     internal fun recordHoldUpdate(observed: Identity) = copy(
@@ -198,7 +207,7 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         }
         val opening = automaticReapply?.checksAtOpen(pkg)==true
         automaticReapply?.requireRegistered(pkg, registered,before,firmware.key,if(opening)boot() else null)
-        val old = registered?.takeUnless { !it.enabled && (it.state == TargetState.INACTIVE_INSTALL || ((hide || show) && it.state == TargetState.NOT_APPLIED)) }
+        val old = registered?.takeUnless { !it.enabled && (it.state == TargetState.INACTIVE_INSTALL || ((hide || show) && it.completedRegistration)) }
         if(old?.groupIdentities?.isNotEmpty()==true)throw SafetyException("이 앱은 묶음 앱이라 묶음 전체를 함께 바꿔야 해요.")
         if(show&&old!=null)throw SafetyException("bluedotOFF 기록이 있는 앱이에요. 숨김 풀기 대신 원래대로 복원을 써주세요.")
         if(locked!=null) {
@@ -228,7 +237,7 @@ class SafetyEngine(private val port: TargetPort, private val journal: Journal, p
         }
         // A record from older firmware is re-applied like after a restart (1.2.0, R-2): this session's helper has checked
         // the current firmware, and the original bit is Android's fixed flag value.
-        if (!hide && old != null && !old.enabled && old.state == TargetState.NOT_APPLIED && before.safe()) return Started.Finished(old)
+        if (!hide && old != null && old.completedRegistration && before.safe()) return Started.Finished(old)
         if ((hide || show) && !before.safe()) throw SafetyException(before.rejectionReason()+" 아무것도 바꾸지 않았어요.")
         // Restore also refuses unsafe identities, UID peers or revoked/unusual permission states.
         if (!hide && !before.safe()) throw SafetyException("지금 권한 상태로는 안전하게 되돌릴 수 있는지 확인할 수 없어서 바꾸지 않았어요.")
@@ -558,7 +567,11 @@ object Reconcile {
             if (snapshot == null || !original(entry,snapshot,firmware)) return entry
             return entry.recordHoldUpdate(snapshot.identity).copy(state=TargetState.FAILED_SAFE,bootSession=bootSession,changedByUs=false,retryHide=false,error="현재 원래 표시 상태인 것을 확인했어요. 다시 확인해 주세요.")
         }
-        if(entry.locationRetired&&!entry.enabled&&entry.state==TargetState.NOT_APPLIED)return entry
+        if(entry.completedRegistration) {
+            if(snapshot!=null && !entry.identity.sameInstall(snapshot.identity))
+                return entry.copy(state=TargetState.INACTIVE_INSTALL)
+            return if(entry.state==TargetState.NOT_APPLIED)entry else entry.copy(state=TargetState.NOT_APPLIED)
+        }
         // Absence holds on any firmware; checked first so an uninstalled app is not re-applied after an update (audit H-1).
         // One missing scan result must not erase a hold. A real package removal is recorded by the receiver.
         if (snapshot == null) return if (entry.manualHold) entry else entry.copy(state = TargetState.MISSING_TARGET)

@@ -35,7 +35,7 @@ internal object ChoiceTransfer {
     }
     fun write(c:Context,uri:Uri,bytes:ByteArray) {
         require(uri.scheme=="content" && !uri.authority.isNullOrBlank())
-        requireNotNull(c.contentResolver.openOutputStream(uri,"w")).use{it.write(bytes)}
+        requireNotNull(c.contentResolver.openOutputStream(uri,"wt")).use{it.write(bytes)}
     }
 
     internal fun eligible(items:List<ChoiceList.Item>,scope:ApplicationScope,registered:List<Entry>,

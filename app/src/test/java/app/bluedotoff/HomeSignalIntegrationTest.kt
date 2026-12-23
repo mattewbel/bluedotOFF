@@ -107,4 +107,58 @@ class HomeSignalIntegrationTest {
         assertFalse(automatic())
         assertTrue(manual())
     }
+
+    @Test fun repeatedManualRefreshPreservesOnlyAnExistingSignalAndOptOutBlocksIt() {
+        val type=MainActivity::class.java
+        val controller=Robolectric.buildActivity(type).create()
+        val blocker=kotlinx.coroutines.Job()
+        try {
+            val activity=controller.get()
+            fun field(name:String)=type.getDeclaredField(name).apply{isAccessible=true}
+            val row=entry(snapshot(1))
+            val pkg=row.identity.packageName
+            val model=UiModel(gate=Gate.READY,entries=listOf(row),connected=true,
+                automaticReady=true,autoReapply=true,scopeResolved=true)
+            type.getDeclaredMethod("setModel",UiModel::class.java).apply{isAccessible=true}.invoke(activity,model)
+            // Keep the refresh in flight without opening a privileged connection.
+            field("refreshJob").set(activity,blocker)
+            val signals=field("homeSignals").get(activity) as HomeSignals
+            assertTrue(signals.offer(model,pkg))
+            val old=checkNotNull(signals.take(model){true})
+            field("signalReading").set(activity,setOf(pkg))
+            val checkType=type.declaredClasses.single{it.simpleName=="Check"}
+            val registered=checkType.enumConstants.single{(it as Enum<*>).name=="REGISTERED"}
+            val manual=type.getDeclaredMethod("manualCheck",checkType).apply{isAccessible=true}
+            repeat(4){manual.invoke(activity,registered)}
+            assertFalse(old.current())
+            assertEquals(setOf(pkg),signals.pending())
+            assertFalse(BatchRuntime.state.value.busy)
+            val disable=type.getDeclaredMethod("autoReapplyChanged",Boolean::class.javaPrimitiveType)
+                .apply{isAccessible=true}
+            disable.invoke(activity,false)
+            val disabled=type.getDeclaredMethod("getModel").apply{isAccessible=true}.invoke(activity) as UiModel
+            assertFalse(disabled.autoReapply)
+            assertNull(signals.take(disabled){true})
+            assertFalse(signals.offer(disabled,pkg))
+            assertFalse(BatchRuntime.state.value.busy)
+        } finally { blocker.cancel(); controller.destroy() }
+    }
+
+    @Test fun leavingHomeRevokesTakenAndQueuedSignals() {
+        val type=MainActivity::class.java
+        val controller=Robolectric.buildActivity(type).create()
+        try {
+            val activity=controller.get()
+            val signals=type.getDeclaredField("homeSignals").apply{isAccessible=true}.get(activity) as HomeSignals
+            val row=entry(snapshot(1))
+            val model=UiModel(gate=Gate.READY,entries=listOf(row),connected=true,
+                automaticReady=true,autoReapply=true,scopeResolved=true)
+            assertTrue(signals.offer(model,row.identity.packageName))
+            val read=checkNotNull(signals.take(model){true})
+            type.getDeclaredMethod("cancelHomeSignals").apply{isAccessible=true}.invoke(activity)
+            assertFalse(read.current())
+            assertNull(signals.take(model){true})
+            assertFalse(BatchRuntime.state.value.busy)
+        } finally { controller.destroy() }
+    }
 }

@@ -321,11 +321,7 @@ internal fun YoonseulArt(scene:HomeScene, light: SeaLight, modifier: Modifier = 
                             }
                         }
                     }
-                    drawPath(Path().apply {
-                        moveTo(-3f,213f); cubicTo(73f,198f,107f,230f,199f,215f)
-                        cubicTo(285f,201f,318f,207f,395f,214f)
-                        lineTo(396f,224f); lineTo(-3f,224f); close()
-                    },surface)
+                    seaEdge(surface)
                 }
             }
         }
@@ -391,4 +387,13 @@ private fun DrawScope.drawWhale(t: Float) {
             close()
         }, Color(0xffe9f1ff))
     }
+}
+
+// Both illustrations end on this same wave, in the sea's 392 by 224 coordinate system.
+internal fun androidx.compose.ui.graphics.drawscope.DrawScope.seaEdge(surface:Color) {
+    drawPath(Path().apply {
+        moveTo(-3f,213f); cubicTo(73f,198f,107f,230f,199f,215f)
+        cubicTo(285f,201f,318f,207f,395f,214f)
+        lineTo(396f,225f); lineTo(-3f,225f); close()
+    },surface)
 }

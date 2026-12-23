@@ -5,7 +5,7 @@
 
 **Hide the blue location dot for apps you trust on your Galaxy.** Location permissions and usage history stay intact.
 
-**[Download the 2.0.1 APK](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.1/bluedotOFF-2.0.1-release.apk)** · [Latest release](https://github.com/mattewbel/bluedotOFF/releases/latest)<br>
+**[Download the 2.0.2 APK](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.2/bluedotOFF-2.0.2-release.apk)** · [Latest release](https://github.com/mattewbel/bluedotOFF/releases/latest)<br>
 [Setup guide](docs/guide/README.en.md) · [User manual](docs/manual.md)
 
 Samsung One UI 9 or later · Android 17 or later · ARM64 · No root, ads or tracking
@@ -22,13 +22,13 @@ Apps like Maps and Weather can keep using location without showing their blue do
 
 ## First install
 
-1. Select **Download the 2.0.1 APK** above, then open and install it. On the GitHub release page, look under **Assets** for the file ending in `-release.apk`.
+1. Select **Download the 2.0.2 APK** above, then open and install it. On the GitHub release page, look under **Assets** for the file ending in `-release.apk`.
 2. For most phones, tap **Start with Wi-Fi**. Follow the [illustrated guide](docs/guide/README.en.md) for Developer options and pairing.
 3. Choose a management method and start with **Regular apps**. On Home, tap **Add apps**, pick apps you trust and tap **Review selected apps**. Only apps with precise location access are eligible.
 
 ## Already using bluedotOFF?
 
-After updating, open **View settings summary** on Home or **Settings → Version** to check the app count, reapply setting and watch preference. See the table below to reconnect. [What’s new in 2.0](https://github.com/mattewbel/bluedotOFF/releases/tag/2.0.0)
+After updating, open **Settings → Version** to check your registered app count and saved reapply and watch preferences. If the update notice appears on Home, you can also tap **View settings summary**. See the table below to reconnect. [What’s new in 2.0.2](https://github.com/mattewbel/bluedotOFF/releases/tag/2.0.2) · [What’s new in 2.0](https://github.com/mattewbel/bluedotOFF/releases/tag/2.0.0)
 
 ## Features
 
@@ -40,7 +40,7 @@ After updating, open **View settings summary** on Home or **Settings → Version
 
 ## Home and widgets
 
-Preview the four designs in **Settings → Home theme**, then tap **Apply theme**. The widget follows your choice. Tap a screenshot to enlarge it.
+Preview Classic, Status, Sunlit Sea, Cat and Jar Garden in **Settings → Home theme**, then tap **Apply theme**. The widget follows your choice. Tap a screenshot to enlarge it.
 
 | Sunlit Sea | Cat |
 |:---:|:---:|
@@ -77,7 +77,7 @@ Features and versions tested vary by model. [See the device reports by feature](
 ## FAQ
 
 **What if the blue dot comes back?**<br>
-Check your connection and open bluedotOFF. **All were hidden last time** refers to an earlier check. If apps still need attention, tap **Reapply**. [Watch and recovery conditions](docs/manual.md#background-watch)
+Check your connection and open bluedotOFF. **All were hidden last time** refers to an earlier check. If Home shows **Apps to recheck**, check their status first. Open **Apps to reapply**, choose the apps and confirm. [Watch and recovery conditions](docs/manual.md#background-watch)
 
 **How do I undo changes or uninstall?**<br>
 Use **Restore apps** on Home for some or all apps. Before removing bluedotOFF, run **Settings → Restore before uninstalling** and wait for the app to confirm you can uninstall.
@@ -106,6 +106,6 @@ See [LICENSE](LICENSE) for details. [Apache 2.0 rights already granted for 1.4.0
 <details>
 <summary>Verify a download and build from source</summary>
 
-Compare the APK's SHA-256 with the [official checksum](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.1/bluedotOFF-2.0.1-checksums.txt). [Build and test](docs/manual.md#for-developers) · [Changelog in Korean](docs/CHANGELOG.md) · [Contributor notes](AGENTS.md)
+Compare the APK's SHA-256 with the [official checksum](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.2/bluedotOFF-2.0.2-checksums.txt). [Build and test](docs/manual.md#for-developers) · [Changelog in Korean](docs/CHANGELOG.md) · [Contributor notes](AGENTS.md)
 
 </details>

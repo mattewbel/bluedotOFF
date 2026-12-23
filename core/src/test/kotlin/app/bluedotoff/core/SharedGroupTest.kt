@@ -49,6 +49,16 @@ class SharedGroupTest {
         assertEquals(TargetState.PENDING_HIDE,next.state);assertEquals(listOf(0),r.writes);assertFalse(WatchPolicy.eligible(next))}
     @Test fun groupUpdateAndPeerChangeCannotLookApplied(){val r=Rig();r.run();val e=r.records.values.first();val p=r.names[1];r.snapshots[p]=r.snapshots[p]!!.copy(identity=r.snapshots[p]!!.identity.copy(versionCode=2));assertEquals(TargetState.NEEDS_REAPPLY_UPDATE,Reconcile.read(e,r.snapshots[e.identity.packageName],r.fw.key,"boot",r.snapshots).state);r.snapshots[p]=r.snapshots[p]!!.copy(peers=listOf(p));assertEquals(TargetState.NEEDS_REVIEW,Reconcile.read(e,r.snapshots[e.identity.packageName],r.fw.key,"boot",r.snapshots).state)}
     /** B-10: a group that was restored and then reinstalled can be registered again (like a single app). */
+    @Test fun restoredGroupUsesFreshOriginalAfterFirmwareChange(){
+        val r=Rig();r.run();r.run(false)
+        r.snapshots.replaceAll{_,s->s.copy(fineFlags=0x200)}
+        r.records.replaceAll{_,e->SharedGroupReconcile.read(e,r.snapshots,"patch","next")}
+        assertTrue(r.records.values.all{!it.enabled&&it.state==TargetState.NOT_APPLIED})
+        r.writes.clear()
+        assertTrue(r.run().all{it.originalBit==0})
+        r.run(false)
+        assertTrue(r.writes.isEmpty())
+    }
     @Test fun restoredGroupReinstalledCanBeHiddenAgain(){
         val r=Rig();r.run();r.run(false);assertTrue(r.records.values.all{!it.enabled&&it.state==TargetState.NOT_APPLIED})
         r.snapshots.replaceAll{_,s->s.copy(identity=s.identity.copy(firstInstallTime=99))}

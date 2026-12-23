@@ -36,6 +36,7 @@ internal fun homeColors(base:ColorScheme, dark:Boolean, home:HomeStyle) = when(h
             onPrimaryContainer=if(dark)Color(0xffffebc2) else Color(0xff372708),
             primary=if(dark)Color(0xffffdf87) else Color(0xff201f25),
             onPrimary=if(dark)Color(0xff281e12) else Color.White)
+        HomeStyle.YARD -> yardColors(base,dark)
         HomeStyle.CLASSIC -> base
         HomeStyle.SEA -> base.copy(surface=if(dark) Color(0xff101824) else Color(0xfffafcfe),
             surfaceContainer=if(dark)Color(0xff1e293c) else Color(0xffedf1f7),
@@ -68,14 +69,14 @@ internal fun homeColors(base:ColorScheme, dark:Boolean, home:HomeStyle) = when(h
     @Composable fun Options(){
             BoxWithConstraints(Modifier.fillMaxWidth()){
                 val korean=LocalContext.current.resources.configuration.locales[0].language=="ko"
-                val perRow=if(korean && maxWidth.value>=244*LocalDensity.current.fontScale)4 else 2
+                val perRow=if(korean && maxWidth.value>=252*LocalDensity.current.fontScale)3 else 2
                 Column(Modifier.selectableGroup(),verticalArrangement=Arrangement.spacedBy(6.dp)){
                     HomeStyle.entries.chunked(perRow).forEach { group ->
                         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),horizontalArrangement=Arrangement.spacedBy(6.dp)){
                             group.forEach { item ->
                                 val active=choice==item.id
                                 val colors=MaterialTheme.colorScheme
-                                Surface(Modifier.weight(if(perRow==4 && item==HomeStyle.STATUS)1.25f else 1f).fillMaxHeight(),
+                                Surface(Modifier.weight(1f).fillMaxHeight(),
                                     color=if(active)colors.primaryContainer else colors.surface,
                                     contentColor=if(active)colors.onPrimaryContainer else colors.onSurface,
                                     border=BorderStroke(if(active)2.dp else 1.dp,if(active)colors.primary else colors.outlineVariant),
@@ -86,6 +87,7 @@ internal fun homeColors(base:ColorScheme, dark:Boolean, home:HomeStyle) = when(h
                                     }
                                 }
                             }
+
                         }
                     }
                 }
@@ -187,41 +189,36 @@ internal fun homeColors(base:ColorScheme, dark:Boolean, home:HomeStyle) = when(h
                     border=BorderStroke(1.dp,palette.outlineVariant), color=palette.surface){
                     val cat=style==HomeStyle.CAT
                     val classic=style==HomeStyle.CLASSIC
-                    val status=style==HomeStyle.STATUS
-                    val stacked=classic||fontScale>=1.25f
                     val sea=style==HomeStyle.SEA
                     val light=if(sea)seaLight(if(registered)HomeScene.HIDDEN else HomeScene.EMPTY,dark,false) else null
-                    val accent=light?.ink?.value ?: if(cat)Color(0xff201f25) else palette.onSurface
+                    val accent=light?.ink?.value ?: if(style==HomeStyle.YARD)yardInk(dark) else if(cat)Color(0xff201f25) else palette.onSurface
                     @Composable fun Actions(){
-                        Column(Modifier.padding(horizontal=if(stacked && registered && (sea || cat)) BlueDotAppearance.PAGE_GUTTER.dp else 16.dp)){
-                            if(stacked && registered && (sea || cat)){
-                                LargeIllustratedActions({PreviewAction("앱 추가",true)},{PreviewAction("앱 복원",false)})
-                            }else if(stacked||!registered){
-                                PreviewAction("앱 추가",true)
-                                if(registered){Spacer(Modifier.height(6.dp));PreviewAction("앱 복원",false)}
-                            }else Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                                if(!status)Box(Modifier.weight(1f)){PreviewAction("앱 복원",false)}
-                                Box(Modifier.weight(1.32f)){PreviewAction("앱 추가",true)}
-                                if(status)Box(Modifier.weight(1f)){PreviewAction("앱 복원",false)}
-                            }
+                        Column(Modifier.padding(horizontal=BlueDotAppearance.PAGE_GUTTER.dp)){
+                            if(registered)LargeIllustratedActions({PreviewAction("앱 추가",true)},{PreviewAction("앱 복원",false)})
+                            else PreviewAction("앱 추가",true)
                         }
                     }
                     Column{
+                        Box(Modifier.fillMaxWidth()) {
                         Row(Modifier.fillMaxWidth().then(if(light!=null)Modifier.seaHeader(light)
+                            else if(style==HomeStyle.YARD)Modifier.then(yardLayer(previous=false,header=true))
                             else Modifier.background(if(cat)catSky(dark) else palette.surface))
                             .heightIn(min=if(sea)68.dp else 0.dp).padding(16.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                            if(cat||sea)IllustratedMark(accent,Modifier.size(22.dp)) else if(!classic)PeekingMark(Modifier.size(24.dp))
+                            if(LocalFestive.current)HolidayMark(Modifier.size(22.dp))
+                            else if(cat||sea||style==HomeStyle.YARD)IllustratedMark(accent,Modifier.size(22.dp)) else if(!classic)PeekingMark(Modifier.size(24.dp))
                             Text("bluedotOFF",style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold,color=accent)
                         }
-                        val summary=if(registered)"등록한 2개 중 2개 숨김 확인" else null
+                        if(LocalFestive.current)HeaderLights(style)
+                        }
+                        val summary=if(registered)"등록 앱 2개 확인 완료" else null
                         if(classic){
-                            Text(homeText(headline),Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.headlineMedium)
+                            Box(Modifier.padding(horizontal=16.dp)){ClassicHeadline(headline,summary,registered)}
                             if(summary!=null)Text(homeText(summary),Modifier.padding(horizontal=16.dp))
                         }else HomeArtwork(style,if(registered)HomeScene.HIDDEN else HomeScene.EMPTY,headline,summary,false,light)
                         Spacer(Modifier.height(12.dp))
-                        if(classic||status)Actions()
                         if(registered){
-                            Surface(Modifier.padding(horizontal=16.dp,vertical=12.dp),shape=RoundedCornerShape(18.dp),color=palette.surfaceContainer){
+                            Surface(Modifier.padding(horizontal=16.dp,vertical=12.dp),shape=RoundedCornerShape(if(cat)28.dp else 20.dp),color=if(style.landscape)palette.surface else palette.surfaceContainer,
+                                border=if(cat)null else BorderStroke(1.dp,palette.outlineVariant.copy(alpha=.68f))){
                                 Column(Modifier.fillMaxWidth().padding(12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                                     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
                                         horizontalArrangement=Arrangement.spacedBy(6.dp)) {
@@ -237,26 +234,18 @@ internal fun homeColors(base:ColorScheme, dark:Boolean, home:HomeStyle) = when(h
                                         }
                                         Text(homeText("편집"),style=MaterialTheme.typography.labelMedium,color=palette.primary)
                                     }
-                                    if(classic || status){
+                                    if(!cat){
                                         listOf("날씨","지도").forEach { label->
                                             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
                                                 Text(homeText(label),Modifier.weight(1f))
                                                 Text(homeText("숨김 확인"),Modifier.weight(1f),color=palette.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
                                             }
                                         }
-                                    }else if(!cat)Row(horizontalArrangement=Arrangement.spacedBy(18.dp)){
-                                        listOf("날씨","지도").forEachIndexed { i,label ->
-                                            Column(Modifier.weight(1f),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)){
-                                                Box(Modifier.size(42.dp).background(if(i==0)palette.secondaryContainer else palette.tertiaryContainer,RoundedCornerShape(12.dp)),
-                                                    contentAlignment=Alignment.Center){Text(homeText(label).let{it.take(it.offsetByCodePoints(0,if(it.isEmpty())0 else 1))},color=if(i==0)palette.onSecondaryContainer else palette.onTertiaryContainer)}
-                                                Text(homeText(label),style=MaterialTheme.typography.bodySmall)
-                                            }
-                                        }
                                     }
                                 }
                             }
                         }
-                        if(!classic&&!status)Actions()
+                        Actions()
                         Spacer(Modifier.height(12.dp))
                         HorizontalDivider()
                         Row(Modifier.fillMaxWidth().padding(vertical=10.dp),horizontalArrangement=Arrangement.SpaceAround){

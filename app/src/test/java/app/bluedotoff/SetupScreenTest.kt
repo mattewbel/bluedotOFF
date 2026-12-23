@@ -388,6 +388,27 @@ class SetupScreenTest {
         assertFalse(runtime.pcStart);assertFalse(BackgroundWatch.enabled(context))
         assertEquals(SetupStage.WIFI_NOT_CONNECTED,SetupFlow.stage(session.facts))
     }
+    @Test fun existingPcCanExploreWirelessWithoutLosingTheWatch(){
+        PcStart.choose(context,true)
+        BackgroundWatch.set(context,true)
+        context.getSharedPreferences("ui-state",0).edit().putBoolean("pcStartWatchOn",true).commit()
+        runtime.wifiConnected=false;runtime.wireless=false;runtime.pcStart=true;runtime.pcHelper=false
+        val views=show("existing-pc")
+        views.filterIsInstance<TextView>().single{it.text=="Wi-Fi로 연결할게요"}.performClick()
+        val a=controller!!.get()
+        assertTrue(shadowOf(a).nextStartedActivity.getBooleanExtra(LocalAdbSetupActivity.WIRELESS_SETUP,false))
+        assertTrue(a.isFinishing)
+        assertTrue(PcStart.chosen(context)&&BackgroundWatch.enabled(context)&&runtime.pcStart)
+    }
+    @Test fun backAfterExplicitWatchEnableKeepsExistingPcAndWatch(){
+        PcStart.choose(context,true)
+        BackgroundWatch.set(context,false)
+        runtime.wifiConnected=false;runtime.wireless=false;runtime.pcStart=true;runtime.pcHelper=false
+        val views=show("existing-pc-off")
+        views.filterIsInstance<TextView>().single{it.text=="백그라운드 감시 켜기"}.performClick()
+        controller!!.get().onBackPressedDispatcher.onBackPressed()
+        assertTrue(PcStart.chosen(context)&&BackgroundWatch.enabled(context)&&runtime.pcStart)
+    }
     /** A PC start chosen before (e.g. after a restart): back leaves setup and keeps the PC way. */
     @Test fun backOnAnEarlierPcStartLeavesSetup(){
         android.provider.Settings.Global.putInt(context.contentResolver,android.provider.Settings.Global.ADB_ENABLED,1)

@@ -5,7 +5,7 @@
 
 **갤럭시에서 믿고 쓰는 앱의 파란 위치 표시만 숨겨요.** 위치 권한과 사용 기록은 그대로 유지돼요.
 
-**[2.0.1 APK 다운로드](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.1/bluedotOFF-2.0.1-release.apk)** · [최신 릴리스](https://github.com/mattewbel/bluedotOFF/releases/latest)<br>
+**[2.0.2 APK 다운로드](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.2/bluedotOFF-2.0.2-release.apk)** · [최신 릴리스](https://github.com/mattewbel/bluedotOFF/releases/latest)<br>
 [처음 설정하기](docs/guide/README.md) · [사용 설명서](docs/manual.ko.md)
 
 Samsung One UI 9 이상 · Android 17 이상 · ARM64 · 루팅 불필요 · 광고 및 추적 없음
@@ -22,13 +22,13 @@ Samsung One UI 9 이상 · Android 17 이상 · ARM64 · 루팅 불필요 · 광
 
 ## 처음 설치한다면
 
-1. 이 페이지 위의 **2.0.1 APK 다운로드**를 눌러 파일을 열고 설치하세요. GitHub 릴리스 페이지에서는 **Assets** 아래 `-release.apk`로 끝나는 파일이에요.
+1. 이 페이지 위의 **2.0.2 APK 다운로드**를 눌러 파일을 열고 설치하세요. GitHub 릴리스 페이지에서는 **Assets** 아래 `-release.apk`로 끝나는 파일이에요.
 2. 보통은 **Wi-Fi로 시작하기**를 누르면 돼요. [그림으로 따라 하기](docs/guide/README.md)에서 개발자 옵션과 페어링 방법을 확인하세요.
 3. **관리 방법**을 고르고 처음에는 **일반 앱**으로 시작하세요. 홈에서 **앱 추가**를 눌러 신뢰하는 앱을 고른 뒤 **선택한 앱 확인**을 눌러요. **정확한 위치**를 허용한 앱만 선택할 수 있어요.
 
 ## 기존 사용자라면
 
-업데이트 후 홈의 **설정 요약 보기** 또는 **설정 → 버전**에서 등록한 앱 수와 자동 재적용·감시 설정을 확인하세요. 다시 연결하는 방법은 아래 표를 참고하세요. [2.0 변경 사항](https://github.com/mattewbel/bluedotOFF/releases/tag/2.0.0)
+업데이트 후 **설정 → 버전**에서 등록한 앱 수와 자동 재적용·감시 설정을 확인하세요. 홈에 업데이트 안내가 보이면 **설정 요약 보기**를 눌러도 돼요. 다시 연결하는 방법은 아래 표를 참고하세요. [2.0.2 변경 사항](https://github.com/mattewbel/bluedotOFF/releases/tag/2.0.2) · [2.0 변경 사항](https://github.com/mattewbel/bluedotOFF/releases/tag/2.0.0)
 
 ## 주요 기능
 
@@ -40,7 +40,7 @@ Samsung One UI 9 이상 · Android 17 이상 · ARM64 · 루팅 불필요 · 광
 
 ## 홈과 위젯
 
-**설정 → 홈 테마**에서 미리 본 다음 **이 테마 적용**을 누르세요. 위젯도 함께 바뀌어요. 아래 화면을 누르면 크게 볼 수 있어요.
+**설정 → 홈 테마**에서 클래식, 상태 중심, 윤슬, 고양이, 장독대를 미리 보고 **이 테마 적용**을 누르세요. 위젯도 함께 바뀌어요. 아래 화면을 누르면 크게 볼 수 있어요.
 
 | 윤슬 | 고양이 |
 |:---:|:---:|
@@ -77,7 +77,7 @@ Galaxy Z Fold8, Galaxy A24 4G, Galaxy S24+, Galaxy S25, Galaxy S25 Ultra, Galaxy
 ## 자주 묻는 질문
 
 **파란 점이 다시 보이면 어떻게 하나요?**<br>
-연결을 확인하고 bluedotOFF를 열어 주세요. **지난번엔 모두 숨겨졌어요**는 마지막으로 확인한 결과예요. **다시 적용할 앱**이 남으면 **재적용**을 누르세요. [감시와 복구 조건](docs/manual.ko.md#백그라운드-감시)
+연결을 확인하고 bluedotOFF를 열어 주세요. **지난번엔 모두 숨겨졌어요**는 이전 결과예요. 홈에 **다시 확인할 앱**이 보이면 먼저 상태를 확인하세요. **다시 적용할 앱** 목록에서 앱을 고르고 확인하면 다시 숨길 수 있어요. [감시와 복구 조건](docs/manual.ko.md#백그라운드-감시)
 
 **원래대로 돌리거나 삭제하려면요?**<br>
 홈의 **앱 복원**에서 일부 또는 전체를 복원할 수 있어요. bluedotOFF를 지우기 전에는 **설정 → 앱 삭제 전 복원**을 실행하고 삭제해도 된다는 안내를 기다리세요.
@@ -106,6 +106,6 @@ GitHub에 올린 내용은 공개돼요. 진단 정보는 선택 사항이에요
 <details>
 <summary>파일 확인과 개발자 문서</summary>
 
-[공식 체크섬](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.1/bluedotOFF-2.0.1-checksums.txt)과 APK의 SHA-256을 비교하세요. [빌드와 테스트](docs/manual.ko.md#개발자용) · [변경 기록](docs/CHANGELOG.md) · [기여 안내](AGENTS.md)
+[공식 체크섬](https://github.com/mattewbel/bluedotOFF/releases/download/2.0.2/bluedotOFF-2.0.2-checksums.txt)과 APK의 SHA-256을 비교하세요. [빌드와 테스트](docs/manual.ko.md#개발자용) · [변경 기록](docs/CHANGELOG.md) · [기여 안내](AGENTS.md)
 
 </details>

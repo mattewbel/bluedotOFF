@@ -39,6 +39,8 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         }
         const val SHIZUKU_INTRO="Shizuku로 연결하면 백그라운드 감시 방법으로만 동작해요. bluedotOFF를 업데이트해도 Shizuku가 켜져 있으면 감시를 다시 시작하고, 휴대폰을 다시 시작하면 Shizuku가 다시 켜진 뒤에 시작해요." }
     private lateinit var session:SetupSession
+    // Scoped to the PC choice on this screen. Do not use a watch marker from an earlier visit to undo it.
+    private var beforePc:Bundle?=null
     private lateinit var box:LinearLayout
     private val colors by lazy { BlueDotAppearance.scheme(this) }
     private var lastKey=""
@@ -65,6 +67,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         intent.putExtra(WIRELESS_SETUP,wirelessSetup)
         // Local Intent changes are lost when Android restores the task in a new process.
         state?.let{intent.putExtra(PC_CHOSEN_HERE,it.getBoolean(PC_CHOSEN_HERE,intent.getBooleanExtra(PC_CHOSEN_HERE,false)))}
+        beforePc=state?.getBundle("beforePc")
         session=SetupSession.acquire(this,wirelessSetup)
         val gutter=dp(if(resources.configuration.screenWidthDp>=760)BlueDotAppearance.WIDE_GUTTER else BlueDotAppearance.PAGE_GUTTER)
         val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(colors.surface.toArgb())}
@@ -114,9 +117,18 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         }
     }
     override fun onStart(){super.onStart();app.bluedotoff.ForegroundState.started()}
-    override fun onStop(){app.bluedotoff.ForegroundState.stopped();super.onStop()}
+    override fun onStop(){
+        app.bluedotoff.ForegroundState.stopped()
+        val app=applicationContext
+        if(!isChangingConfigurations && WirelessWork.setupOwned(app)){
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if(WirelessWork.setupOwned(app))WirelessWork.release(app)
+            },2000L)
+        }
+        super.onStop()
+    }
     override fun onResume(){super.onResume();foreground=true;PairingNotifications.cancelHint(this);if(notificationSettingsOpened){notificationSettingsOpened=false;session.notificationsResult()};if(!permissionDialog){if(batterySettingsOpened){batterySettingsOpened=false;session.batterySettingsReturned()}else session.resume()};render()}
-    override fun onPause(){foreground=false;super.onPause()}
+    override fun onPause(){foreground=false;session.paused();super.onPause()}
     private var introPending=false
     private fun cancelIntro(){if(introPending)finish()}
     private fun acceptIntro(){
@@ -124,7 +136,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         introPending=false
         getSharedPreferences("ui-state",0).edit{putBoolean("welcomed",true)}
     }
-    override fun onSaveInstanceState(state:Bundle){state.putBoolean("introPending",introPending);state.putBoolean("permissionDialog",permissionDialog);state.putBoolean("usbChoicePending",usbChoicePending);state.putBoolean("notificationSettingsOpened",notificationSettingsOpened);state.putBoolean("batterySettingsOpened",batterySettingsOpened);state.putBoolean(AutoBlocker.SETUP_VISIT,securitySettingsOpened);state.putBoolean(WIRELESS_SETUP,intent.getBooleanExtra(WIRELESS_SETUP,false));state.putBoolean(PC_CHOSEN_HERE,intent.getBooleanExtra(PC_CHOSEN_HERE,false));super.onSaveInstanceState(state)}
+    override fun onSaveInstanceState(state:Bundle){state.putBundle("beforePc",beforePc);state.putBoolean("introPending",introPending);state.putBoolean("permissionDialog",permissionDialog);state.putBoolean("usbChoicePending",usbChoicePending);state.putBoolean("notificationSettingsOpened",notificationSettingsOpened);state.putBoolean("batterySettingsOpened",batterySettingsOpened);state.putBoolean(AutoBlocker.SETUP_VISIT,securitySettingsOpened);state.putBoolean(WIRELESS_SETUP,intent.getBooleanExtra(WIRELESS_SETUP,false));state.putBoolean(PC_CHOSEN_HERE,intent.getBooleanExtra(PC_CHOSEN_HERE,false));super.onSaveInstanceState(state)}
     override fun onDestroy(){notificationReminder?.close();code?.text?.clear();session.detach(changed);if(isFinishing&&!isChangingConfigurations)session.close();super.onDestroy()}
     private fun add(view:View){
         box.addView(view,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(BlueDotAppearance.SECTION_GAP)})
@@ -290,7 +302,9 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
             if(session.managementError.isNotBlank())text(session.managementError,14f)
             choice("알아서 관리하기","USB 디버깅","앱을 닫아도 다시 숨겨요. 휴대폰을 다시 켜면 연결을 시도해요."){chooseUsbWatch()}
             text("USB 디버깅을 켜 두면 일부 은행·결제 앱이 안 열릴 수 있어요.",14f)
+            text("보안 위험 자동 차단이 USB 디버깅을 끄면 감시가 멈춰요.",14f)
             choice("앱을 열 때만 관리","무선 디버깅","앱을 열면 다시 숨겨요. 연결할 때 무선 디버깅을 잠시 켜요."){usbChoicePending=false;act(p.action)}
+            text("앱을 나가면 무선 디버깅을 꺼요. 다른 연결도 끊길 수 있어요.",14f)
             choice("직접 관리하기","","내가 직접 적용하고 복원해요. 자동 관리는 켜지 않아요."){
                 usbChoicePending=false
                 if(app.bluedotoff.BackgroundWatch.enabled(this@LocalAdbSetupActivity))app.bluedotoff.BackgroundWatch.set(this@LocalAdbSetupActivity,false)
@@ -429,7 +443,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     private fun stopShizuku(){
         val here=intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false)
         // Already in Shizuku mode (not chosen on this screen): the mode stays until the wireless setup has passed (Codex review).
-        if(!here){startActivity(Intent(this,LocalAdbSetupActivity::class.java).putExtra(WIRELESS_SETUP,true));finish();return}
+        if(!here){openWirelessSetup();return}
         intent.removeExtra(PC_CHOSEN_HERE)
         val ui=getSharedPreferences("ui-state",0)
         val pc=ui.getBoolean("shizukuFromPc",false)
@@ -442,16 +456,33 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         if(pc)session.choosePcStart(true)
         if(intent.getBooleanExtra(SHIZUKU_SWITCH,false))finish()
     }
+    private fun openWirelessSetup(){
+        startActivity(Intent(this,LocalAdbSetupActivity::class.java).putExtra(WIRELESS_SETUP,true))
+        finish()
+    }
     private fun startPc(){
-        intent.removeExtra(WIRELESS_SETUP);intent.putExtra(PC_CHOSEN_HERE,true)
+        // Re-enabling the watch or returning to an existing PC route is not a new choice to undo.
+        intent.removeExtra(WIRELESS_SETUP)
         val ui=getSharedPreferences("ui-state",0)
-        if(!app.bluedotoff.BackgroundWatch.enabled(this)){app.bluedotoff.BackgroundWatch.set(this,true);ui.edit().putBoolean("pcStartWatchOn",true).apply()}
+        val watching=app.bluedotoff.BackgroundWatch.enabled(this)
+        val shizuku=ShizukuStart.chosen(this)
+        if(beforePc==null && (!PcStart.chosen(this)||shizuku)){
+            intent.putExtra(PC_CHOSEN_HERE,true)
+            beforePc=Bundle().apply {
+                putBoolean("shizuku",shizuku)
+                putBoolean("watch",watching)
+                putBoolean("note",ui.getBoolean("pcStartWatchOn",false))
+            }
+        }
+        if(!watching){app.bluedotoff.BackgroundWatch.set(this,true);ui.edit().putBoolean("pcStartWatchOn",true).apply()}
         session.choosePcStart(true)
     }
     private fun returnHome(){
         // Keep the working PC choice until this wireless setup has actually passed its checks.
         if(intent.getBooleanExtra(WIRELESS_SETUP,false)&&!session.facts.pcStart&&session.facts.verified){
-            check(getSharedPreferences("ui-state",0).edit().putBoolean("pcStart",false).putBoolean("shizukuStart",false).remove("pcStartWatchOn").remove("shizukuFromPc").commit())
+            WirelessWork.changeRoute(this,confirmedDirect=true){
+                getSharedPreferences("ui-state",0).edit().putBoolean("pcStart",false).putBoolean("shizukuStart",false).remove("pcStartWatchOn").remove("shizukuFromPc").commit()
+            }
         }
         // A finished visit has nothing left to back out of (1.3.7 review).
         getSharedPreferences("ui-state",0).edit().remove("shizukuFromPc").remove("shizukuWatchWasOff").remove("shizukuNoteWas").apply()
@@ -462,10 +493,20 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     }
     /** Back to Wi-Fi: the watch is turned off again only if "PC로 시작" turned it on. */
     private fun stopPc(){
+        // Keep a working PC configuration until returnHome commits a verified wireless setup.
+        if(!intent.getBooleanExtra(PC_CHOSEN_HERE,false)){openWirelessSetup();return}
+        val prior=beforePc?:Bundle.EMPTY
+        beforePc=null
         intent.removeExtra(PC_CHOSEN_HERE)
-        val ui=getSharedPreferences("ui-state",0)
-        if(ui.getBoolean("pcStartWatchOn",false)){app.bluedotoff.BackgroundWatch.set(this,false);ui.edit().remove("pcStartWatchOn").apply()}
-        session.choosePcStart(false)
+        if(!prior.getBoolean("watch")){
+            val ui=getSharedPreferences("ui-state",0)
+            if(ui.getBoolean("pcStartWatchOn",false))app.bluedotoff.BackgroundWatch.set(this,false)
+            if(!prior.getBoolean("note"))ui.edit().remove("pcStartWatchOn").apply()
+        }
+        if(prior.getBoolean("shizuku")){
+            ShizukuStart.choose(this,true)
+            openWirelessSetup()
+        }else session.choosePcStart(false)
     }
     private fun chooseScope(){
         // Owner choice (2026-10-17): one explicit "이 범위로 시작". Choosing a scope here changes no app, so the
@@ -479,7 +520,7 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
         SetupAction.WIFI_SETTINGS->app.bluedotoff.SettingsEntrypoints.wifi(this)
         SetupAction.WIRELESS_SETTINGS->wirelessSettings()
         SetupAction.NEARBY->{if(session.requiresNearbyPermission){permissionDialog=true;requestPermissions(arrayOf("android.permission.ACCESS_LOCAL_NETWORK"),71)}else session.skipNearby()}
-        SetupAction.AUTOMATIC_MANAGEMENT->{usbChoicePending=false;if(app.bluedotoff.BackgroundWatch.enabled(this))app.bluedotoff.BackgroundWatch.set(this,false);session.enableManagement()}
+        SetupAction.AUTOMATIC_MANAGEMENT->{usbChoicePending=false;session.enableManagement()}
         SetupAction.BATTERY_OPTIMIZATION->{batterySettingsOpened=true;if(!app.bluedotoff.BatteryOptimization.open(this))batterySettingsOpened=false}
         SetupAction.APPLICATION_SCOPE->chooseScope()
         SetupAction.RETRY_PAIRING->session.beginPairing()
@@ -499,20 +540,18 @@ class LocalAdbSetupActivity:androidx.activity.ComponentActivity() {
     }
     private fun backFromSetup(){
         if(permissionDialog)return
-        val stage=SetupFlow.stage(session.facts)
-        if(stage==SetupStage.NOTIFICATION_PERMISSION&&!session.notifications){
-            // Back cancels a choice made here. Only wireless pairing needs the split-screen reminder.
-            when {
-                !session.facts.pcStart->recommendNotifications()
-                session.facts.shizuku && (intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false))->stopShizuku()
-                intent.getBooleanExtra(PC_CHOSEN_HERE,false)->stopPc()
-                else->finish()
-            }
+        val facts=session.facts
+        // Cancel a new route until verification, including developer settings and helper checks.
+        // Back from an established route only closes setup.
+        when {
+            !facts.pcStart && SetupFlow.stage(facts)==SetupStage.NOTIFICATION_PERMISSION && !session.notifications->recommendNotifications()
+            // Advanced options keep READY visible. Back finishes the verified route like Home.
+            SetupFlow.stage(facts)==SetupStage.READY->returnHome()
+            facts.shizuku && intent.getBooleanExtra(SHIZUKU_SWITCH,false)->stopShizuku()
+            facts.pcStart && !facts.verified && intent.getBooleanExtra(PC_CHOSEN_HERE,false)->
+                if(facts.shizuku)stopShizuku() else stopPc()
+            else->finish()
         }
-        // PC chosen on this screen from step 4: back returns to the Wi-Fi step, one of the two is needed anyway (owner 2026-11-01).
-        else if(stage==SetupStage.PC_START&&intent.getBooleanExtra(PC_CHOSEN_HERE,false))stopPc()
-        else if(stage==SetupStage.SHIZUKU_START&&(intent.getBooleanExtra(PC_CHOSEN_HERE,false)||intent.getBooleanExtra(SHIZUKU_SWITCH,false)))stopShizuku()
-        else finish()
     }
     private fun recommendNotifications(){
         if(notificationReminder!=null)return

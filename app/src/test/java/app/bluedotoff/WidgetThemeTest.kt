@@ -109,7 +109,7 @@ class WidgetThemeTest {
         drain()
         val before=StatusWidget.state(app,false)
         val appearance=Appearance(app)
-        for(theme in listOf(HomeStyle.CAT,HomeStyle.SEA,HomeStyle.STATUS,HomeStyle.CLASSIC)){
+        for(theme in listOf(HomeStyle.CAT,HomeStyle.SEA,HomeStyle.YARD,HomeStyle.STATUS,HomeStyle.CLASSIC)){
             appearance.choose(theme)
             drain()
             for((index,id) in ids.withIndex()){
@@ -119,6 +119,7 @@ class WidgetThemeTest {
                 if(theme!=HomeStyle.CLASSIC)assertEquals(when(theme){
                     HomeStyle.CAT->R.drawable.widget_cat
                     HomeStyle.SEA->R.drawable.widget_sea
+                    HomeStyle.YARD->R.drawable.widget_yard
                     else->R.drawable.widget_muted
                 },shadowOf(art.drawable).createdFromResId)
             }
@@ -126,6 +127,24 @@ class WidgetThemeTest {
         }
     }
 
+    @Test fun yardWarningAndResizeReuseTheCorrectArtwork(){
+        saveTheme(HomeStyle.YARD)
+        val root=draw(watching,330,72)
+        fun art(id:Int)=shadowOf(root.findViewById<ImageView>(id).drawable).createdFromResId
+        assertEquals(R.drawable.widget_yard,art(R.id.widget_art))
+        draw(watching.copy(reapply=2),180,56,root)
+        assertTrue(root.shown(R.id.widget_mini))
+        assertEquals(R.drawable.widget_yard_alert,art(R.id.widget_mini))
+        draw(watching.copy(notice="test cleanup"),330,72,root)
+        assertEquals(R.drawable.widget_yard_alert,art(R.id.widget_art))
+        draw(watching.copy(watching=false),330,72,root)
+        assertEquals(R.drawable.widget_yard,art(R.id.widget_art))
+        assertFalse(root.shown(R.id.widget_refresh))
+        saveTheme(HomeStyle.CLASSIC)
+        draw(watching,330,72,root)
+        assertTrue(root.shown(R.id.widget_dot))
+        assertFalse(root.shown(R.id.widget_art))
+    }
     @Test @Config(sdk=[30]) fun compactLabelsRetainTheMeaningAndResetOnResize(){
         for(theme in HomeStyle.entries){
             saveTheme(theme)

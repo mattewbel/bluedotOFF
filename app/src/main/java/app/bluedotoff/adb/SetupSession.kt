@@ -10,7 +10,7 @@ import java.util.concurrent.Executors
 /** Bounded process-local session. A short pairing-only service keeps callbacks alive in Settings. */
 class SetupSession internal constructor(private val context:Context,private val runtime:SetupRuntime=AndroidSetupRuntime(context),private val worker:java.util.concurrent.ExecutorService=Executors.newSingleThreadExecutor()) {
     companion object {
-        private var active:SetupSession?=null
+        @Volatile private var active:SetupSession?=null
         fun acquire(context:Context,wirelessSetup:Boolean=false):SetupSession {
             if(wirelessSetup&&active?.runtime?.pcStart==true)active?.close()
             return active?:SetupSession(context.applicationContext,AndroidSetupRuntime(context.applicationContext,wirelessSetup)).also{active=it}
@@ -25,12 +25,20 @@ class SetupSession internal constructor(private val context:Context,private val 
     private var wifiObserver:AutoCloseable?=null
     private var lastWifi:Boolean?=null
     private var deadline=0L
-    private var token=0L
+    private var token=-1L
     private var endpoint:LocalAdbDiscovery.Endpoint?=null
     private var connecting=false
     private var verifying=false
     private var pairing=false
     private var forcePairing=false
+    // A delayed Home cleanup may arrive while Android Settings owns the screen.
+    @Volatile internal var usingPairingRadio=false
+        private set
+    private fun releasePairingRadio(){
+        usingPairingRadio=false
+        if(WirelessWork.setupOwned(context) && !app.bluedotoff.ForegroundState.active)
+            WirelessWork.release(context.applicationContext)
+    }
     private var verified=false
     private var verifiedPort:Int?=null
     private var finalizing=false
@@ -42,7 +50,9 @@ class SetupSession internal constructor(private val context:Context,private val 
     private var lastWireless=false
     private var lastHelper:Boolean?=null
     @Volatile private var closed=false
-    private var operationEpoch=0L
+    @Volatile private var operationEpoch=0L
+    private var finalWaitUntil=0L
+    private val retryFinal=Runnable { if(!closed&&finalWaitUntil!=0L)refresh() }
     private var manual=false
     private var notices=PairNotice.NONE
     private var notifiedToken=-1L
@@ -65,21 +75,55 @@ class SetupSession internal constructor(private val context:Context,private val 
     val needsPort get()=discovery?.candidates(LocalAdbDiscovery.PAIR)?.size!=1
     val inputError get()=invalidCode
     // PC start waits for a command on the PC without a deadline; the tick is what notices the helper arriving.
-    private val tick=object:Runnable {override fun run(){if(closed)return;if(SystemClock.elapsedRealtime()>=deadline){if(runtime.pcStart)deadline=SystemClock.elapsedRealtime()+300000 else{expire();return}};refresh();main.postDelayed(this,500)}}
+    private val tick=object:Runnable {
+        override fun run(){
+            if(closed||error==SetupStage.SESSION_EXPIRED)return
+            if(SystemClock.elapsedRealtime()>=deadline){
+                if(runtime.pcStart)deadline=SystemClock.elapsedRealtime()+300000 else{expire();return}
+            }
+            val prior=discovery
+            refresh()
+            // observe() already armed the successor when the network changed inside this tick.
+            if(!closed&&prior===discovery&&(discovery!=null||runtime.pcStart))main.postDelayed(this,500)
+        }
+    }
     fun attach(callback:()->Unit){listener=callback;if(discovery==null&&error!=SetupStage.SESSION_EXPIRED&&!closed)observe();refresh()}
     fun detach(callback:()->Unit){if(listener===callback)listener=null}
-    fun resume(){if(closed||managing||finalizing)return;runtime.foregroundUse();if(verified)attempts=0;verified=false;verifiedPort=null;if(discovery==null&&error!=SetupStage.SESSION_EXPIRED)observe();refresh()}
-    private fun observe(){
-        app.bluedotoff.StartupScanHandoff.cache.invalidate()
+    fun paused(){runtime.paused()}
+    fun resume(){
+        if(closed||managing||finalizing)return
+        if(error==SetupStage.SESSION_EXPIRED){refresh();return}
+        runtime.foregroundUse()
+        verified=false;verifiedPort=null
+        if(discovery==null)observe()
+        refresh()
+    }
+    private fun stopFinalWait(){
+        if(finalWaitUntil!=0L){main.removeCallbacks(retryFinal);finalWaitUntil=0L}
+    }
+    /** Invalidate both halves of an attempt together: old work cannot publish, and no
+     * screen waits for the callback we just invalidated. Keep explicit preferences. */
+    private fun abandonAttempt(){
         operationEpoch++
-        // Work of the old epoch can no longer report back: clear its in-flight marks so a new check can start (Codex R1).
-        connecting=false;verifying=false;finalizing=false;scanProgress=null
+        stopFinalWait()
+        app.bluedotoff.StartupScanHandoff.cache.invalidate()
+        if(token!=-1L||notices!=PairNotice.NONE||held!=null||invalidCode)cancelInput()
+        if(pairing)runtime.cancelPairing()
+        pairing=false;connecting=false;verifying=false;finalizing=false;managing=false
+        scanProgress=null;verified=false;verifiedPort=null
+    }
+    private fun observe(){
+        abandonAttempt()
+        // This discovery is already for the current network. A resume before
+        // the Wi-Fi callback must not close it and create a second one.
+        lastWifi=null
         PairingNotifications.prepare(context)
         if(wifiObserver==null)wifiObserver=runtime.observeWifi{main.post{if(!closed)refresh()}}
         deadline=SystemClock.elapsedRealtime()+300000
         discovery?.close()
-        val observedEpoch=operationEpoch
-        discovery=runtime.discover{main.post{if(!closed&&operationEpoch==observedEpoch&&discovery!=null)refresh()}}
+        lateinit var source:SetupDiscoveryAccess
+        source=runtime.discover{main.post{if(!closed&&discovery===source)refresh()}}
+        discovery=source
         main.removeCallbacks(tick);main.postDelayed(tick,500)
     }
     fun permissionsChanged(){error=null;verified=false;attempts=0;observe();refresh()}
@@ -115,17 +159,23 @@ class SetupSession internal constructor(private val context:Context,private val 
         if(closed||managing||!verified||SetupFlow.stage(facts)!=SetupStage.AUTOMATIC_MANAGEMENT)return
         val failure="자동 관리를 켜지 못했어요. 직접 연결하는 방식은 계속 쓸 수 있어요."
         if(runtime.busy){managementError=failure;refresh();return}
-        managing=true;managementError="";refresh()
         val epoch=operationEpoch
+        managing=true;managementError="";refresh()
+        if(closed||epoch!=operationEpoch)return
         worker.execute{
             if(closed||epoch!=operationEpoch||!verified)return@execute
             try {
-                runtime.enableManagement(port)
+                runtime.enableManagement(port){!closed&&epoch==operationEpoch&&(!requestWatch||WatchClient.usbEnabled(context))}
                 main.post {
                     if(!closed && operationEpoch==epoch) {
                         // Never arm a new watch on a queued, failed or superseded setup.
-                        if(requestWatch && managing && verified && WatchClient.usbEnabled(context))
-                            app.bluedotoff.BackgroundWatch.set(context,true)
+                        if(managing && verified){
+                            // Apply either choice only after its permission check succeeded.
+                            if(requestWatch && WatchClient.usbEnabled(context))
+                                app.bluedotoff.BackgroundWatch.set(context,true)
+                            else if(!requestWatch && app.bluedotoff.BackgroundWatch.enabled(context))
+                                app.bluedotoff.BackgroundWatch.set(context,false)
+                        }
                         managing=false
                         refresh()
                     }
@@ -134,9 +184,16 @@ class SetupSession internal constructor(private val context:Context,private val 
             catch(_:Exception){main.post{if(!closed&&operationEpoch==epoch){managing=false;managementError=failure;refresh()}}}
         }
     }
-    fun skipNearby(){nearbyAsked();permissionsChanged();manual=true;refresh()}
+    fun skipNearby(){
+        if(closed)return
+        manual=true
+        settingsHandoff=false
+        nearbyAsked()
+        permissionsChanged()
+    }
     fun beginPairing(){
-        error=null;forcePairing=true;verified=false;attempts=0;invalidCode=false;cancelInput();observe();refresh()
+        if(closed)return
+        error=null;forcePairing=true;attempts=0;observe();refresh()
     }
     fun openManual(){manual=true;refresh()}
     /** Leave manual split-screen entry only when notifications and any required local-network permission are available.
@@ -148,10 +205,29 @@ class SetupSession internal constructor(private val context:Context,private val 
         return !manualInput
     }
     /** "Wi-Fi가 없나요?" -> "PC로 시작" (and back). The wireless pairing state is left as it is. */
-    fun choosePcStart(on:Boolean){if(closed)return;runtime.choosePcStart(on);error=null;verified=false;verifiedPort=null;attempts=0;cancelInput();refresh()}
-    fun chooseShizuku(on:Boolean){if(closed)return;runtime.chooseShizuku(on);error=null;verified=false;verifiedPort=null;attempts=0;cancelInput();refresh()}
-    fun chooseConnection(){error=null;verified=false;attempts=0;discovery?.choose(LocalAdbDiscovery.CONNECT);refresh()}
-    fun retryConnection(){error=null;verified=false;attempts=0;if(discovery==null)observe();refresh()}
+    fun choosePcStart(on:Boolean){if(!closed){runtime.choosePcStart(on);modeChanged()}}
+    fun chooseShizuku(on:Boolean){if(!closed){runtime.chooseShizuku(on);modeChanged()}}
+    private fun modeChanged(){
+        error=null;attempts=0
+        if(discovery==null)observe()else abandonAttempt()
+        refresh()
+    }
+    fun chooseConnection(){
+        if(closed||pairing||connecting||verifying||managing||finalizing||runtime.pcStart||error==SetupStage.SESSION_EXPIRED)return
+        error=null;verified=false;verifiedPort=null;attempts=0
+        if(discovery==null)observe()
+        discovery?.choose(LocalAdbDiscovery.CONNECT)
+        refresh()
+    }
+    private fun retryRadio():Boolean = !closed && listener!=null && runtime.mayResumeManagedCheck &&
+        !pairingNeeded && !runtime.pcStart && !runtime.busy && !runtime.wireless &&
+        runtime.wifiConnected && runtime.developer && runtime.resumeManagedCheck()
+    fun retryConnection(){
+        if(closed||pairing||connecting||verifying||managing||finalizing)return
+        error=null;verified=false;verifiedPort=null;attempts=0
+        if(retryRadio()||discovery==null)observe()
+        refresh()
+    }
     fun debugReadOnly(interrupt:Boolean){
         check(app.bluedotoff.BuildConfig.DEBUG)
         if(discovery==null)observe()
@@ -170,28 +246,48 @@ class SetupSession internal constructor(private val context:Context,private val 
     }
     private fun cancelInput(){held?.close();held=null;lease.cancel();token=-1;endpoint=null;invalidCode=false;PairingNotifications.cancel(context);notices=PairNotice.NONE;notifiedToken=-1}
     internal fun pairingLifetimeExpired(){if(!closed)expire()}
-    private fun expire(){app.bluedotoff.StartupScanHandoff.cache.invalidate();runtime.keepPairingAlive(false);wifiObserver?.close();wifiObserver=null;operationEpoch++;cancelInput();runtime.cancelPairing();discovery?.close();discovery=null;pairing=false;connecting=false;verifying=false;verified=false;error=SetupStage.SESSION_EXPIRED;refresh()}
-    fun close(keepScan:Boolean=false){if(closed)return;if(!keepScan)app.bluedotoff.StartupScanHandoff.cache.invalidate();runtime.keepPairingAlive(false);wifiObserver?.close();wifiObserver=null;closed=true;operationEpoch++;cancelInput();runtime.cancelPairing();main.removeCallbacksAndMessages(null);discovery?.close();discovery=null;listener=null;worker.shutdown();if(active===this)active=null}
+    private fun expire(){
+        if(closed||error==SetupStage.SESSION_EXPIRED)return
+        main.removeCallbacks(tick)
+        runtime.keepPairingAlive(false);wifiObserver?.close();wifiObserver=null
+        abandonAttempt()
+        discovery?.close();discovery=null
+        error=SetupStage.SESSION_EXPIRED
+        releasePairingRadio()
+        refresh()
+    }
+    fun close(keepScan:Boolean=false){if(closed)return;if(!keepScan)app.bluedotoff.StartupScanHandoff.cache.invalidate();runtime.keepPairingAlive(false);wifiObserver?.close();wifiObserver=null;closed=true;operationEpoch++;cancelInput();runtime.cancelPairing();main.removeCallbacksAndMessages(null);discovery?.close();discovery=null;listener=null;worker.shutdown();if(active===this)active=null;releasePairingRadio()}
     fun refresh(){
         if(closed)return
         val wifi=runtime.wifiConnected
         val pc=runtime.pcStart
         val helper=pc&&runtime.pcHelper
-        // PC start does not use Wi-Fi: a Wi-Fi change must not restart discovery and drop the running helper check (Codex R1).
-        if(lastWifi!=wifi){val prior=lastWifi;lastWifi=wifi;if(!pc&&prior==false&&wifi&&discovery!=null)observe()}
-        // A newly started helper (the command run again) gets fresh attempts, without an old failure (Codex R4).
-        if(lastHelper!=helper){val prior=lastHelper;lastHelper=helper;if(helper&&prior==false){error=null;attempts=0}}
         val dev=runtime.developer
         val wireless=runtime.wireless
         val paired=runtime.paired
-        if(lastWireless!=wireless){lastWireless=wireless;if(!pc&&!finalizing&&(!runtime.intentionalExit||wireless)){verified=false;verifiedPort=null;attempts=0;error=null;if(!wireless){app.bluedotoff.StartupScanHandoff.cache.invalidate();settingsHandoff=false;operationEpoch++;cancelInput();runtime.cancelPairing();pairing=false;connecting=false;verifying=false}}}
-        // PC start depends on the helper only; Wi-Fi and wireless debugging do not matter there.
-        if(if(pc)!dev||!helper else !dev||!wifi||(!wireless&&!runtime.intentionalExit)){app.bluedotoff.StartupScanHandoff.cache.invalidate();verified=false;verifiedPort=null;managing=false;cancelInput()}
+        val wifiReturned=lastWifi==false&&wifi
+        val helperReturned=lastHelper==false&&helper
+        val radioLost=lastWireless&&!wireless&&!runtime.intentionalExit
+        lastHelper=helper;lastWireless=wireless
+        if(pc&&helperReturned){error=null;attempts=0}
+        val lost=!dev||if(pc)!helper else !wifi||radioLost
+        if(lost&&(pairing||connecting||verifying||verified||managing||finalizing||token!=-1L||settingsHandoff)){
+            settingsHandoff=false
+            abandonAttempt()
+        }
+        // A completed check closes discovery and stops the tick. Recover it only on
+        // a real return, never for the PC/helper route or an expired pairing request.
+        if(!pc&&dev&&wifi&&error!=SetupStage.SESSION_EXPIRED&&!finalizing&&!managing&&
+            (wifiReturned||discovery==null&&!verified&&wireless&&error==null)){
+            observe()
+        }
+        lastWifi=wifi
         // A late, resolved own-device endpoint resolves discovery failure only.
         // Authentication failure still requires the user's bounded retry action.
         if(error==SetupStage.DISCOVERY_RECOVERY&&paired&&!forcePairing&&attempts<2&&
             discovery?.candidates(LocalAdbDiscovery.CONNECT,prefs.getString("pairedGuid",null))?.size==1)error=null
-        val eligible=dev&&runtime.wifiConnected&&wireless&&(!paired||forcePairing)&&!pairing&&!connecting&&!verifying&&error==null
+        val eligible=!pc&&dev&&wifi&&wireless&&(!paired||forcePairing)&&!pairing&&!connecting&&!verifying&&error==null
+        usingPairingRadio=eligible || pairing && !pc && dev && wifi && wireless && error==null
         val found=if(eligible)discovery?.candidates(LocalAdbDiscovery.PAIR)?.singleOrNull() else null
         // The code prompt (and its lease) starts with wireless debugging, before the pairing port is announced (owner
         // 2026-10-21); finding the port keeps it, losing the port (code dialog closed) replaces it.
@@ -202,36 +298,57 @@ class SetupSession internal constructor(private val context:Context,private val 
         }
         facts=SetupFacts(
             welcomed=ui.getBoolean("welcomed",false),notificationResolved=!notificationRequestPending&&(notifications||prefs.getBoolean("notificationAsked",false)||ui.getBoolean("notificationExplained",false)),
-            developer=dev,wireless=wireless,supported=runtime.supported,wifiConnected=runtime.wifiConnected,
+            developer=dev,wireless=wireless,supported=runtime.supported,wifiConnected=wifi,
             paired=paired,nearbyResolved=broad||prefs.getBoolean("nearbyAsked",false),sessionStarted=discovery!=null,
-            pairAdvertisement=found!=null,pairing=pairing,connecting=connecting,verifying=verifying,verified=verified,forcePairing=forcePairing,error=error,completedOffline=runtime.intentionalExit&&!wireless,
+            pairAdvertisement=found!=null,pairing=pairing,connecting=connecting,verifying=verifying,verified=verified,forcePairing=forcePairing,error=error,completedOffline=runtime.intentionalExit&&!wireless&&(verified||runtime.mayResumeManagedCheck),
             managementChoiceResolved=runtime.managementChoiceResolved,managing=managing,applicationScopeResolved=app.bluedotoff.ScopePreferences(context).resolved,finalCheckResolved=runtime.finalCheckResolved,
             autoBlocked=runtime.autoBlocked,batteryChoiceRequired=runtime.batteryChoiceRequired,batteryChoiceResolved=runtime.batteryChoiceResolved,
             pcStart=pc,pcHelper=helper,shizukuOffer=!pc&&!paired&&runtime.shizukuOffer,shizuku=pc&&runtime.shizuku
         )
         val stage=SetupFlow.stage(facts)
-        if(!dev||!wifi||!pairingNeeded||error!=null)settingsHandoff=false
+        if(!dev||!wifi||pc||paired&&!forcePairing||error!=null)settingsHandoff=false
+        if(pairingNeeded && runtime.localNetworkPermissionRequired && nearbyRequested && !broad)manual=true
         val pairingLifetime=notifications&&!manual&&(settingsHandoff||stage in setOf(SetupStage.GUIDE_PAIRING_CODE_PAGE,SetupStage.WAIT_FOR_PAIRING_ADVERTISEMENT,SetupStage.PAIRING_NOTIFICATION_READY,SetupStage.PAIRING))
         if(!runtime.keepPairingAlive(pairingLifetime)&&pairingLifetime)manual=true
-        val desired=PairNoticePolicy.desired(stage,notifications)
+        if(manualInput){held?.close();held=null;settingsHandoff=false}
+        val desired=PairNoticePolicy.desired(stage,!manualInput && !runtime.waitingForVisibility)
         if(desired!=notices||(desired==PairNotice.CODE&&notifiedToken!=token)){
             when(desired){PairNotice.NONE->PairingNotifications.cancel(context);PairNotice.CODE->PairingNotifications.code(context,token,sessionId,invalidCode)}
             notices=desired;notifiedToken=token
         }
         listener?.invoke()
         if(stage==SetupStage.PAIRING_NOTIFICATION_READY&&held!=null){val reply=held!!;held=null;pair(reply,token,null)}
-        if(stage==SetupStage.FINAL_CHECK&&!finalizing&&!runtime.busy)finishSetup()
+        if(stage!=SetupStage.FINAL_CHECK)stopFinalWait()
+        else if(!finalizing)startFinalWhenIdle()
         // PC start: the same checks as the wireless path, through the attached helper (WirelessWork uses it; no port).
-        if(pc&&helper&&stage==SetupStage.VERIFYING&&!connecting&&!verifying&&!verified&&!runtime.busy&&attempts<2)connect(0)
+        if(pc&&helper&&stage==SetupStage.VERIFYING&&!connecting&&!verifying&&!verified&&!runtime.busy){
+            if(attempts<2)connect(0) else{error=SetupStage.CONNECTION_RECOVERY;refresh()}
+        }
         if(stage==SetupStage.CONNECTING&&!connecting&&!verifying&&!runtime.busy){
             val candidates=discovery?.candidates(LocalAdbDiscovery.CONNECT,prefs.getString("pairedGuid",null)).orEmpty()
-            if(candidates.size==1&&attempts<2)connect(candidates.single().port)
-            else if(candidates.isEmpty()&&deadline-SystemClock.elapsedRealtime()<285000){error=SetupStage.DISCOVERY_RECOVERY;refresh()}
+            when{
+                attempts>=2->{error=SetupStage.CONNECTION_RECOVERY;refresh()}
+                candidates.size==1->connect(candidates.single().port)
+                deadline-SystemClock.elapsedRealtime()<285000->{error=SetupStage.DISCOVERY_RECOVERY;refresh()}
+            }
         }
+    }
+    /** After wireless verification the discovery tick is intentionally gone. Only
+     * this final check can wait for another operation, with one bounded callback. */
+    private fun startFinalWhenIdle(){
+        if(!runtime.busy&&verifiedPort!=null){stopFinalWait();finishSetup();return}
+        val now=SystemClock.elapsedRealtime()
+        if(finalWaitUntil==0L)finalWaitUntil=now+10000
+        if(verifiedPort==null||now>=finalWaitUntil){
+            stopFinalWait();verified=false;verifiedPort=null;error=SetupStage.CONNECTION_RECOVERY
+            refresh();return
+        }
+        if(!main.hasCallbacks(retryFinal))main.postDelayed(retryFinal,500)
     }
     fun submit(input:CharSequence,generation:Long?=null,manualPort:Int?=null){
         refresh()
-        if(closed||pairing||connecting||verifying||generation!=null&&(generation!=token||!lease.current(generation)))return
+        if(closed||pairing||connecting||verifying||discovery==null||error!=null||!facts.wifiConnected||facts.pcStart||
+            !pairingNeeded||generation!=null&&(manualInput||generation!=token||!lease.current(generation)))return
         val trimmed=input.trim()
         val reply=LocalAdbPolicy.reply(trimmed)
         if(reply==null){invalidCode=true;listener?.invoke();if(notices==PairNotice.CODE)PairingNotifications.code(context,token,sessionId,true);return}
@@ -249,6 +366,7 @@ class SetupSession internal constructor(private val context:Context,private val 
         pairing=true;error=null;invalidCode=false;verified=false;PairingNotifications.cancel(context);notices=PairNotice.NONE;refresh()
         worker.execute{
             try{
+                if(closed||!lease.current(expected))return@execute
                 runtime.pair(selected,reply.code){!closed&&lease.current(expected)}
                 main.post{if(!closed&&lease.current(expected)){pairing=false;cancelInput();forcePairing=false;error=null;attempts=0;observe();refresh()}}
             }catch(_:Exception){reply.close();main.post{if(!closed&&lease.current(expected)){pairing=false;cancelInput();error=SetupStage.PAIRING_RETRY;refresh()}}}
@@ -261,6 +379,7 @@ class SetupSession internal constructor(private val context:Context,private val 
         val epoch=operationEpoch
         worker.execute{
             try{
+                if(closed||operationEpoch!=epoch)return@execute
                 runtime.verifyScanProgress(port,{}, {!closed&&operationEpoch==epoch}){progress->
                     main.post{if(!closed&&operationEpoch==epoch){scanProgress=progress;listener?.invoke()}}
                 }
@@ -270,10 +389,12 @@ class SetupSession internal constructor(private val context:Context,private val 
     }
     private fun connect(port:Int){
         app.bluedotoff.StartupScanHandoff.cache.invalidate()
-        attempts++;connecting=true;verified=false;scanProgress=null;refresh()
         val epoch=operationEpoch
+        attempts++;connecting=true;verified=false;scanProgress=null;refresh()
+        if(closed||operationEpoch!=epoch)return
         worker.execute{
             try{
+                if(closed||operationEpoch!=epoch)return@execute
                 var reportedPercent=-1
                 val initialOnly=!runtime.finalCheckResolved
                 val started:()->Unit={
@@ -289,9 +410,21 @@ class SetupSession internal constructor(private val context:Context,private val 
                         main.post{if(!closed&&operationEpoch==epoch&&verifying){scanProgress=progress;listener?.invoke()}}
                     }
                 }
-                main.post{if(!closed&&operationEpoch==epoch){connecting=false;verifying=false;verified=true;verifiedPort=port;error=null;settingsHandoff=false;runtime.keepPairingAlive(false);if(!runtime.pcStart)main.removeCallbacks(tick);PairingNotifications.cancel(context);notices=PairNotice.NONE;facts=facts.copy(connecting=false,verifying=false,verified=true,wireless=runtime.wireless,completedOffline=runtime.intentionalExit&&!runtime.wireless,managementChoiceResolved=runtime.managementChoiceResolved);discovery?.close();discovery=null;refresh()}}
+                main.post{if(!closed&&operationEpoch==epoch){
+                    connecting=false;verifying=false;verified=true;verifiedPort=port;attempts=0
+                    error=null;settingsHandoff=false
+                    if(!runtime.pcStart)main.removeCallbacks(tick)
+                    discovery?.close();discovery=null
+                    refresh()
+                }}
             }catch(e:Exception){android.util.Log.w("bluedotOFF","setup check failed: ${e.javaClass.simpleName} ${e.message}");main.post{if(!closed&&operationEpoch==epoch){connecting=false;verifying=false;verified=false;error=if(e is HelperOperationRejectedException&&e.reason in setOf("COMPATIBILITY_FAILED","SHELL_IDENTITY_INVALID"))SetupStage.UNSUPPORTED else if(attempts>=2)SetupStage.CONNECTION_RECOVERY else null
-                if(error==null)main.postDelayed({if(!closed)refresh()},1000)else refresh()}}}
+                if(error==null)main.postDelayed({
+                    if(!closed && operationEpoch==epoch && !connecting && !verifying && !verified && error==null){
+                        // Retry only a confirmed, app-owned OFF. Never reuse an old discovery endpoint.
+                        if(attempts==1 && retryRadio())observe()
+                        refresh()
+                    }
+                },1000)else refresh()}}}
         }
     }
 }

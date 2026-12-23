@@ -195,12 +195,14 @@ object StatusWidget {
             HomeStyle.STATUS->R.drawable.widget_status_background
             HomeStyle.SEA->R.drawable.widget_sea_background
             HomeStyle.CAT->R.drawable.widget_cat_background
+            HomeStyle.YARD->R.drawable.widget_yard_background
         }
         val warning=cleanup || attention || (!s.watching && s.unconfirmed)
         val art=when(theme){
             HomeStyle.CLASSIC->null
             HomeStyle.SEA->if(warning)R.drawable.widget_sea_alert else R.drawable.widget_sea
             HomeStyle.CAT->if(warning)R.drawable.widget_cat_alert else R.drawable.widget_cat
+            HomeStyle.YARD->if(warning)R.drawable.widget_yard_alert else R.drawable.widget_yard
             HomeStyle.STATUS->when{
                 warning->R.drawable.widget_alert
                 !live->R.drawable.widget_muted

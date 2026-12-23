@@ -26,7 +26,8 @@ for variant,suffix,expected in [('localDebug','','3b3b208f92d3d437acf30c333d9a7b
     assert label=='bluedotOFF',f'Unexpected app label in {kind}'
     launchers=[e for e in application if e.tag in ('activity','activity-alias')
         and any(c.get(android+'name')=='android.intent.category.LAUNCHER' for c in e.iter('category'))]
-    expected_aliases={'app.bluedotoff.RegularLauncher':('true','@mipmap/ic_launcher'), 'app.bluedotoff.ChristmasLauncher':('false','@mipmap/ic_launcher_christmas')}
+    # Both legacy shortcuts must keep the permanent icon. Holiday artwork is in-app only.
+    expected_aliases={'app.bluedotoff.RegularLauncher':('true','@mipmap/ic_launcher'), 'app.bluedotoff.ChristmasLauncher':('false','@mipmap/ic_launcher')}
     assert len(launchers)==2 and {e.get(android+'name') for e in launchers}==set(expected_aliases)
     for e in launchers:
         assert e.tag=='activity-alias' and e.get(android+'targetActivity')=='app.bluedotoff.MainActivity'

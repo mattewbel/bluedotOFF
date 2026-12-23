@@ -17,7 +17,11 @@ class WirelessControls(private val context:Context) {
     /** An original expiry is saved and not yet put back. */
     val expiryPending get()=prefs.contains("timeoutBefore")
     val wireless get()=Settings.Global.getInt(context.contentResolver,"adb_wifi_enabled",0)==1
-    fun setConsent(enabled:Boolean){if(!enabled)restorePairingExpiry();check(prefs.edit().putBoolean("enabled",enabled).commit());if(!enabled)app.bluedotoff.WatchRecoveryJob.cancel(context)}
+    fun setConsent(enabled:Boolean){
+        if(!enabled)restorePairingExpiry()
+        WirelessWork.changeConsent(context,enabled)
+        if(!enabled)app.bluedotoff.WatchRecoveryJob.cancel(context)
+    }
     /** Android forgets a wireless pairing 7 days after it was made, even while it is used every day (AdbDebuggingManager
      *  keeps the pairing time as its last connection; Fold7 2026-10-29: the watch could not start again after an update).
      *  With automatic management the app turns that expiry off. It applies to every authorised computer too; owner decision
@@ -63,8 +67,15 @@ class WirelessControls(private val context:Context) {
     fun disableWirelessDebugging():Boolean {
         check(consent&&granted)
         val before=wireless
-        val result=runCatching{Settings.Global.putInt(context.contentResolver,"adb_wifi_enabled",0)&&!wireless}.getOrDefault(false)
-        audit("wireless_off","adb_wifi_enabled",before,wireless,result);return result
+        val written=runCatching{Settings.Global.putInt(context.contentResolver,"adb_wifi_enabled",0)}.getOrDefault(false)
+        val after=WatchClient.wirelessDebuggingState(context)
+        val result=written&&after==WatchClient.UsbState.OFF
+        audit("wireless_off","adb_wifi_enabled",before,when(after){
+            WatchClient.UsbState.ON->true
+            WatchClient.UsbState.OFF->false
+            WatchClient.UsbState.UNKNOWN->null
+        },result)
+        return result
     }
     /** Before uninstalling, once every app is back (owner 2026-11-01): wireless and USB debugging both off. USB goes last,
      *  as it ends every ADB connection. Needs the app's settings permission; without it the user turns them off. */

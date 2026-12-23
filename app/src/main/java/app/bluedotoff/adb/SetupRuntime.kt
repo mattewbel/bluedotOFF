@@ -23,12 +23,17 @@ internal interface SetupRuntime {
     val managementChoiceResolved:Boolean get()=true
     fun skipManagement() {}
     fun enableManagement(port:Int):Unit=throw UnsupportedOperationException()
+    fun enableManagement(port:Int,current:()->Boolean){if(current())enableManagement(port)}
     val batteryChoiceRequired:Boolean get()=false
     val batteryChoiceResolved:Boolean get()=true
     fun skipBatteryChoice() {}
     val wifiConnected:Boolean get()=true
     val autoBlocked:Boolean get()=false
     fun foregroundUse() {}
+    fun paused() {}
+    val mayResumeManagedCheck:Boolean get()=false
+    fun resumeManagedCheck():Boolean=false
+    val waitingForVisibility:Boolean get()=false
     fun keepPairingAlive(required:Boolean):Boolean=true
     val intentionalExit:Boolean get()=false
     fun observeWifi(changed:()->Unit):AutoCloseable?=null
@@ -58,11 +63,28 @@ internal interface SetupRuntime {
     fun chooseShizuku(on:Boolean) {}
 }
 internal class AndroidSetupRuntime(private val context:Context,private var wirelessSetup:Boolean=false):SetupRuntime {
+    // attach() runs before the first onStart. A request not yet attempted is not a refusal.
+    private var resumedOnce=false
+    override val waitingForVisibility get()=!resumedOnce&&!app.bluedotoff.ForegroundState.active&&!PairingLifetimeService.isRequested
     override fun keepPairingAlive(required:Boolean):Boolean {
+        if(required&&waitingForVisibility)return true
         if(required)return if(app.bluedotoff.ForegroundState.active)PairingLifetimeService.ensure(context) else PairingLifetimeService.isRequested
         PairingLifetimeService.stop(context);return true
     }
     @Volatile private var ending=false
+    @Volatile private var retryTicket:Any?=null
+    private var visible=false
+    override fun paused(){visible=false;retryTicket=null}
+    override val mayResumeManagedCheck get()=visible && retryTicket!=null && ending && !pcStart &&
+        !PcStart.chosen(context) && !ShizukuStart.chosen(context) && !wireless
+    override fun resumeManagedCheck():Boolean{
+        val ticket=retryTicket?:return false
+        if(!mayResumeManagedCheck || busy || !developer || !wifiConnected || !paired)return false
+        retryTicket=null
+        if(!WirelessWork.setupForeground(context,ticket))return false
+        ending=false
+        return true
+    }
     private val ui get()=context.getSharedPreferences("ui-state",0)
     override fun initializeOnboarding(){
         // Existing paired users have completed the old flow; fresh sessions record
@@ -79,8 +101,9 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
     override fun completeFinalCheck(){check(ui.edit().putBoolean("finalCheckResolved",true).commit())}
     override fun verifyConnection(port:Int,started:()->Unit,current:()->Boolean){
         if(!current())throw java.util.concurrent.CancellationException()
+        retryTicket=null
         // A switch back from PC start or Shizuku proves the wireless connection itself, not the running helper (Codex review).
-        WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=wirelessSetup,standalone=!pcStart){backend->
+        WirelessWork.run(context,true,port,beforeDisable={ending=true},onDisabled={if(current())retryTicket=it},forceWireless=wirelessSetup,standalone=!pcStart){backend->
             started();backend.verify();JournalStore(context).entries()
             if(!current())throw java.util.concurrent.CancellationException()
         }
@@ -102,22 +125,23 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
         }
         finishManagement(false)
     }
-    override fun enableManagement(port:Int){
-        check(app.bluedotoff.ForegroundState.active&&developer&&wifiConnected&&paired&&wireless&&!busy)
+    override fun enableManagement(port:Int)=enableManagement(port){true}
+    override fun enableManagement(port:Int,current:()->Boolean){
+        check(current()&&app.bluedotoff.ForegroundState.active&&developer&&wifiConnected&&paired&&wireless&&!busy)
         val controls=WirelessControls(context)
         val previousConsent=controls.consent
         try {
             // Self-permission changes are deliberately forbidden on the resident helper.
-            WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=true,standalone=!pcStart,onCleanup={notice->
+            WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=true,standalone=!pcStart,stillWanted=current,onCleanup={notice->
                 if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
             }){backend->
                 // The foreground grant checks this explicit choice. Finish setup only after OS verification.
-                check(app.bluedotoff.ForegroundState.active)
+                check(current()&&app.bluedotoff.ForegroundState.active)
                 if(!previousConsent)controls.setConsent(true)
                 if(!controls.granted)backend.grantSelfAutomaticPermission()
                 check(controls.granted)
             }
-            check(controls.granted)
+            check(current()&&controls.granted)
             finishManagement(true)
         }catch(error:Exception){
             if(!previousConsent && controls.consent)controls.setConsent(false)
@@ -128,7 +152,7 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
     override fun observeWifi(changed:()->Unit)=app.bluedotoff.WifiConnection.observe(context){changed()}
     override val wifiConnected get()=app.bluedotoff.WifiConnection.connected(context)
     // PC start never uses wireless debugging, so setup does not turn it on there (Codex R2).
-    override fun foregroundUse(){ending=false;if(busy||pcStart)return;val controls=WirelessControls(context);if(controls.mayStart(app.bluedotoff.ForegroundState.active))controls.enableWirelessDebugging()}
+    override fun foregroundUse(){resumedOnce=true;visible=true;retryTicket=null;ending=false;if(!busy&&!pcStart)WirelessWork.setupForeground(context)}
     override val developer get()=Settings.Global.getInt(context.contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)==1
     override val wireless get()=Settings.Global.getInt(context.contentResolver,"adb_wifi_enabled",0)==1
     override val autoBlocked get()=AutoBlocker.suspected&&!wireless
@@ -151,11 +175,12 @@ internal class AndroidSetupRuntime(private val context:Context,private var wirel
     override fun verify(port:Int,started:()->Unit)=verifyScan(port,started){true}
     override fun verifyScan(port:Int,started:()->Unit,current:()->Boolean)=verifyScanProgress(port,started,current){}
     override fun verifyScanProgress(port:Int,started:()->Unit,current:()->Boolean,progress:(app.bluedotoff.core.ScanProgress)->Unit){
+        retryTicket=null
         val cache=app.bluedotoff.StartupScanHandoff.cache
         val revision=cache.revision()
         val valid={current()&&cache.revision()==revision}
         // Publish only after WirelessWork confirms helper EXIT/socket close.
-        val prepared=WirelessWork.run(context,true,port,beforeDisable={ending=true},forceWireless=wirelessSetup,standalone=!pcStart,onCleanup={notice->
+        val prepared=WirelessWork.run(context,true,port,beforeDisable={ending=true},onDisabled={if(current())retryTicket=it},forceWireless=wirelessSetup,standalone=!pcStart,onCleanup={notice->
             if(notice.isNotBlank())ui.edit().putString("setupNotice",notice).apply()
         }){backend->
             started()

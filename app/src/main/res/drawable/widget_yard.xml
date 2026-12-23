@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="54dp" android:height="48dp" android:viewportWidth="54" android:viewportHeight="48">
+    <!-- Onggi jars on a stone platform, with rounded lids and incised clay lines. -->
+    <path android:fillColor="#9CB8A6" android:pathData="M1,37 Q12,33 24,36 Q38,33 53,36 L53,40 H1 Z" />
+    <path android:fillColor="#AA9B83" android:pathData="M3,39 H51 L53,43 H1 Z" />
+    <path android:fillColor="#766A57" android:pathData="M1,43 H53 V45 H1 Z" />
+    <path android:fillColor="#613B29" android:pathData="M10,18 Q6,24 8,32 Q9,38 13,40 H23 Q28,36 29,28 Q29,22 25,18 Z M32,24 Q28,29 30,35 Q31,39 34,40 H42 Q46,36 46,30 Q46,27 43,24 Z" />
+    <path android:fillColor="#A5633C" android:pathData="M12,19 Q8,26 11,33 Q12,37 15,38 H22 Q26,34 27,28 Q27,23 24,19 Z M33,25 Q30,30 32,35 Q33,38 35,39 H41 Q44,35 44,30 Q44,27 42,25 Z" />
+    <path android:fillColor="#D18B53" android:pathData="M12,23 Q11,29 14,33 L15,33 Q13,27 15,22 Z M34,28 Q33,32 35,35 L36,35 Q35,31 37,27 Z" />
+    <path android:fillColor="#613B29" android:pathData="M8,18 Q10,14 16,13 L17,11 H21 L22,13 Q27,14 28,18 Q18,21 8,18 Z M29,24 Q31,21 36,20 L36,18 H39 L40,20 Q45,21 46,24 Q38,26 29,24 Z" />
+    <path android:fillColor="#BC7746" android:pathData="M10,17 Q15,13 21,14 Q25,14 27,17 Q19,19 10,17 Z M31,23 Q36,20 40,21 Q43,21 45,23 Q39,24 31,23 Z" />
+    <path android:strokeColor="#E1A26A" android:strokeWidth="0.9" android:strokeLineCap="round"
+        android:pathData="M10,21 Q18,23 26,21 M31,27 Q38,29 44,27 M16,34 Q17,30 20,29 M19,35 Q21,32 24,32" />
+</vector>

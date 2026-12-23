@@ -106,6 +106,18 @@ class JournalStore internal constructor(context: Context, io: JournalFileIo) : B
     fun transform(action: (Entry) -> Entry): Boolean = synchronized(lock) { try {
         val before=read();val after=before.map(action);requireManagementUnchanged(before,after);write(after)
     } catch (_: Exception) { false } }
+    // Home observations only. Always read both replicas and the authority first. Their
+    // normal repair/migration runs even when there is no new generation to publish.
+    internal fun reconcileHome(action:(Entry)->Entry):Boolean=synchronized(lock) { try {
+        val before=read()
+        val after=before.map(action)
+        requireManagementUnchanged(before,after)
+        if(before.isNotEmpty() && before==after && before.all {
+            it.state==TargetState.APPLIED && it.enabled && it.settlingVerified && it.changedByUs &&
+                !it.restoreRequested && !it.managementExcluded && !it.locationRetired && !it.retryHide &&
+                it.error.isEmpty() && it.lastFailure==null && it.invariantDigest.isNotBlank()
+        })true else write(after)
+    } catch (_:Exception){false} }
     private fun requireManagementUnchanged(before:List<Entry>,after:List<Entry>) {
         val previous=before.associateBy{it.identity.packageName to it.identity.userId}
         after.forEach{e->

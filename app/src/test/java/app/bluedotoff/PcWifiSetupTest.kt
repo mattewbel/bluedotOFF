@@ -214,6 +214,87 @@ class PcWifiSetupTest {
         assertTrue(runtime.pcStart)
         assertTrue(AndroidSetupRuntime(c).pcStart)
     }
+    @Test fun backAtDeveloperSettingsRestoresPreTrialWatch() = cancelAtDeveloperOptions(false)
+    @Test fun backAtDeveloperSettingsCancelsNewShizukuChoice() = cancelAtDeveloperOptions(true)
+    // Robolectric is not a Samsung device. Only replace the device check, keep real preference writes.
+    private fun supportedSession(wireless:Boolean=false){
+        val runtime=object:SetupRuntime by AndroidSetupRuntime(c,wireless){override val supported=true}
+        SetupSession::class.java.getDeclaredField("active").apply{isAccessible=true}.set(null,SetupSession(c,runtime,SetupQueue()))
+    }
+    private fun cancelAtDeveloperOptions(shizuku:Boolean) {
+        supportedSession()
+        Settings.Global.putInt(c.contentResolver,Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,0)
+        shadowOf(c).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val prefs=c.getSharedPreferences("ui-state",0)
+        prefs.edit().putBoolean("welcomed",true).commit()
+        BackgroundWatch.set(c,false)
+        val controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java).setup()
+        try {
+            LocalAdbSetupActivity::class.java.getDeclaredMethod(if(shizuku)"chooseShizuku" else "startPc")
+                .apply{isAccessible=true}.invoke(controller.get())
+            controller.recreate()
+            assertEquals(SetupStage.DEVELOPER_OPTIONS_OFF,SetupFlow.stage(SetupSession.current()!!.facts))
+            assertTrue(PcStart.chosen(c)&&BackgroundWatch.enabled(c))
+            controller.get().onBackPressedDispatcher.onBackPressed()
+            assertFalse(PcStart.chosen(c)||ShizukuStart.chosen(c)||BackgroundWatch.enabled(c))
+            assertFalse(prefs.getBoolean("pcStartWatchOn",false))
+        } finally {controller.pause().stop().destroy()}
+    }
+    @Test fun cancellingPcTrialWhileHelperIsCheckingKeepsLiveShizuku() {
+        withLiveRoutingFixture {
+            ShizukuStart.choose(c,true)
+            supportedSession(wireless=true)
+            c.getSharedPreferences("ui-state",0).edit().putBoolean("welcomed",true).commit()
+            val intent=Intent(c,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,true)
+            val controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup()
+            try {
+                LocalAdbSetupActivity::class.java.getDeclaredMethod("startPc").apply{isAccessible=true}.invoke(controller.get())
+                val facts=SetupSession.current()!!.facts
+                assertTrue(facts.pcStart&&facts.pcHelper&&!facts.shizuku&&!facts.verified)
+                assertEquals(SetupStage.VERIFYING,SetupFlow.stage(facts))
+                controller.get().onBackPressedDispatcher.onBackPressed()
+                assertTrue(PcStart.chosen(c)&&ShizukuStart.chosen(c))
+                assertTrue(BackgroundWatch.enabled(c)&&WatchClient.available(c))
+            } finally {controller.pause().stop().destroy()}
+        }
+    }
+    @Test fun cancellingPcTrialAfterRecreationRestoresShizukuAndItsWatch() = cancelTrial(true)
+    @Test fun cancellingPcTrialDoesNotTurnOnADisabledShizukuWatch() = cancelTrial(false)
+    private fun cancelTrial(watch:Boolean) {
+        ShizukuStart.choose(c,true)
+        supportedSession(wireless=true)
+        BackgroundWatch.set(c,watch)
+        val ui=c.getSharedPreferences("ui-state",0)
+        ui.edit().putBoolean("welcomed",true).putBoolean("pcStartWatchOn",watch).commit()
+        val intent=Intent(c,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,true)
+        val controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup()
+        try {
+            fun step(name:String){LocalAdbSetupActivity::class.java.getDeclaredMethod(name).apply{isAccessible=true}.invoke(controller.get())}
+            step("startPc")
+            assertTrue(PcStart.chosen(c)&&!ShizukuStart.chosen(c)&&BackgroundWatch.enabled(c))
+            controller.recreate()
+            controller.get().onBackPressedDispatcher.onBackPressed()
+            assertTrue(PcStart.chosen(c)&&ShizukuStart.chosen(c))
+            assertEquals(watch,BackgroundWatch.enabled(c))
+            assertEquals(watch,ui.getBoolean("pcStartWatchOn",false))
+            assertTrue(shadowOf(controller.get()).nextStartedActivity.getBooleanExtra(LocalAdbSetupActivity.WIRELESS_SETUP,false))
+        } finally {controller.pause().stop().destroy()}
+    }
+    @Test fun confirmingExistingPcWhileExploringWifiDoesNotMakeBackUndoTheOriginalChoice(){
+        PcStart.choose(c,true)
+        BackgroundWatch.set(c,true)
+        c.getSharedPreferences("ui-state",0).edit().putBoolean("welcomed",true).putBoolean("pcStartWatchOn",true).commit()
+        val intent=Intent(c,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,true)
+        val controller=Robolectric.buildActivity(LocalAdbSetupActivity::class.java,intent).setup()
+        try {
+            LocalAdbSetupActivity::class.java.getDeclaredMethod("startPc").apply{isAccessible=true}.invoke(controller.get())
+            controller.recreate()
+            assertFalse(controller.get().intent.getBooleanExtra("app.bluedotoff.PC_CHOSEN_HERE",false))
+            controller.get().onBackPressedDispatcher.onBackPressed()
+            assertTrue(PcStart.chosen(c))
+            assertTrue(BackgroundWatch.enabled(c))
+        } finally {controller.pause().stop().destroy()}
+    }
     @Test fun choosingPcAgainSurvivesRestorationWithTheOriginalWirelessIntent(){
         PcStart.choose(c,true)
         val intent=Intent(c,LocalAdbSetupActivity::class.java).putExtra(LocalAdbSetupActivity.WIRELESS_SETUP,true)

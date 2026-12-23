@@ -10,12 +10,14 @@ import org.robolectric.shadows.ShadowSettings;
 @Implements(Settings.Global.class)
 public class RefusedWirelessSettings extends ShadowSettings.ShadowGlobal {
     static boolean rejectWrite;
+    static boolean rejectDisable;
     static boolean acceptEnable;
     static boolean missingRead;
     static int enableAttempts;
 
     @Implementation
     protected static boolean putInt(ContentResolver resolver, String key, int value) {
+        if (rejectDisable && "adb_wifi_enabled".equals(key) && value == 0) return false;
         if ("adb_wifi_enabled".equals(key) && value == 1) {
             enableAttempts++;
             if (acceptEnable) return ShadowSettings.ShadowGlobal.putInt(resolver, key, value);

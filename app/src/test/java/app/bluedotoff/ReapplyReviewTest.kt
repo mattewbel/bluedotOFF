@@ -77,6 +77,73 @@ class ReapplyReviewTest {
         journalFile.delete();File(journalFile.path+".new").delete();historyFile.delete()
     }
 
+    @Test fun stillHiddenAfterUpdateRechecksOnlyTheHiddenAppAndNeverOffersAWrite() {
+        val hidden=snapshot(ordinaryId.copy(versionCode=3,lastUpdateTime=90),0)
+        val visible=snapshot(lockedId)
+        val original=entry(ordinaryId,hidden)
+        save(original,entry(lockedId,visible))
+        val port=Port(mapOf(ordinaryPkg to hidden,lockedPkg to visible))
+        val result=kotlinx.coroutines.runBlocking {
+            ReapplyReview.confirm(setOf(ordinaryPkg,lockedPkg)){plan(port,it)}
+        }
+        assertEquals(listOf(ordinaryPkg,lockedPkg,ordinaryPkg),port.reads)
+        assertEquals(setOf(lockedPkg),result.requests.keys)
+        assertEquals(original,result.hidden.getValue(ordinaryPkg).entry)
+        assertFalse(result.rows.first().selectable)
+        assertTrue(result.rows.first().hidden)
+        assertThrows(IllegalArgumentException::class.java){
+            ReapplyReview.apply(app,result,setOf(ordinaryPkg),{true},{},helpers(port))
+        }
+        assertTrue(port.writes.isEmpty())
+        assertEquals(original,JournalStore(app).entries().single{it.identity==ordinaryId})
+    }
+    @Test fun indicatorReturningDuringConfirmationRequiresAnExplicitChoice() {
+        val hidden=snapshot(ordinaryId,0)
+        save(entry(ordinaryId,hidden))
+        val port=Port(mapOf(ordinaryPkg to hidden))
+        val result=kotlinx.coroutines.runBlocking {
+            ReapplyReview.confirm(setOf(ordinaryPkg)){names->
+                if(port.reads.isNotEmpty())port.snapshots[ordinaryPkg]=snapshot(ordinaryId)
+                plan(port,names)
+            }
+        }
+        assertTrue(result.hidden.isEmpty())
+        assertTrue(result.rows.single().selectable)
+        assertEquals(SENSITIVITY_BIT,result.requests.getValue(ordinaryPkg).snapshot.bit)
+        assertTrue(port.writes.isEmpty())
+    }
+    @Test fun changedInstallDuringConfirmationCannotSupplySuccessOrSelection() {
+        val hidden=snapshot(ordinaryId,0)
+        save(entry(ordinaryId,hidden))
+        val port=Port(mapOf(ordinaryPkg to hidden))
+        val result=kotlinx.coroutines.runBlocking {
+            ReapplyReview.confirm(setOf(ordinaryPkg)){names->
+                if(port.reads.isNotEmpty())port.snapshots[ordinaryPkg]=snapshot(ordinaryId.copy(versionCode=5))
+                plan(port,names)
+            }
+        }
+        assertTrue(result.hidden.isEmpty());assertTrue(result.requests.isEmpty())
+        assertFalse(result.rows.single().selectable)
+        assertTrue(result.rows.single().reason.isNotEmpty())
+    }
+    @Test fun allHiddenSharedUnitIsNeverSplitAndRestoreRequestsKeepConsent() {
+        val names=listOf(ordinaryPkg,lockedPkg)
+        val peers=names.map{snapshot(ordinaryId.copy(packageName=it),0).copy(
+            peers=names,sharedUserId="fixture.group",applicationScope=ApplicationScope.GROUPS)}
+        val rows=peers.map{entry(it.identity,it,group=peers.map{p->p.identity}).copy(sharedUserId=it.sharedUserId)}
+        save(*rows.toTypedArray())
+        val port=Port(peers.associateBy{it.identity.packageName})
+        val hidden=plan(port,setOf(ordinaryPkg))
+        assertEquals(names.toSet(),hidden.hidden.keys)
+        assertTrue(hidden.requests.isEmpty());assertFalse(hidden.rows.single().selectable)
+        save(rows.first().copy(restoreRequested=true))
+        val restore=plan(port,setOf(ordinaryPkg))
+        assertTrue(restore.rows.single().restoreRequested)
+        assertTrue(restore.rows.single().selectable)
+        assertEquals(names.toSet(),restore.requests.keys)
+        assertTrue(port.writes.isEmpty())
+    }
+
     @Test fun ordinaryAndStrictLockedRowsBecomeExactManualRequestsAndShowRestoreIntent() {
         val ordinary=snapshot(ordinaryId)
         val locked=snapshot(lockedId,0)
@@ -242,12 +309,17 @@ class ReapplyReviewTest {
     }
 
     @Test fun twoHundredReviewedTargetsUseFiveHelpersAndRetainEveryCheck() {
-        val snapshots=(0 until 200).map { n -> snapshot(ordinaryId.copy(packageName="test.window.app$n",uid=12000+n),if(n%3==0)0 else 0x300) }
+        // Keep 200 selectable targets (including protected restores) plus 66 already hidden.
+        val snapshots=(0 until 266).map { n -> snapshot(ordinaryId.copy(packageName="test.window.app$n",uid=12000+n),if(n%3==0)0 else 0x300) }
         save(*snapshots.mapIndexed { n,s -> entry(s.identity,s,if(n%4==0)TargetState.FAILED_ROLLBACK else TargetState.NEEDS_REAPPLY_UPDATE,
             originalBit=if(n%5==0)0 else 256,restoreRequested=n%4==0) }.toTypedArray())
         val port=Port(snapshots.associateBy{it.identity.packageName})
-        val selected=snapshots.map{it.identity.packageName}.toSet()
-        val reviewed=plan(port,selected)
+        val reviewed=plan(port,port.snapshots.keys)
+        val selected=reviewed.rows.filter{it.selectable}.flatMap{it.packages}.toSet()
+        val skipped=snapshots.filterIndexed{n,s->s.bit==0 && n%4!=0}.map{it.identity.packageName}.toSet()
+        assertEquals(66,skipped.size)
+        assertEquals(skipped,reviewed.hidden.keys)
+        assertEquals(port.snapshots.keys-skipped,selected)
         assertTrue(reviewed.rows.all{it.reason.isBlank()})
         var sessions=0;var time=0L
         val result=ReapplyReview.apply(app,reviewed,selected,{true},{},BatchHelpers{work->sessions++;work(port)},wait={time+=it},elapsed={time})
@@ -258,8 +330,11 @@ class ReapplyReviewTest {
         assertEquals(snapshots.count{it.bit!=0},result.confirmedWrites)
         assertTrue("virtual overlapping wait: $time",time<=30_000)
         selected.forEach { pkg -> assertEquals(setOf("before","preflight","immediate","settled_500ms","settled_1500ms"),port.verified.filter{it.first==pkg}.map{it.second}.toSet()) }
-        assertEquals(200,JournalStore(app).entries().size)
-        assertTrue(JournalStore(app).entries().all{it.state==TargetState.APPLIED&&it.settlingVerified})
+        val saved=JournalStore(app).entries()
+        assertEquals(266,saved.size)
+        assertTrue(saved.filter{it.identity.packageName in selected}.all{it.state==TargetState.APPLIED&&it.settlingVerified})
+        assertTrue(saved.filter{it.identity.packageName in skipped}.all{it==reviewed.hidden.getValue(it.identity.packageName).entry})
+        assertTrue(port.verified.none{it.first in skipped})
     }
 
     @Test fun reviewedSharedGroupsReuseHelpersWithoutMixingTheirRecords() {
@@ -315,7 +390,7 @@ class ReapplyReviewTest {
         val failedPkg=selected.elementAt(5)
         var time=0L
         val result=ReapplyReview.apply(app,reviewed,selected,{true},{progress->
-            if(progress.phase==BatchPhase.CHECKING)throw IllegalStateException("fixture reporter failed")
+            if(progress.phase==BatchPhase.CHECKING&&progress.completed>0)throw IllegalStateException("fixture reporter failed")
         },helpers(port),wait={delay->
             time+=delay
             if(time==500L)port.snapshots[failedPkg]=port.snapshots.getValue(failedPkg).copy(coarseGranted=false)
@@ -348,7 +423,7 @@ class ReapplyReviewTest {
         val reviewed=plan(port,selected)
         var time=0L
         val result=ReapplyReview.apply(app,reviewed,selected,{true},{progress->
-            if(progress.phase==BatchPhase.CHECKING)throw IllegalStateException("fixture reporter failed")
+            if(progress.phase==BatchPhase.CHECKING&&progress.completed>0)throw IllegalStateException("fixture reporter failed")
         },helpers(port),wait={time+=it},elapsed={time})
 
         val byName=result.results.associateBy{it.packageName}
@@ -360,5 +435,93 @@ class ReapplyReviewTest {
         assertTrue(names.all{saved.getValue(it).state==TargetState.APPLIED&&saved.getValue(it).settlingVerified})
         assertEquals(singleEntry,saved.getValue(singleEntry.identity.packageName))
         assertTrue(result.error.isNotBlank())
+    }
+
+    @Test fun connectedWindowsReportCheckingBeforeWorkWithoutAdvancingCompletion() {
+        val single=snapshot(ordinaryId)
+        val names=listOf("test.review.progressa","test.review.progressb")
+        val peers=names.map{snapshot(ordinaryId.copy(packageName=it,uid=17100)).copy(
+            peers=names,sharedUserId="review.progress",applicationScope=ApplicationScope.GROUPS)}
+        val groupEntries=peers.map{entry(it.identity,it,group=peers.map{p->p.identity}).copy(sharedUserId=it.sharedUserId)}
+        save(entry(ordinaryId,single),*groupEntries.toTypedArray())
+        val port=Port((listOf(single)+peers).associateBy{it.identity.packageName})
+        val selected=linkedSetOf(ordinaryPkg,names[0],names[1])
+        val reviewed=plan(port,selected)
+        val readsBefore=port.reads.size
+        var readsAtChecking=-1
+        var sessions=0
+        var time=0L
+        val seen=mutableListOf<Triple<Int,BatchPhase,Int>>()
+        val result=ReapplyReview.apply(app,reviewed,selected,{true},{progress->
+            seen+=Triple(sessions,progress.phase,progress.completed)
+            if(readsAtChecking<0&&progress.phase==BatchPhase.CHECKING)readsAtChecking=port.reads.size
+        },BatchHelpers{work->sessions++;work(port)},wait={time+=it},elapsed={time})
+
+        assertTrue(result.results.joinToString{it.error},result.results.all{it.success})
+        assertEquals(readsBefore,readsAtChecking)
+        assertEquals(listOf(
+            Triple(0,BatchPhase.CONNECTING,0),Triple(1,BatchPhase.CHECKING,0),Triple(1,BatchPhase.CHECKING,1),
+            Triple(1,BatchPhase.CONNECTING,1),Triple(2,BatchPhase.CHECKING,1),
+            Triple(2,BatchPhase.CHECKING,2),Triple(2,BatchPhase.CHECKING,3)),seen)
+    }
+
+    @Test fun failingOrCancelledCheckingReportLeavesTheTargetUntouched() {
+        val visible=snapshot(ordinaryId)
+        val saved=entry(ordinaryId,visible)
+        save(saved)
+        listOf(IllegalStateException("fixture progress failure"),
+            java.util.concurrent.CancellationException("fixture cancelled")).forEach { error ->
+            val port=Port(mapOf(ordinaryPkg to visible))
+            val reviewed=plan(port,setOf(ordinaryPkg))
+            val readsBefore=port.reads.size
+            val result=ReapplyReview.apply(app,reviewed,setOf(ordinaryPkg),{true},{progress->
+                if(progress.phase==BatchPhase.CHECKING)throw error
+            },helpers(port))
+            assertFalse(result.results.single().success)
+            assertEquals("작업을 멈춰서 이 앱은 바꾸지 않았어요.",result.results.single().error)
+            assertEquals(error.message,result.error)
+            assertEquals(readsBefore,port.reads.size)
+            assertTrue(port.writes.isEmpty())
+            assertEquals(saved,JournalStore(app).entries().single())
+            assertFalse(historyFile.exists())
+        }
+    }
+
+    @Test fun cancellationWhileConnectingStillPreventsWrites() {
+        val visible=snapshot(ordinaryId)
+        val saved=entry(ordinaryId,visible)
+        save(saved)
+        val port=Port(mapOf(ordinaryPkg to visible))
+        val reviewed=plan(port,setOf(ordinaryPkg))
+        var connected=false
+        val seen=mutableListOf<BatchProgress>()
+        val result=ReapplyReview.apply(app,reviewed,setOf(ordinaryPkg),{!connected},{seen+=it},
+            BatchHelpers{work->connected=true;work(port)})
+        assertEquals(listOf(BatchProgress(0,1,BatchPhase.CONNECTING),BatchProgress(0,1,BatchPhase.CHECKING)),seen.take(2))
+        assertFalse(result.results.single().success)
+        assertTrue(port.writes.isEmpty())
+        assertEquals(saved,JournalStore(app).entries().single())
+    }
+
+    @Test fun pipelineWindowsReportCheckingBeforeTouchingTargets() {
+        val names=listOf(ordinaryPkg,lockedPkg)
+        listOf(emptyMap<String,List<String>>(),names.associateWith{names}).forEach { groups ->
+            val port=Port(mapOf(ordinaryPkg to snapshot(ordinaryId),lockedPkg to snapshot(lockedId)))
+            val seen=mutableListOf<BatchProgress>()
+            val result=BatchPipeline.run(app=app,targets=names,groupMap=groups,hide=true,show=false,auto=false,
+                beforeUninstall=false,reapplying=emptySet(),autoSource=ReapplySource.MANUAL,canStart={true},background=false,
+                report={progress->
+                    seen+=progress
+                    if(progress.phase==BatchPhase.CHECKING)throw IllegalStateException("fixture progress failure")
+                },connectedHelpers=helpers(port))
+            assertEquals(listOf(BatchProgress(0,2,BatchPhase.CONNECTING),BatchProgress(0,2,BatchPhase.CHECKING)),seen)
+            assertTrue(port.reads.isEmpty())
+            assertTrue(port.writes.isEmpty())
+            assertEquals(2,result.results.size)
+            assertTrue(result.results.none{it.success})
+            assertEquals(0,result.attemptedCount)
+            assertTrue(result.interruptedByException)
+            assertEquals("fixture progress failure",result.error)
+        }
     }
 }

@@ -7,6 +7,7 @@
 # 1.3.6 (issue #10): Shizuku starts this UserService by class name in its own shell-UID process.
 -keep class app.bluedotoff.adb.ShizukuStartService {
     public <init>();
+    public <init>(android.content.Context);
 }
 -keep class app.bluedotoff.adb.ResidentWatchHelper {
     public static void main(java.lang.String[]);

@@ -22,6 +22,10 @@ object LocalAdbSession {
     private var held:LocalAdbConnection?=null
     private var heldPort=-1
     val holdsConnection get()=synchronized(lock){held!=null}
+    internal class IdleExpired:Exception()
+    internal fun heldAt(port:Int,expectedGeneration:Long)=synchronized(lock){
+        held!=null && heldPort==port && generation==expectedGeneration && !busy
+    }
     /** [onlyIf] is checked after waiting for the lock (a screen may have opened meanwhile). */
     fun closeHeld(onlyIf:()->Boolean={true})=synchronized(lock){if(onlyIf()){check(!busy);held?.let{runCatching{it.close()}};held=null;heldPort=-1}}
     @Volatile var busy=false; private set
@@ -47,15 +51,24 @@ object LocalAdbSession {
 
     /** Authentication is leased to foreground work only: kept between tasks while a main screen is visible, never for a
      *  background service. */
-    internal fun <T> withConnection(context:Context,port:Int,receipt:CloseReceipt,keep:Boolean=false,block:(HelperConnection)->T):T=exclusive {
+    internal fun <T> withConnection(context:Context,port:Int,receipt:CloseReceipt,keep:Boolean=false,idleOnly:Boolean=false,block:(HelperConnection)->T):T=exclusive {
         requirePaired(context)
+        if(idleOnly && (held==null || heldPort!=port))throw IdleExpired()
         val reuse=held?.takeIf{heldPort==port};if(held!=null&&reuse==null)closeHeldLocked();held=null;heldPort=-1
         if(reuse!=null){
             // A connection that died meanwhile fails at the first helper start, before anything ran: reconnect then.
             var started=false
             android.util.Log.i("bluedotOFF","connection: reusing the kept connection")
             try{return@exclusive useAuthenticated(context,reuse,receipt,"reused",keep,port,{started=it},block)}
-            catch(e:Exception){if(started)throw e;android.util.Log.i("bluedotOFF","connection: kept connection unusable, reconnecting");receipt.helperExited=false;receipt.streamClosed=false;receipt.socketClosed=false;receipt.kept=false}
+            catch(e:Exception){
+                if(started)throw e
+                if(idleOnly){
+                    if(!receipt.socketClosed || (e as? LocalAdbStageException)?.state!=app.bluedotoff.core.LocalAdbState.HELPER_START_FAILED)throw e
+                    throw IdleExpired()
+                }
+                android.util.Log.i("bluedotOFF","connection: kept connection unusable, reconnecting")
+                receipt.helperExited=false;receipt.streamClosed=false;receipt.socketClosed=false;receipt.kept=false
+            }
         }
         val id=java.util.UUID.randomUUID().toString()
         val start=SystemClock.elapsedRealtime()

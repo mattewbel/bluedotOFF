@@ -2,7 +2,7 @@
 
 [Project home](../README.md) · [한국어](manual.ko.md) · [Illustrated setup guide](guide/README.en.md)
 
-[Updating](#updating-to-200) · [First steps](#first-time-setup) · [Hide and restore](#using-the-app) · [Watch](#background-watch) · [PC](#no-wi-fi-start-from-a-pc) · [Shizuku](#already-use-shizuku-connect-through-shizuku) · [Devices](#tested-devices) · [Support](#questions-and-bug-reports)
+[Updating](#updating-to-202) · [First steps](#first-time-setup) · [Hide and restore](#using-the-app) · [Watch](#background-watch) · [PC](#no-wi-fi-start-from-a-pc) · [Shizuku](#already-use-shizuku-connect-through-shizuku) · [Devices](#tested-devices) · [Support](#questions-and-bug-reports)
 
 > bluedotOFF is a personal project and is not affiliated with Samsung or Google. It uses Developer options and a debugging connection. Use it at your own risk. You can restore the original state from the app, but **restore everything before uninstalling the app**.
 
@@ -21,9 +21,19 @@ Location permissions and location history stay as they are. bluedotOFF changes a
 - **For Galaxy phones on One UI 9 or later.** The developer verified the Galaxy Z Fold7. Other models are confirmed by user reports ([Tested devices](#tested-devices)). US models have been reported working too. On an unconfirmed model or after a system update the app shows a notice, and if the parts of Android it uses have changed, it stops without changing anything.
 - **Restore everything before uninstalling.** Tap Settings → **Restore before uninstalling** first. If you just uninstall, the hidden apps may stay hidden.
 
+## Updating to 2.0.2
+
+Open `bluedotOFF-2.0.2-release.apk` and tap **Update**. Keep the existing app and its data. Uninstalling or clearing data erases the records needed to restore your settings.
+
+Open **Settings → Version** to check your registered app count and saved reapply and watch preferences. Home shows whether the watch is running. If it has stopped, check the [requirements for your connection method](#background-watch).
+
+If you restore an app and register it again later, the next restore uses its state just before you registered it again. Apps that are still managed or awaiting restoration keep their existing restore records.
+
+If you’re upgrading from 1.3.6 or earlier, read about the [restore record format change](#updating-to-200).
+
 ## Updating to 2.0.1
 
-If you could not enable automatic management during Wi-Fi setup in 2.0.0, install 2.0.1 over the existing app and choose your preferred management option again. If you already finished setup, your choices stay in place.
+Version 2.0.1 fixed a problem with enabling automatic management during Wi-Fi setup in 2.0.0. If you got stuck at this step, update the existing app and choose your preferred management option again. If you already finished setup, your choices stay in place.
 
 ## Updating to 2.0.0
 
@@ -31,24 +41,27 @@ If you could not enable automatic management during Wi-Fi setup in 2.0.0, instal
 
 **Upgrading from 1.3.6 or earlier?** The first successful read converts the restore records. Older versions through 1.3.6 cannot read this format. Uninstalling or clearing data erases the records.
 
+## Settings and connections after updating
+
 - Tap **View settings summary** below **App updated** on Home to see your saved app count, reapply-on-open preference and background watch setting. **Got it** or **×** dismisses this update notice. Back or a swipe down closes just the summary. Open **Settings → Version** to see the summary again, including on small screens or when an urgent action takes priority.
 - With direct connection, automatic wireless debugging management and reapply on open enabled, bluedotOFF checks registered apps when Wi-Fi returns or switches to a different network while the app is open. It checks for an actual Wi-Fi connection even when a VPN is active. It can check again if the connection takes time to settle or changes during the check. After reapplying to some apps, it reports a current all-hidden result only when the rest are verified too. With background watch off, if one indicator switches back on during verification after Wi-Fi reconnects, the app can check and reapply that target once more. Leaving the app or changing permissions or restore records cancels that extra attempt. With direct automatic management and reapply on open enabled, Home can recheck a registered app when Android reports a late change, even with background watch off. It only reapplies a confirmed return after safety checks and stops this extra work when you leave Home.
-- Tap **Reapply** next to **Apps to reapply** to choose several apps at once. Give checks in progress time to finish. If an app needs attention, tap **See why**.
+- Open **Apps to reapply** on Home to choose several apps at once. If you see a **Reapply** button, tap it to open the list. Wait for any checks in progress to finish. For **Apps to check yourself**, tap **See why**.
+- **Apps to recheck** lists apps whose current status is still unknown. In direct mode, if you see **Open Wi-Fi settings**, connect and return. If you left the reapply list open, bluedotOFF can check again once the connection is ready. Previous manual selections and actions do not resume. To reapply from the list, select the apps and confirm. Automatic reapplication follows your saved preferences separately.
 - [Background watch](#background-watch) checks sooner when the dot returns. After a restart, interrupted checks can continue with the remaining apps when it’s safe to proceed.
 
 When reboot and update work overlap, the app checks for a valid pending request. Turning the watch off and back on invalidates canceled requests. Starting a new helper in direct mode requires Wi-Fi. System scheduling and existing start limits can delay recovery.
 
 ### Home and history
 
-**Preview your home theme.** Tap **Explore themes** on Home or find **Home theme** below Language in Settings. Compare Classic, Status, Sunlit Sea and Cat before and after adding example apps. Only **Apply theme** saves your choice. Cancel keeps your existing theme. If you have already chosen a theme, use Settings to change it.
+**Preview your home theme.** Tap **Explore themes** on Home or find **Home theme** below Language in Settings. Compare Classic, Status, Sunlit Sea, Cat and Jar Garden before and after adding example apps. Only **Apply theme** saves your choice. Cancel keeps your existing theme. The widget follows your choice. To change themes later, use the **Settings** tab at the bottom.
 
-Sunlit Sea extends the sky across the top of Home. Cat shows up to three recent location records. In Status, Sunlit Sea and Cat, routine connection help appears below the summary. Issues with restore records or background watch still appear first.
+Sunlit Sea extends the sky across the top of Home. Cat shows up to three recent location records. In Status, Sunlit Sea, Cat and Jar Garden, routine connection help appears below the summary. Issues with restore records or background watch still appear first.
 
-If the last check confirmed that all registered apps were hidden and nothing needs attention, Sunlit Sea keeps a faint sun and reflections while disconnected. “All dots hidden” means all registered apps were verified this visit. “All were hidden last time” describes a previous result while a complete current check is unavailable. Reconnect to check the current status. With large text in Cat, the artwork makes room for the connection button when the update notice is visible.
+If the last check confirmed that all registered apps were hidden and nothing needs attention, Sunlit Sea keeps a faint sun and reflections while disconnected. “All dots hidden” means all registered apps were verified this visit. “All were hidden last time” describes a previous result while a complete current check is unavailable. Follow the connection instructions on Home to check the current status. If you use a PC or Shizuku, reconnect using that method. With large text in Cat, the artwork makes room for the connection button when the update notice is visible.
 
-In Status, Sunlit Sea and Cat, tap the registered apps heading to collapse or expand the list. Apps needing attention stay visible. Sunlit Sea also offers grid and list views. Find **Blue dot appeared** and **Last night's log** in the **⋮** menu in History.
+In Status, Sunlit Sea, Cat and Jar Garden, tap **Registered apps** to collapse or expand the list. Apps needing attention stay visible. If every app needs attention, the list stays open. Sunlit Sea now shows registered apps in a list only. Find **Blue dot appeared** and **Last night’s log** in the **⋮** menu in History.
 
-The app icon automatically wears a Santa hat on December 25 in your local time zone and returns to normal on December 26, even if you turned the feature off in an earlier build. Power saving or your launcher may delay the change. A home screen shortcut may move.
+On December 25, the Home tab shows seasonal decorations based on your local date. The launcher icon no longer changes with the date.
 
 - In **History → ⋮ → Blue dot appeared**, pick an app to see its last check and recent reapply event. You can tell when opening bluedotOFF hid the dot again. The log cannot tell which app caused a visible dot or how long it stayed on screen.
 - **History → ⋮ → Last night's log** summarizes retained connections and automatic reapplications from 10 pm yesterday to 7 am today. A gap in the log tells you nothing about continuous coverage.
@@ -78,9 +91,9 @@ Tap **Start with Wi-Fi** and the app guides you step by step. Completed steps ar
 2. Choose whether to allow notifications (you can enter the pairing code from a notification)
 3. Enable Developer options — About phone → Software information → tap **Build number** seven times (with notifications allowed, a notification at the top says what to tap)
 4. Connect to Wi-Fi (no Wi-Fi? tap **No Wi-Fi? Start from a PC** below the button, see [Start from a PC](#no-wi-fi-start-from-a-pc)).
-5. Allow Nearby devices
+5. Allow Nearby devices access or choose **Connect manually**.
 6. Turn on Wireless debugging → tap **Pair device with pairing code**
-7. Enter the six-digit code using **Enter code** in the notification (without notifications, use split screen and enter it in the app)
+7. Tap **Enter code** in the notification and enter the six-digit code. If you skipped notifications or chose manual entry, open Settings and bluedotOFF in split screen and enter the code in the app. If asked for a port, enter the one shown in the pairing window. Request a new code if you closed the window or the code expired.
 8. Check the device and apps
 9. Choose how to manage the dot. **Automatic background watch** uses USB debugging. Read the five-second warning and open Developer options if USB debugging is off. **Only when you open the app** uses wireless debugging when needed. **Manage manually** leaves automatic management off.
 
@@ -97,11 +110,11 @@ You usually only need to pair once. Pair again if the phone forgets the connecti
 
 <p><a href="screenshots/en/add-apps.png"><img src="screenshots/en/add-apps.png" width="200" alt="Add apps"></a> <a href="screenshots/en/history.png"><img src="screenshots/en/history.png" width="200" alt="History"></a> <a href="screenshots/en/settings.png"><img src="screenshots/en/settings.png" width="200" alt="Settings"></a></p>
 
-- **Hide:** Home → **Add apps** → find apps with search and filters → **Add N**. On first use or when resuming a selection, check the list before confirming. For an app whose hidden state has been verified, its detail screen shows no apply button. You can also hide apps that recently used location from **History**. Tap an app in History to see its details, and tap ↻ to reload the history.
+- **Hide** — On Home, tap **Add apps** and use search and filters to choose apps. On first use or when resuming a selection, tap **Review selected apps** and check the list before confirming. If **Add N** appears, tap it to add the selected apps. For an app whose hidden state has been verified, its detail screen shows no apply button. You can also hide apps that recently used location from **History**. Tap an app in History to see its details, and tap ↻ to reload the history.
 - **Restore:** Home → **Restore apps** → **Restore all**, or **Choose apps** (also Home → **Edit**) to pick apps with search and Select all like Add apps, then **Restore N**. You can also restore one app from its detail screen with **Restore original display setting**.
-- **Reapply:** On Home, tap **Reapply** or **Check and reapply**. The app compares the current state with saved records; choose eligible apps and review the changes. If a selected app has a pending restore request, explicitly agree to cancel that request and hide it again before starting. Apps that cannot be safely checked remain unchanged and show a reason. For automatic recovery after a restart, see [Background watch](#background-watch).
+- **Reapply** — On Home, open **Apps to recheck** or **Apps to reapply**. The app compares the current state with saved records. Choose eligible apps and review the changes. If a selected app has a pending restore request, explicitly agree to cancel that request and hide it again before starting. Apps that cannot be safely checked remain unchanged and show a reason. For automatic recovery after a restart, see [Background watch](#background-watch).
 - **Temporary read failures:** An incomplete current-state read can be checked up to three more times, after waits of 5, 15 and 30 seconds. Home shows progress while waiting. Connection errors and damaged records are excluded from these retries; apps whose status remains uncertain are left for checking.
-- **Check again:** Tap ↻ next to **Last checked N min ago** on Home to recheck your registered apps right away.
+- **Check again** — When you’re connected and ↻ is available, tap it at the top right of Home to check your registered apps. Tap the last full check time to see the date. Checking only some apps does not by itself update this time. While the watch is running, tap its status for details.
 - **Refresh history:** Pull the list down or tap ↻. **Reapply history** shows the latest results and times, including background watch, reapplying on app open, and manual reapplying. It keeps the latest 200 records. This tab works without Wi-Fi or a debugging connection.
 - **Widget:** Long-press the home screen and choose **Widgets → bluedotOFF**. The widget follows your chosen Home theme. Tap the **refresh icon** on the right to check your registered apps and reapply hiding where needed. The widget uses background watch when it’s running. With the watch switched off and [automatic management](#manage-wireless-debugging-automatically) enabled, it connects over Wi-Fi. After a successful reapply, the widget briefly shows how many apps it re-hid, then returns to the current status. Tap the widget itself to review any apps that still need attention. With the watch off and refresh available, the widget shows the last result or prompts you to refresh if there is no check yet. If Android blocks the start, you’ll see a brief message.
 - **Shortcuts:** Long-press the bluedotOFF icon for **View history** and **Add apps**.
@@ -146,9 +159,10 @@ In Settings → **Automatic management → Background watch** (off by default). 
 - **How it works** · When the watch detects that a managed indicator has returned, it tries to hide it again without opening bluedotOFF. This usually takes a few seconds. Power saving can delay it.
 - **Failed re-hides:** If re-hiding a single app that bluedotOFF hid before fails safely (nothing was changed), the watch tries again after 10 minutes, up to 3 times in 24 hours while the problem lasts. Shared app groups are not retried this way. Restoring that app cancels this.
 - **USB debugging** · In direct and PC modes, enable it yourself in Developer options. You can unplug the cable once the watch starts.
-- **After a restart or update**, check that background watch and **Reapply automatically when opened** are on. Direct connections need Wi-Fi and automatic management of wireless debugging. Shizuku needs to be running. If you started from a PC, start again from your PC. Unlock your phone once after restarting. The watch may reconnect before it finishes checking your apps.
+- **After a restart or update**, check that background watch and **Reapply automatically when opened** are on. Direct mode needs Wi-Fi, USB debugging and automatic management of wireless debugging. For Shizuku, start Shizuku, authorize bluedotOFF and keep either USB or wireless debugging on. For PC mode, run the start command again from your PC. Unlock your phone once after restarting. The watch may reconnect before it finishes checking your apps.
 - **If the watch stops**, the app can try to reconnect when your chosen connection is ready. After a confirmed exit, the request can wait up to 30 minutes if the USB setting cannot be read or Shizuku is off. Once the watch connects, the app asks Android to check about every 15 minutes. No extra resident app is installed.
-- **If reconnection takes time**, automatic starts are limited to three per hour and six per 24 hours across all methods. Within those totals, starts without a confirmed exit are limited to one per hour and three per 24 hours. If a confirmed exit request times out or hits a start limit, the app requests one fresh check when eligible. If back-to-back updates hit a limit, the app requests another check after it expires. Android may delay or skip checks. The dot may reappear while you wait.
+- **If reconnection takes time**, bluedotOFF spaces out further checks. Extra attempts require a successful watch connection using the same method since the last restart. They pause after two unanswered extra attempts. PC mode requires a manual restart. Android may delay or skip checks. The dot can reappear while you wait.
+  - Within the same boot, all methods share a limit of three starts per hour and six regular starts per rolling 24 hours, up to 13 including extra attempts. Within those totals, starts without a confirmed exit are limited to one per hour and three regular starts per rolling 24 hours, up to eight including extra attempts.
 - If you see **“Couldn’t check the background watch connection”**, bluedotOFF is waiting to hear from the watch. The notice clears when the watch reconnects.
 - **Direct mode** · A running watch can continue without Wi-Fi. Reconnect to Wi-Fi if the watch needs to start again.
 - **Which apps:** Only registered apps that are currently applied. Restored or unregistered apps, reinstalled apps and apps that need checking are left alone. Shared groups are handled only when the whole group is registered.
@@ -206,7 +220,7 @@ Off by default. The app asks once (choose **Turn on** or **Turn off**), and you 
 - If an app no longer requests location permission after an update, it leaves the managed list automatically (Home briefly says so and History keeps the reason). Its original-state record is kept.
 - With **automatic reapply on open** enabled and a connection ready, bluedotOFF checks your registered apps when you return from another app, even if Android did not report a change. This can take a few seconds for a long list. With background watch off, bluedotOFF does not monitor changes in real time while closed.
 - If both location permissions remain granted and only the visibility flags for denied access changed, the app checks the same installation and its state twice before it can hide the dot again while open. This exception excludes restore requests, excluded apps and background monitoring.
-- Tap ↻ next to **Last checked** on Home to check at any time. Changes missed while bluedotOFF is fully closed are checked the next time you open it. Reapply notifications cannot report them right away, and notifications may not arrive in power saving mode.
+- When connected, use ↻ at the top right of Home to check manually. Changes missed while bluedotOFF is fully closed are checked the next time you open it. Reapply notifications cannot report them right away, and notifications may not arrive in power saving mode.
 - If the connection drops or the state cannot be confirmed, the app does not report success and stops changing things. If you see **Restore needs review**, do not clear app data; connect again and recheck.
 - **Reset this app's pairing** only clears this app's connection data. To remove the phone's record, go to Wireless debugging → Paired devices → bluedotOFF → Forget.
 - Apps whose indicator was already off stay off after restoring (that is their exact original state). Exception: an app you installed that shows **Hidden · no record** (left hidden by an earlier install) and that you add again counts as hidden by bluedotOFF, so restoring turns its indicator on. To turn the indicator on without registering, unhide apps in Settings → **Apps left hidden (only after a reinstall)**.

@@ -475,10 +475,10 @@ class WatchSafetyNetJobTest {
         WatchSafetyNetJob.attached(c)
         recovery.edit().putString("safetyStarts", listOf(now-6_000_000, now-5_000_000, now).joinToString(",")).commit()
         val before = recovery.all.toMap()
-        assertEquals(WatchRecoveryJob.Block(WatchRecoveryJob.Reason.UNCONFIRMED_DAY, now + day - 6_000_000),
+        assertEquals(WatchRecoveryJob.Block(WatchRecoveryJob.Reason.UNCONFIRMED_DAY, now + 2*3_600_000L),
             WatchRecoveryJob.automaticBlock(c, true))
         assertEquals(before, recovery.all)
-        advanceWindow(day - 6_000_000 - 1)
+        advanceWindow(2*3_600_000L - 1)
         assertFalse(WatchRecoveryJob.canAutomaticStart(c))
         advanceWindow(1)
         assertTrue(WatchRecoveryJob.canAutomaticStart(c))
@@ -868,6 +868,73 @@ class WatchSafetyNetJobTest {
         assertEquals(1,recovery.getString("starts",null)!!.split(',').size)
     }
 
+    private fun seedBudget(minutesAgo: List<Int>, safetyCount: Int) {
+        val now=android.os.SystemClock.elapsedRealtime()
+        val starts=minutesAgo.map{now-it*60_000L}
+        recovery.edit().putString("historyBoot",BootSession.current(c)).putString("starts",starts.joinToString(","))
+            .putString("safetyStarts",starts.takeLast(safetyCount).joinToString(",")).commit()
+    }
+
+    @Test fun exhaustedBudgetRequiresPriorContactAndOnlyTwoUnansweredExtensions() {
+        advanceWindow(26*3_600_000L)
+        seedBudget(listOf(200,180,160,115,90,60),2)
+        assertEquals(WatchRecoveryJob.Reason.DAY,WatchRecoveryJob.automaticBlock(c,false)?.reason)
+        WatchSafetyNetJob.attached(c)
+        val before=recovery.all.toMap()
+        repeat(100){assertTrue(WatchRecoveryJob.canAutomaticStart(c))}
+        assertEquals(before,recovery.all)
+        assertTrue(WatchRecoveryJob.admitAutomaticStart(c))
+        assertFalse(WatchRecoveryJob.admitAutomaticStart(c))
+        advanceWindow(2*3_600_000L-1)
+        assertFalse(WatchRecoveryJob.canAutomaticStart(c))
+        advanceWindow(1)
+        assertTrue(WatchRecoveryJob.admitAutomaticStart(c))
+        advanceWindow(4*3_600_000L)
+        resetSafetyStatics()
+        WatchSafetyNetJob.resume(c)
+        assertFalse(WatchRecoveryJob.canAutomaticStart(c))
+        assertEquals(2,recovery.getString("unansweredPaced",null)!!.split(',').size)
+        val owner=Peer("reauthenticated")
+        assertTrue(attach(owner))
+        assertFalse(recovery.contains("unansweredPaced"))
+        owner.die()
+        assertTrue(WatchRecoveryJob.admitAutomaticStart(c))
+    }
+
+    @Test fun absoluteCeilingsSurviveNewContactsAndReleaseOnTheRollingBoundary() {
+        advanceWindow(26*3_600_000L)
+        WatchSafetyNetJob.attached(c)
+        seedBudget(listOf(1439,1360,1320,1250,1190,1130,1050,940,850,760,630,520,300),0)
+        assertFalse(WatchRecoveryJob.canAutomaticStart(c))
+        advanceWindow(59_999)
+        assertFalse(WatchRecoveryJob.canAutomaticStart(c))
+        advanceWindow(1)
+        assertTrue(WatchRecoveryJob.canAutomaticStart(c))
+        seedBudget(listOf(1439,1300,1200,1100,900,750,500,300),8)
+        assertFalse(WatchRecoveryJob.canAutomaticStart(c))
+        advanceWindow(60_000)
+        assertTrue(WatchRecoveryJob.admitAutomaticStart(c))
+    }
+
+    @Test fun slowAdmissionCannotOutliveConsentUsbOrBoot() {
+        advanceWindow(26*3_600_000L)
+        WatchSafetyNetJob.attached(c)
+        seedBudget(listOf(200,180,160,115,90,60),2)
+        val token=requireNotNull(WatchSafetyNetJob.arm(c)).token
+        assertNull(WatchRecoveryJob.automaticBlock(c,false,token))
+        usb(0)
+        assertNotNull(WatchRecoveryJob.automaticBlock(c,true,token))
+        usb(1)
+        BackgroundWatch.set(c,false)
+        assertNotNull(WatchRecoveryJob.automaticBlock(c,true,token))
+        WatchRecoveryJob.cancel(c)
+        BackgroundWatch.set(c,true)
+        assertNotNull(WatchRecoveryJob.automaticBlock(c,true,token))
+        Settings.Global.putInt(c.contentResolver,Settings.Global.BOOT_COUNT,8)
+        assertNotNull(WatchRecoveryJob.automaticBlock(c,true,token))
+        assertFalse(recovery.contains("unansweredPaced"))
+    }
+
     @Test fun dailyBlockWithinLifetimeKeepsTheConfirmedRequest() {
         advanceWindow(26*3_600_000L)
         val now=android.os.SystemClock.elapsedRealtime()
@@ -876,7 +943,7 @@ class WatchSafetyNetJobTest {
         owner.die()
         val token=requireNotNull(WatchRecoveryJob.episode(c)).token
         val starts=listOf(now-86_400_000L+10_000L,now-18*3_600_000L,now-12*3_600_000L,
-            now-8*3_600_000L,now-5*3_600_000L,now-3*3_600_000L)
+            now-8*3_600_000L,now-5*3_600_000L,now-600_000L)
         recovery.edit().putString("historyBoot",BootSession.current(c)).putString("starts",starts.joinToString(","))
             .putString("safetyStarts",starts.takeLast(3).joinToString(",")).commit()
         assertEquals(WatchRecoveryJob.Reason.DAY,WatchRecoveryJob.automaticBlock(c,false)?.reason)

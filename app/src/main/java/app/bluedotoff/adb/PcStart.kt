@@ -54,7 +54,7 @@ object PcStart {
     fun choose(c:Context,on:Boolean){
         val changed=chosen(c)!=on||ShizukuStart.chosen(c)
         val carry=if(changed && !on)app.bluedotoff.RestartRecoveryJob.leavingShizuku(c) else null
-        check(prefs(c).edit().putBoolean("pcStart",on).putBoolean("shizukuStart",false).commit())
+        WirelessWork.changeRoute(c){prefs(c).edit().putBoolean("pcStart",on).putBoolean("shizukuStart",false).commit()}
         if(changed){
             app.bluedotoff.WatchRecoveryJob.cancel(c)
             app.bluedotoff.RestartRecoveryJob.directModeSelected(c,carry)

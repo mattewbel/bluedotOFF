@@ -28,6 +28,10 @@ class WatchRecoveryJob : JobService() {
         private const val MAX_STARTS = 3
         private const val DAY = 24 * WINDOW
         private const val MAX_DAILY_STARTS = 6
+        private const val NORMAL_SAFETY = 3
+        private const val MAX_PACED = 13
+        private const val MAX_PACED_SAFETY = 8
+        private const val MAX_UNANSWERED = 2
         private val lock = Any()
         private fun prefs(c: Context) = c.getSharedPreferences("watch-recovery", Context.MODE_PRIVATE)
         internal data class Episode(val token: String, val boot: String, val mode: String, val created: Long, val tries: Int)
@@ -55,6 +59,7 @@ class WatchRecoveryJob : JobService() {
             // Retire all old work when this admission is ineligible, outside the recovery lock.
             val route = mode(c) ?: run { cancel(c); return }
             synchronized(lock) {
+            if (route != mode(c)) return
             WatchRecheck.cancel(c)
             val boot = BootSession.current(c)
             val p = prefs(c)
@@ -88,6 +93,10 @@ class WatchRecoveryJob : JobService() {
             if (!accepted) prefs(c).edit().putString("outcome", "schedule refused").commit()
         }
         internal fun attached(c: Context) = synchronized(lock) {
+            // Only a verified owner contact can replenish the two unanswered
+            // slow attempts. A scheduled job, launch request or UI refresh cannot.
+            val p=prefs(c)
+            if(p.contains("unansweredPaced"))p.edit().remove("unansweredPaced").commit()
             WatchRecheck.cancel(c, connected = true)
             val e = episode(c)
             if(e != null) finish(c, e.token, if(e.boot == BootSession.current(c)) "connected" else "cancelled")
@@ -127,7 +136,7 @@ class WatchRecoveryJob : JobService() {
         }
         private fun nextStart(times: List<Long>) = times.lastOrNull()?.let { it + if (times.size == 1) 30_000 else 60_000 } ?: 0L
 
-        /** SPECIAL BUILD: shared by ALL automatic starters, including unconfirmed contact, Shizuku and boot.
+        /** Shared by ALL automatic starters, including unconfirmed contact, Shizuku and boot.
          * Called once per actual start, after single-flight/cooldown and before opening a transport.
          * Persist BEFORE starting so losing the app process cannot erase a consumed attempt. */
         // Lock-free preference read, including from WatchRecheck.claim. Never take the recovery lock there.
@@ -144,7 +153,8 @@ class WatchRecoveryJob : JobService() {
                 if (valid(c, it)) it else { if (record) finish(c, it.token, "cancelled"); null }
             }
             val arm = WatchSafetyNetJob.arm(c)
-            val unconfirmed = e == null && arm != null && WatchSafetyNetJob.wanted(c, arm.token)
+            val armed = arm != null && WatchSafetyNetJob.wanted(c, arm.token)
+            val unconfirmed = e == null && armed
             // A safety check must never inherit a newer confirmed episode or a replaced arm.
             if (once != null && (safetyToken == null || charged(c, once))) return Block(Reason.INELIGIBLE)
             if (safetyToken != null && (!unconfirmed || arm?.token != safetyToken || WatchClient.connected() ||
@@ -152,26 +162,45 @@ class WatchRecoveryJob : JobService() {
             val safetyTimes = if (p.getString("historyBoot", null) == BootSession.current(c))
                 p.getString("safetyStarts", "").orEmpty().split(',').mapNotNull(String::toLongOrNull).filter { now - it in 0 until DAY }
                 else emptyList()
-            // Preserve capacity for confirmed-death recovery: unconfirmed checks can use at most 1/hour, 3/day.
+            // Preserve both hourly limits and the per-episode bound under sustained pressure.
             if (e != null && e.tries >= MAX_STARTS) return Block(Reason.EPISODE)
             // When several windows overlap, wait for the last one. The deadline never grants permission.
             var block: Block? = null
             fun waitFor(reason: Reason, end: Long) {
                 if (end > (block?.untilElapsed ?: now)) block = Block(reason, end)
             }
-            fun cap(reason: Reason, rows: List<Long>, limit: Int, window: Long) {
-                if (rows.size >= limit) waitFor(reason, rows.sorted()[rows.size - limit] + window)
+            val paced=daily.size>=MAX_DAILY_STARTS || (unconfirmed && safetyTimes.size>=NORMAL_SAFETY)
+            val unanswered=if(paced && armed && p.getString("historyBoot",null)==BootSession.current(c))
+                p.getString("unansweredPaced","").orEmpty().split(',').mapNotNull(String::toLongOrNull)
+                    .filter { now-it in 0 until DAY }.sorted()
+                else emptyList()
+            fun cap(reason: Reason, rows: List<Long>, limit: Int, window: Long, slowLimit: Int=limit, firstGap: Long=0L) {
+                if(rows.size<limit)return
+                val ordered=rows.sorted()
+                val normal=ordered[rows.size-limit]+window
+                if(!armed || firstGap==0L){waitFor(reason,normal);return}
+                // A live arm from the same boot and mode is required. Never push
+                // a previously available slot later, even near a rolling boundary.
+                val gap=(firstGap shl (rows.size-limit).coerceAtMost(3)).coerceAtMost(4*WINDOW)
+                var slow=ordered.last()+gap
+                if(rows.size>=slowLimit)slow=maxOf(slow,ordered[rows.size-slowLimit]+window)
+                if(unanswered.size>=MAX_UNANSWERED)slow=maxOf(slow,unanswered[unanswered.size-MAX_UNANSWERED]+DAY)
+                waitFor(reason,minOf(normal,slow))
             }
             if (unconfirmed) {
-                cap(Reason.UNCONFIRMED_DAY, safetyTimes, 3, DAY)
+                cap(Reason.UNCONFIRMED_DAY, safetyTimes, NORMAL_SAFETY, DAY, MAX_PACED_SAFETY, 2*WINDOW)
                 cap(Reason.UNCONFIRMED_HOUR, safetyTimes, 1, WINDOW)
             }
-            cap(Reason.DAY, daily, MAX_DAILY_STARTS, DAY)
+            cap(Reason.DAY, daily, MAX_DAILY_STARTS, DAY, MAX_PACED, WINDOW/2)
             cap(Reason.HOUR, times, MAX_STARTS, WINDOW)
             waitFor(Reason.SPACING, nextStart(times))
             if (block != null || !record) return block
             val saved = p.edit().putString("historyBoot", BootSession.current(c)).putString("starts", (daily + now).joinToString(","))
                 .putString("safetyStarts", (if (unconfirmed) safetyTimes + now else safetyTimes).joinToString(","))
+                .apply {
+                    if(paced)putString("unansweredPaced",(unanswered+now).joinToString(","))
+                    else if(p.getString("historyBoot",null)!=BootSession.current(c))remove("unansweredPaced")
+                }
                 .apply { if (once != null) putString("chargedOnce", once) }
                 .apply { if (e != null) putInt("tries", e.tries + 1).putString("outcome", "starting") }.commit()
             if (saved) null else Block(Reason.STORAGE)
@@ -181,8 +210,8 @@ class WatchRecoveryJob : JobService() {
             val safety = if (p.getString("historyBoot", null) == BootSession.current(c))
                 p.getString("safetyStarts", "").orEmpty().split(',').mapNotNull(String::toLongOrNull).filter { now-it in 0 until DAY }
                 else emptyList()
-            "Automatic attempts this boot: hour ${history(c,now).size}/3, 24h ${history(c,now,DAY).size}/6; " +
-                "unconfirmed hour ${safety.count { now-it < WINDOW }}/1, 24h ${safety.size}/3."
+            "Automatic attempts this boot: hour ${history(c,now).size}/3, 24h ${history(c,now,DAY).size}/6 normal (paced ceiling $MAX_PACED); " +
+                "unconfirmed hour ${safety.count { now-it < WINDOW }}/1, 24h ${safety.size}/3 normal (paced ceiling $MAX_PACED_SAFETY)."
         }
         internal fun report(c: Context): String = synchronized(lock) {
             val p = prefs(c)
